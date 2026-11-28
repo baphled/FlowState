@@ -402,8 +402,11 @@ func finishDelegatedChild(ctx context.Context, req *DelegateRequest, run *delega
 }
 
 // delegateFailureReason is the reason a failed child reports: the code of a limit or stop, else the error text.
+// skill_required outranks max_turns (a text-only last permitted turn fails the former); budget_exceeded has no arm here.
 func delegateFailureReason(err error) string {
 	switch {
+	case errors.Is(err, ErrSkillRequired):
+		return CodeSkillRequired
 	case errors.Is(err, ErrMaxTurns):
 		return CodeMaxTurns
 	case errors.Is(err, ErrOutputTruncated):
@@ -415,13 +418,15 @@ func delegateFailureReason(err error) string {
 }
 
 // delegateFailureIsChild reports whether a loop error is the child's own failure
-// (a provider failure, an exhausted budget, the turn limit, a turn.after hook stop or an expired deadline), which the
+// (a provider failure, an exhausted budget, the turn limit, a turn.after hook stop, a required skill left
+// unloaded or an expired deadline), which the
 // model sees, rather than an infrastructure failure, which the caller sees. A
 // deadline can expire inside a store read before the provider is reached, so an
 // expired ctx counts even when the error does not wrap the deadline.
 func delegateFailureIsChild(ctx context.Context, err error) bool {
 	return errors.Is(err, ErrProvider) || errors.Is(err, ErrExecLoopBudget) || errors.Is(err, ErrMaxTurns) ||
-		errors.Is(err, ErrOutputTruncated) || errors.Is(err, ErrHookStop) || errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded)
+		errors.Is(err, ErrOutputTruncated) || errors.Is(err, ErrHookStop) || errors.Is(err, ErrSkillRequired) ||
+		errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded)
 }
 
 // chargeDelegation records the turns the child spent against its reservation.

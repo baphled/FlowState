@@ -1708,6 +1708,31 @@ var _ = Describe("The output_truncated failure at the CLI", func() {
 	})
 })
 
+// Nothing produces ErrSkillRequired until ADR-013 packet 5c; the spec drives the CLI's mapping with the sentinel.
+var _ = Describe("The skill_required failure at the CLI (ADR-013 packet 5d)", func() {
+	var runErr error
+
+	BeforeEach(func() {
+		runErr = fmt.Errorf("%w: tdd was not loaded after the reminder", app.ErrSkillRequired)
+	})
+
+	It("exits 5, the limit class", func() {
+		exit, _ := finishRunOutcome(runErr)
+		Expect(exit).To(Equal(5))
+	})
+	It("writes the skill_required code as JSON on stderr", func() {
+		_, stderr := finishRunOutcome(runErr)
+		Expect(stderrCode(stderr)).To(Equal("skill_required"))
+	})
+	It("maps the error onto exit 5 outside the run path too", func() {
+		Expect(exitCodeFor(runErr)).To(Equal(5))
+	})
+	It("reports skill_required, not max_turns, when the last permitted turn was text-only", func() {
+		_, stderr := finishRunOutcome(fmt.Errorf("%w: %w", app.ErrMaxTurns, app.ErrSkillRequired))
+		Expect(stderrCode(stderr)).To(Equal("skill_required"))
+	})
+})
+
 var _ = Describe("a refused lease across a process boundary", Label("e2e"), func() {
 	var db, id string
 	var res result

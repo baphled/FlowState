@@ -167,3 +167,22 @@ var _ = Describe("a run ended by the hook_stop code over HTTP", func() {
 		Expect(rec.Body.String()).To(Equal(`{"code":"hook_stop","message":"hook_stop"}`))
 	})
 })
+
+// ADR-013 packet 5d: the code is in the closed set, so writeError keeps it instead of remapping it onto internal.
+var _ = Describe("a run ended by the skill_required code over HTTP (ADR-013 packet 5d)", func() {
+	const target = "/sessions/01a1f000-0000-4000-8000-000000000001/run"
+	var rec *httptest.ResponseRecorder
+
+	BeforeEach(func() {
+		p := (&fakePorts{}).ports()
+		p.RunSession = func(context.Context, string, RunOptions) ([]Event, error) { return nil, errors.New("skill_required") }
+		p.ErrCode = func(error) string { return "skill_required" }
+		rec = httptest.NewRecorder()
+		New(p).Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, target, strings.NewReader("")))
+	})
+
+	It("answers 409", func() { Expect(rec.Code).To(Equal(http.StatusConflict)) })
+	It("keeps the code skill_required in the body", func() {
+		Expect(rec.Body.String()).To(Equal(`{"code":"skill_required","message":"skill_required"}`))
+	})
+})

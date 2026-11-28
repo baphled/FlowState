@@ -15,8 +15,8 @@ import (
 
 // Exit codes per specs/CLI-AND-API-CONTRACT.md §1–2 (stable; CI
 // depends on them). Exit 9 (session_busy) was added by ADR-011 D11; hook_refused (2) and hook_stop (5)
-// by the ADR-012 D7 amendment; that external spec is outside the repository and gains
-// them when next edited.
+// by the ADR-012 D7 amendment; skill_required (5) by ADR-013 D10; that external spec is outside the
+// repository and gains them when next edited.
 const (
 	exitOK             = 0
 	exitUnknownSession = 1
@@ -146,7 +146,8 @@ func exitCodeFor(err error) int {
 		return exitUsage
 	case codeConfigInvalid:
 		return exitConfigInvalid
-	case app.CodeBudgetExceeded, app.CodeMaxTurns, app.CodeOutputTruncated, app.CodeHookStop:
+	case app.CodeBudgetExceeded, app.CodeMaxTurns, app.CodeOutputTruncated, app.CodeHookStop,
+		app.CodeSkillRequired:
 		return exitBudget
 	case app.CodeSessionCancelled:
 		return exitSigint

@@ -167,7 +167,7 @@ func recoveryFailure(err error) error {
 // provider error; 4 config_invalid (live gates closed in task mode,
 // or the database, crash recovery or the steering drain failed); 5
 // budget stop, max_turns (the turn limit reached while still
-// requesting tools, which fails the run), output_truncated or hook_stop (a turn.after hook stopped
+// requesting tools, which fails the run), output_truncated, skill_required or hook_stop (a turn.after hook stopped
 // the run, ADR-012 D7); 6 already terminal; 7
 // replay_mismatch (corrupt replay found during the turn); 9 session_busy
 // (the lease was refused at acquire); 130 cancelled
@@ -357,7 +357,7 @@ func providerFailure(err error) error {
 }
 
 // finishRun maps the turn outcome onto its exit code: SIGINT, SIGTERM
-// or SIGHUP cancellation exits 130, budget stops, max_turns, output_truncated and hook_stop 5,
+// or SIGHUP cancellation exits 130, budget stops, max_turns, output_truncated, skill_required and hook_stop 5,
 // tool-surface usage failures and hook_refused 2, and only errors that satisfy errors.Is(err,
 // app.ErrProvider) exit 3. Any other error (a storage failure while
 // recording the turn, a lease fence) keeps its own classification
