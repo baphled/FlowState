@@ -115,6 +115,9 @@ type DelegateRequest struct {
 	// SkillRoots are the run's skills roots (ADR-013 D17), so the child re-reads them before each of its provider
 	// requests, as the root does: a skill added, changed or removed mid-run reaches its listing and its gate.
 	SkillRoots []skill.Root
+	// PacketRequires, when set (the swarm coordinator's tool), returns the requires_skills of the manifest packet a
+	// child's brief is attributed to under that profile (ADR-013 D12); nil or an empty result binds nothing.
+	PacketRequires func(profile, task string) []string
 	// allow restricts which profiles the delegating profile may spawn or resume;
 	// nil allows every loaded profile (the root's own tool).
 	allow *profileAllowance

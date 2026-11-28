@@ -50,6 +50,8 @@ type DelegateToolConfig struct {
 	LoadedSkills []skill.Skill
 	// SkillRoots are the run's skills roots every child inherits to re-read before each provider request (D17).
 	SkillRoots []skill.Root
+	// PacketRequires is DelegateRequest.PacketRequires for the children of this tool; nested tools carry none.
+	PacketRequires func(profile, task string) []string
 	// limiter is the cap shared down the tree and slot the descendant slot of the
 	// run this tool is bound to; both are nil for the root's own tool.
 	limiter *descendantLimiter

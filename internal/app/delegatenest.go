@@ -109,7 +109,7 @@ func (t *DelegateTool) baseRequest() DelegateRequest {
 		Store: t.cfg.Store, Parent: t.cfg.Parent, Streamer: t.cfg.Streamer, Pool: t.cfg.Pool,
 		ParentWorkdir: t.cfg.Workdir, Profiles: t.cfg.Profiles, limiter: t.cfg.limiter, allow: t.allowance(),
 		Compaction: t.cfg.Compaction, Hooks: emptyHookSet(t.cfg.Hooks), ProtectedDirs: t.cfg.ProtectedDirs,
-		LoadedSkills: t.cfg.LoadedSkills, SkillRoots: t.cfg.SkillRoots,
+		LoadedSkills: t.cfg.LoadedSkills, SkillRoots: t.cfg.SkillRoots, PacketRequires: t.cfg.PacketRequires,
 	}
 }
 
