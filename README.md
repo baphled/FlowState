@@ -480,9 +480,11 @@ inherited. The root session has no profile: `--skills-default` is its offer.
 
 **In a swarm (`swarm run --execute`):** the run takes `--skills` and `--skills-path` (else the `skills_paths` key of an
 explicit `--config`; the project directory is under the project root, never `--workdir`) and reads its skills once, as a
-session run does, before the coordinator session is created. The coordinator is a profile: its `skills:` select its
-offer from that set, its request carries its body then the block, and it has `skill.load` when it lists the tool. Each
-packet child resolves its own offer from the same set by its role's `skills:`, and loads its own skills. The coordinator
+session run does, before the coordinator session is created, and the coordinator and every packet child re-read them
+each turn. The coordinator is a profile, and a `requires_skills` of it holds its own loop as a child's does: its
+`skills:` select its offer from that set, its request carries its body then the block, and it has `skill.load` when it
+lists the tool. Each packet child resolves its own offer from the same set by its role's `skills:`, and loads its own
+skills. The coordinator
 and every role are held to the loaded set at start, before any provider request: an exact name the scope does not load
 is `config_invalid` (exit 4) with the same message a child gets (`profile "x" lists skill "y", which matches no skill
 loaded under the run's skills scope`), where before this a role's miss failed the delegate call mid-run. A run whose
@@ -508,8 +510,17 @@ is written in full while the total with its full line is at most 6144, and from 
 name-only while the total with that line is at most 8192; the rest is counted. So the block is at most 8192 bytes
 however many skills are offered (over 999 offered skills, where the count can have four digits, the name-only bound
 is tighter by the count's extra digits to keep that true). A wide offer therefore leaves skills unreachable: name a
-narrower set. The run reads its skills once, when it starts: a skill directory edited mid-run shows in the next run's
-listing, except for a session that requires a skill, which re-reads that file before each of its turns (below).
+narrower set. Every session re-reads the run's skills directories once per provider turn, before the request is built,
+and one snapshot serves that turn's block, `skill.load` and the requirement gate (below): a description edited, a skill
+added or one removed mid-run shows in the next request, and the system prompt sent is the session's own prompt and the
+block of that snapshot, byte for byte the block above while nothing changed. The re-read goes through a cache keyed by
+(path, mtime, size): an unchanged `SKILL.md` costs one `stat` (the directory listing and a `stat` per skill directory
+each turn, so some hundreds of `stat` calls for a large tree), a changed one is read and hashed once. A rewrite that
+keeps size and mtime is the one change the cache cannot see. A skill added mid-run is listed only if the session's
+offer selects it (a prefix or `*`), and loads at once; a removed or broken one is not offered and `skill.load` refuses
+it. A session offered no skill when it started has no `skill.load` unless its profile lists the tool. The listing
+block is counted in the compaction trigger's context estimate, and a compaction's summary is asked to list the names
+of the skills loaded.
 
 **`requires_skills`:** a profile names the skills its sessions must load before any other tool call with a
 `requires_skills:` list in its frontmatter: exact skill names only (no `*`; patterns are for `skills:`), at most 16,
@@ -547,10 +558,8 @@ call by call and the model may re-load, but a later text-only turn fails, as one
 empty text-only reply is dropped from the history, live and rebuilt alike (whitespace-only text is kept). A resume
 brief after a pending reminder sends two consecutive user messages (the reminder, then the brief).
 
-Not built yet: the listing block rebuilt from a fresh read of the roots at request time (a changed description shows
-after a resume), with it the root's own refresh, and the swarm coordinator's own session being held to its
-`requires_skills` (its packet children are); `agents validate` checking names against the loaded set and printing the
-warnings; the skills flags on `serve`.
+Not built yet: `agents validate` checking names against the loaded set and printing the warnings; the skills flags on
+`serve`; a root run whose offer was empty at its start gaining `skill.load` when a skill appears later.
 
 `skills list`, `skills validate`, `session run` and `swarm run --execute` take `--skills` and `--skills-path`; every
 other command, `serve` included, refuses them with a usage error (exit 2), as does an unknown scope or a relative

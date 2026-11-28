@@ -12,7 +12,6 @@ import (
 
 	"github.com/baphled/flowstate/internal/agent"
 	"github.com/baphled/flowstate/internal/session"
-	"github.com/baphled/flowstate/internal/skill"
 	"github.com/baphled/flowstate/internal/store"
 	"github.com/baphled/flowstate/internal/swarm"
 	"github.com/baphled/flowstate/internal/tool"
@@ -238,26 +237,27 @@ func swarmSkillProfiles(m swarm.Manifest, coord agent.Profile, profiles []agent.
 // directories, and skill.load over its profile's offer from the run's loaded skills when the profile lists the tool,
 // an empty offer included, so the tool is registered and refuses every load (ADR-013 D6, D12). A profile that does
 // not list it has no skill.load. It returns the offer, in the profile's order, for the coordinator's listing.
-func coordinatorRegistry(workdir string, coord agent.Profile, protected []string, skills []skill.Skill) (*tool.Registry, []SkillEntry, error) {
-	offered, _, _ := selectSkills(skills, coord.Skills, false)
+func coordinatorRegistry(workdir string, coord agent.Profile, protected []string, skills skillSet) (*tool.Registry, *skillOffer, error) {
+	offer := newSkillOffer(skills, coord.Skills, coord.RequiresSkills, false)
 	opts := []tool.FSOption{tool.WithProtectedDirs(protected...)}
 	if slices.Contains(coord.Tools, agent.SkillLoadTool) {
-		opts = append(opts, tool.WithOfferedSkills(skillCatalog(skills, offered)))
+		opts = append(opts, tool.WithOfferedSkills(offer.catalog()))
 	}
 	registry, err := NewSessionToolRegistry(workdir, opts...)
-	return registry, offered, err
+	return registry, offer, err
 }
 
 // coordinatorLoopConfig is the coordinator's loop: the profile's tools as the allowlist, its body as
 // the system prompt followed by the listing of its offer (ADR-013 D7), and the run's root hook set (ADR-012 D22).
 func coordinatorLoopConfig(st *Store, sess *store.Session, coord agent.Profile, cfg ExecuteSwarmConfig,
-	registry *tool.Registry, offered []SkillEntry, maxTurns int64) ExecLoopConfig {
+	registry *tool.Registry, offer *skillOffer, maxTurns int64) ExecLoopConfig {
 	return ExecLoopConfig{
 		Store: st, Session: sess, Streamer: cfg.Streamer, Registry: registry, Allowlist: coord.Tools,
 		MaxTurns: maxTurns, MaxTokens: cfg.MaxTokens,
-		// The listing follows the profile's body, in the profile's own order, as a child's does (ADR-013 D7).
-		SystemPrompt: withSkillListing(coord.Body, offered),
-		Compaction:   cfg.Compaction, ProfileWindow: coord.ContextWindow,
+		// The listing follows the profile's body, in the profile's own order, as a child's does (ADR-013 D7), built
+		// each turn; a coordinator with requires_skills is gated and its listing names them (D10), as a child is.
+		SystemPrompt: coord.Body, Offer: offer, Skills: newSessionSkills(coord.RequiresSkills),
+		Compaction: cfg.Compaction, ProfileWindow: coord.ContextWindow,
 		Hooks: emptyHookSet(cfg.Hooks), Workdir: cfg.Workdir, Agent: coord.Name,
 	}
 }
@@ -266,11 +266,11 @@ func coordinatorLoopConfig(st *Store, sess *store.Session, coord agent.Profile, 
 // protected hook directories and its loaded skills to every packet child (ADR-012 D20, D22; ADR-013 D12), so each
 // role resolves its own offer over the run's roots.
 func coordinatorToolConfig(st *Store, sess *store.Session, coord agent.Profile, cfg ExecuteSwarmConfig,
-	pool *BudgetPool, protected []string, skills []skill.Skill) DelegateToolConfig {
+	pool *BudgetPool, protected []string, skills skillSet) DelegateToolConfig {
 	return DelegateToolConfig{
 		Store: st, Parent: sess, Streamer: cfg.Streamer, Pool: pool, Workdir: cfg.Workdir, Profiles: cfg.Profiles,
 		DelegatorProfile: coord.Name, AllowedProfiles: swarmAllowlist(cfg.Manifest, coord), Compaction: cfg.Compaction,
-		Hooks: emptyHookSet(cfg.Hooks), ProtectedDirs: protected, LoadedSkills: skills,
+		Hooks: emptyHookSet(cfg.Hooks), ProtectedDirs: protected, LoadedSkills: skills.loaded, SkillRoots: skills.roots,
 	}
 }
 
@@ -281,12 +281,12 @@ func coordinatorToolConfig(st *Store, sess *store.Session, coord agent.Profile, 
 // otherwise failed or cancelled with the reason and the error that stopped the
 // loop (cause). The error is persistence only.
 func runSwarmCoordinator(ctx context.Context, st *Store, sess *store.Session, coord agent.Profile,
-	cfg ExecuteSwarmConfig, skills []skill.Skill) (status, reason string, cause, err error) {
+	cfg ExecuteSwarmConfig, skills skillSet) (status, reason string, cause, err error) {
 	// The protected trees are computed once per run from the inputs the hook loader reads (the project root,
 	// never Workdir), and handed to the coordinator's registry and to its delegate tool, so every packet child's
 	// file tools refuse the same hook directories (ADR-012 D20). The run's loaded skills go the same way (ADR-013 D12).
 	protected := ProtectedHookDirs(cfg.ProjectRoot)
-	registry, offered, err := coordinatorRegistry(cfg.Workdir, coord, protected, skills)
+	registry, offer, err := coordinatorRegistry(cfg.Workdir, coord, protected, skills)
 	if err != nil {
 		return "", "", nil, err
 	}
@@ -294,7 +294,7 @@ func runSwarmCoordinator(ctx context.Context, st *Store, sess *store.Session, co
 	if maxTurns <= 0 {
 		maxTurns = int64(coord.MaxTurns)
 	}
-	loop := coordinatorLoopConfig(st, sess, coord, cfg, registry, offered, maxTurns)
+	loop := coordinatorLoopConfig(st, sess, coord, cfg, registry, offer, maxTurns)
 	if err := bindRunBudget(ctx, st, sess, cfg.Budget, &loop); err != nil {
 		return "", "", nil, err
 	}

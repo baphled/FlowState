@@ -272,10 +272,10 @@ var _ = Describe("skill.load in a session run (ADR-013 packet 3)", func() {
 		Expect(run.toolMessage("s10")).To(ContainSubstring(strings.Repeat("a", 128) + `": a path segment`))
 	})
 
-	It("refuses a SKILL.md edited mid-session to another valid name, as discovery would have", func() {
+	It("refuses a SKILL.md edited mid-session to another valid name: discovery no longer offers it", func() {
 		run.rec.onStart = func() { putAgent(filepath.Join(run.userSkills, "tdd"), skill.FileName, skillText("other", tddBody)) }
 		check(run.run(offered, callTurn(skillCall("s7", `{"name":"tdd"}`)), finishText("done")))
-		Expect(run.resultCode()).To(Equal(tool.ErrCodeSkillRefused))
+		Expect(run.resultCode()).To(Equal(tool.ErrCodeSkillNotOffered))
 	})
 
 	It("writes no skill.loaded when a tool.after hook cannot record its result after the tool.result (deferred: the record follows the loop)", func() {
@@ -814,14 +814,13 @@ var _ = Describe("the profile skills key and the prompt block (ADR-013 packet 4)
 			Entry("65: one", 65, 1))
 	})
 
-	Describe("skillCatalog", func() {
+	Describe("the offer's catalog", func() {
 		It("marks a catalog that offers nothing None, so the definition can say so", func() {
-			Expect(skillCatalog(threeSkills, nil).None).To(BeTrue())
+			Expect(newSkillOffer(skillSet{loaded: threeSkills}, []string{"gone"}, nil, false).catalog().None).To(BeTrue())
 		})
 
 		It("leaves None unset when a skill is offered", func() {
-			offered, _, _ := selectSkills(threeSkills, []string{"tdd"}, false)
-			Expect(skillCatalog(threeSkills, offered).None).To(BeFalse())
+			Expect(newSkillOffer(skillSet{loaded: threeSkills}, []string{"tdd"}, nil, false).catalog().None).To(BeFalse())
 		})
 	})
 
@@ -921,7 +920,7 @@ func newGateFixture(turns ...[]provider.StreamEvent) *gateFixture {
 // request is the fixture's request over the run's loaded skills.
 func (f *gateFixture) request() DelegateRequest {
 	req := f.delegateFixture.request()
-	req.LoadedSkills = f.loaded
+	req.LoadedSkills, req.SkillRoots = f.loaded, f.roots()
 	return req
 }
 
@@ -964,7 +963,7 @@ func (f *gateFixture) seedGatedChild(script ...[]provider.StreamEvent) *store.Se
 func (f *gateFixture) resume(id string, turns ...[]provider.StreamEvent) ([]store.RecordedEvent, error) {
 	f.streamer.turns = turns
 	rr := f.resumeRequest(id, "")
-	rr.LoadedSkills = f.loaded
+	rr.LoadedSkills, rr.SkillRoots = f.loaded, f.roots()
 	if _, err := ResumeDelegatedChild(context.Background(), rr); err != nil {
 		return nil, err
 	}
@@ -1025,6 +1024,10 @@ var _ = Describe("requires_skills: the gate and the line (ADR-013 packet 5a)", f
 
 		It("is nothing when nothing is required: the block is then the oracle's, byte for byte", func() {
 			Expect(skillListingBlock([]SkillEntry{{Name: "tdd", Description: "d"}}, nil)).To(Equal(oracleListing([]SkillEntry{{Name: "tdd", Description: "d"}})))
+		})
+
+		It("stays with the preamble when the offer empties mid-run, so the prompt still names the requirement", func() {
+			Expect(skillListingBlock(nil, []string{"tdd"})).To(Equal(skillListingPreamble + "Required before any other tool call: tdd\n"))
 		})
 
 		It("holds at most 1092 bytes: 16 names of 64", func() {
@@ -1544,7 +1547,7 @@ var _ = Describe("the text-only reminder (ADR-013 packet 5c)", func() {
 		It("reminds once more after a resume brief, a new window", func() {
 			f.streamer.turns = [][]provider.StreamEvent{finishText("two"), finishText("never")}
 			rr := f.resumeRequest(child.ID, "carry on") // a resume brief writes a turn.start
-			rr.LoadedSkills = f.loaded
+			rr.LoadedSkills, rr.SkillRoots = f.loaded, f.roots()
 			check2(ResumeDelegatedChild(context.Background(), rr))
 			events := must(f.st.Replay(context.Background(), child.ID))
 			Expect(strings.Count(strings.Join(types(events), " "), TypeSkillReminder)).To(Equal(2))
@@ -1578,3 +1581,159 @@ var _ = Describe("the text-only reminder (ADR-013 packet 5c)", func() {
 
 // check2 panics on the error of a call whose result the spec does not need.
 func check2(_ DelegateResult, err error) { check(err) }
+
+// roots are the fixture's skills roots, as the run hands them to its children.
+func (f *gateFixture) roots() []skill.Root {
+	return []skill.Root{{Dir: f.root, Source: skill.SourcePath}}
+}
+
+// runEdited is run over an editingStreamer: edit runs right after request n was served, so the change lands between
+// two provider turns. It returns the streamer, whose requests the spec reads.
+func (r *skillRun) runEdited(req SessionExecLoopRequest, n int, edit func(), turns ...[]provider.StreamEvent) *editingStreamer {
+	s := &editingStreamer{n: n, edit: edit, execLoopStreamer: execLoopStreamer{turns: turns}}
+	req.Workdir, req.MaxTurns, req.Lease = r.workdir, 6, heldSessionLease(r.st, r.sess)
+	_, err := RunSessionExecLoop(context.Background(), r.st, r.dbPath, r.sess, s, req)
+	check(err)
+	r.events = must(r.st.Replay(context.Background(), r.sess.ID))
+	return s
+}
+
+var _ = Describe("the offer, discovered again before each provider turn (ADR-013 D17)", func() {
+	var (
+		run *skillRun
+		req SessionExecLoopRequest
+		tdd string
+	)
+	BeforeEach(func() {
+		st, sess := execLoopSeed()
+		DeferCleanup(func() { _ = st.Close() })
+		setUserConfigDir(GinkgoT(), GinkgoT().TempDir())
+		run = &skillRun{st: st, sess: sess, dbPath: filepath.Join(GinkgoT().TempDir(), "offer.db"),
+			workdir: GinkgoT().TempDir(), userSkills: must(UserSkillsPath()), rec: recordRegistries()}
+		tdd = putSkill(run.userSkills, "tdd", tddBody)
+		req = SessionExecLoopRequest{Allow: []string{tool.SkillLoadName}, SkillsScope: SkillsScopeUser, SkillsDefault: []string{"*"}}
+	})
+
+	Describe("with nothing changed", func() {
+		var streamer *editingStreamer
+		BeforeEach(func() {
+			streamer = run.runEdited(req, 1, func() {}, callTurn(skillCall("s1", `{"name":"tdd"}`)), finishText("done"))
+		})
+
+		It("sends the listing the block always was in the first request", func() {
+			Expect(systemMessage(streamer.reqs[0])).To(Equal(oracleListing([]SkillEntry{{Name: "tdd", Description: "About tdd"}})))
+		})
+
+		It("sends it byte for byte again in the next", func() {
+			Expect(systemMessage(streamer.reqs[1])).To(Equal(systemMessage(streamer.reqs[0])))
+		})
+	})
+
+	DescribeTable("lists, in the next request, what the roots now hold",
+		func(edit func(), listed []SkillEntry) {
+			streamer := run.runEdited(req, 1, edit, callTurn(skillCall("s1", `{"name":"tdd"}`)), finishText("done"))
+			Expect(systemMessage(streamer.reqs[1])).To(Equal(oracleListing(listed)))
+		},
+		Entry("a description edited", func() {
+			putAgent(tdd, skill.FileName, "---\nname: tdd\ndescription: Edited between turns\n---\n"+tddBody)
+		}, []SkillEntry{{Name: "tdd", Description: "Edited between turns"}}),
+		Entry("a skill added", func() { putSkill(run.userSkills, "added", "Added.\n") },
+			[]SkillEntry{{Name: "added", Description: "About added"}, {Name: "tdd", Description: "About tdd"}}),
+		Entry("a skill removed", func() { check(os.RemoveAll(tdd)) }, []SkillEntry(nil)))
+
+	It("serves an unchanged file from the cache: a same-size rewrite under the old mtime is the change it cannot see", func() {
+		path := filepath.Join(tdd, skill.FileName)
+		before := must(os.Stat(path)).ModTime()
+		streamer := run.runEdited(req, 1, func() {
+			putAgent(tdd, skill.FileName, strings.Replace(skillText("tdd", tddBody), "About", "Abort", 1)) // the same length
+			check(os.Chtimes(path, before, before))
+		}, callTurn(skillCall("s1", `{"name":"tdd"}`)), finishText("done"))
+		Expect(systemMessage(streamer.reqs[1])).To(Equal(oracleListing([]SkillEntry{{Name: "tdd", Description: "About tdd"}})))
+	})
+
+	It("loads a skill added mid-run: skill.load finds it through the turn's snapshot", func() {
+		run.runEdited(req, 1, func() { putSkill(run.userSkills, "late", "Late.\n") },
+			callTurn(skillCall("s1", `{"name":"tdd"}`)), callTurn(skillCall("s2", `{"name":"late"}`)), finishText("done"))
+		Expect(callCode(run.events, "s2")).To(BeEmpty())
+	})
+
+	It("refuses a skill removed mid-run as not offered", func() {
+		run.runEdited(req, 1, func() { check(os.RemoveAll(tdd)) },
+			callTurn(skillCall("s1", `{"name":"tdd"}`)), callTurn(skillCall("s2", `{"name":"tdd"}`)), finishText("done"))
+		Expect(callCode(run.events, "s2")).To(Equal(tool.ErrCodeSkillNotOffered))
+	})
+
+	Describe("a child", func() {
+		var f *gateFixture
+		BeforeEach(func() {
+			f = newGateFixture()
+			f.profile.Skills = []string{"*"}
+		})
+
+		It("is handed the roots and lists a skill added mid-run in its next request", func() {
+			req := f.request()
+			streamer := &editingStreamer{n: 1, edit: func() { putSkill(f.root, "added", "Added.\n") },
+				execLoopStreamer: execLoopStreamer{turns: [][]provider.StreamEvent{callTurn(echoCall("r1")), finishText("done")}}}
+			req.Streamer = streamer
+			check2(RunDelegatedChild(context.Background(), req))
+			Expect(systemMessage(streamer.reqs[1])).To(ContainSubstring("<skill><name>added</name>"))
+		})
+
+		It("refuses a tool when its required skill was removed after it was loaded", func() {
+			req := f.request()
+			req.Streamer = &editingStreamer{n: 1, edit: func() { check(os.RemoveAll(filepath.Join(f.root, "tdd"))) },
+				execLoopStreamer: execLoopStreamer{turns: [][]provider.StreamEvent{callTurn(skillCall("l1", `{"name":"tdd"}`)),
+					callTurn(echoCall("r1")), finishText("done")}}}
+			res := must(RunDelegatedChild(context.Background(), req))
+			Expect(callCode(must(f.st.Replay(context.Background(), res.ChildID)), "r1")).To(Equal(tool.SkillRequiredCode))
+		})
+
+		It("hands its own children the roots, so a nested child re-reads too", func() {
+			Expect(NewDelegateTool(DelegateToolConfig{SkillRoots: f.roots()}).baseRequest().SkillRoots).To(Equal(f.roots()))
+		})
+
+		It("is handed them by the root's delegate tool", func() {
+			cfg := &ExecLoopConfig{Registry: must(NewSessionToolRegistry(GinkgoT().TempDir()))}
+			check(registerSessionDelegate(nil, &store.Session{}, nil, cfg, "", nil, SessionExecLoopRequest{Agents: "user"}, nil, skillSet{roots: f.roots()}))
+			root, _ := cfg.Registry.Get(agent.DelegateTool)
+			Expect(root.(*DelegateTool).baseRequest().SkillRoots).To(Equal(f.roots()))
+		})
+
+		It("binds a delegate tool that hands the roots on to a grandchild", func() {
+			req := f.request()
+			registry := must(NewSessionToolRegistry(GinkgoT().TempDir()))
+			check(bindNestedDelegate(context.Background(), &req, &delegateRun{child: &store.Session{ID: "c"}}, registry))
+			nested, _ := registry.Get(agent.DelegateTool)
+			Expect(nested.(*DelegateTool).baseRequest().SkillRoots).To(Equal(f.roots()))
+		})
+	})
+
+	DescribeTable("takes SKILL.md in any case as the skill's own file when the engine records a load",
+		func(file string) {
+			s := newSessionSkills([]string{"tdd"})
+			s.record(tool.LoadedSkill{Name: "tdd", File: file, SHA256: "h"})
+			Expect(s.log["tdd"].SHA256).To(Equal("h"))
+		},
+		Entry("skill.md", "skill.md"),
+		Entry("Skill.MD", "Skill.MD"))
+
+	DescribeTable("counts a hand-written skill.loaded naming SKILL.md in any case when a child resumes",
+		func(file string) {
+			f := newGateFixture()
+			f.profile.MaxTurns = 6
+			child := f.seedGatedChild(callTurn(echoCall("r0")))
+			w := must(f.st.NewEventWriter(context.Background(), child.ID))
+			hash := f.loaded[slices.IndexFunc(f.loaded, func(s skill.Skill) bool { return s.Name == "tdd" })].SHA256
+			_, err := w.Append(context.Background(), session.ActorEngine, TypeSkillLoaded, map[string]any{"name": "tdd", "file": file, "sha256": hash})
+			check(err)
+			check(w.Close())
+			events := must(f.resume(child.ID, callTurn(echoCall("r1")), finishText("resumed")))
+			Expect(callCode(events, "r1")).To(BeEmpty())
+		},
+		Entry("skill.md", "skill.md"),
+		Entry("Skill.MD", "Skill.MD"))
+
+	It("asks the summariser, in its system prompt, to list the names of the skills loaded (ADR-013 D11)", func() {
+		Expect(compactSystemPrompt).To(ContainSubstring("List the names of the skills the conversation loaded, so the agent can load them again."))
+	})
+})

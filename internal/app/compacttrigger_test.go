@@ -11,6 +11,7 @@ import (
 	. "github.com/onsi/gomega"
 
 	"github.com/baphled/flowstate/internal/provider"
+	"github.com/baphled/flowstate/internal/skill"
 	"github.com/baphled/flowstate/internal/store"
 )
 
@@ -271,6 +272,28 @@ var _ = Describe("The automatic compaction trigger", func() {
 			run()
 		})
 		It("estimates the whole history with the system prompt and the tool definitions", func() {
+			Expect(countOf(cfg, TypeContextCompacted)).To(Equal(1))
+		})
+	})
+
+	Context("when the listing block of the session's skills is part of its prompt", func() {
+		BeforeEach(func() {
+			quiet := func(id string, size int) []provider.StreamEvent {
+				turn := usedTurn(id, size, 0)
+				turn[2] = provFinish()
+				return turn
+			}
+			cfg, streamer = autoConfig(quiet("c1", 1100), quiet("c2", 200), summaryTurn("s"), doneTurn())
+			cfg.Compaction.ContextWindow = intPtr(3000)
+			cfg.SystemPrompt = strings.Repeat("p", 3600)
+			var big []skill.Skill
+			for i := range 6 {
+				big = append(big, skill.Skill{Name: fmt.Sprintf("big%d", i), Description: strings.Repeat("d", 1000)})
+			}
+			cfg.Offer = newSkillOffer(skillSet{loaded: big}, []string{"*"}, nil, false)
+			run()
+		})
+		It("counts the block in the estimate, so the session compacts", func() {
 			Expect(countOf(cfg, TypeContextCompacted)).To(Equal(1))
 		})
 	})

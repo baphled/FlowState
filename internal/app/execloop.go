@@ -99,13 +99,14 @@ func runExecTurns(ctx context.Context, cfg *ExecLoopConfig) (*ExecLoopResult, er
 		if ctx.Err() != nil {
 			return res, ctx.Err()
 		}
+		cfg.Offer.refresh() // one discovery per provider turn, before the request is built (ADR-013 D17)
+		cfg.Skills.refresh(cfg.Offer)
 		if err := meter.before(ctx, cfg, definitions, &history); err != nil {
 			return res, err
 		}
 		if err := beginExecRequest(ctx, cfg, res); err != nil {
 			return res, err
 		}
-		cfg.Skills.refresh() // the required skills as they are now, for this turn's gate (ADR-013 D17)
 		turn, terr := meter.request(ctx, cfg, definitions, &history, res)
 		if terr != nil {
 			return res, terr
@@ -227,7 +228,7 @@ func runExecTurn(ctx context.Context, cfg ExecLoopConfig, definitions []provider
 	}
 	defer func() { _ = w.Close() }()
 	var turn execTurn
-	req := &provider.ChatRequest{Tools: definitions, Messages: withSystemPrompt(cfg.SystemPrompt, history), Model: cfg.Session.ModelID,
+	req := &provider.ChatRequest{Tools: definitions, Messages: withSystemPrompt(cfg.systemPrompt(), history), Model: cfg.Session.ModelID,
 		MaxTokens: ResolveMaxOutput(cfg.Session.Provider, cfg.Session.ModelID, cfg.MaxTokens)}
 	for ev := range cfg.Streamer.Stream(ctx, req) {
 		switch {
@@ -446,3 +447,8 @@ func loopWith(cfg ExecLoopConfig, sink tool.EventSink) (*tool.Loop, error) {
 	}
 	return loop, err
 }
+
+// systemPrompt is the system prompt of this turn's request: the session's base prompt followed by the listing block
+// of the turn's skills snapshot (ADR-013 D7, D17). It is built at request time and never stored, so the context
+// estimate and the request both see the block as it is now.
+func (c *ExecLoopConfig) systemPrompt() string { return c.Offer.block(c.SystemPrompt) }

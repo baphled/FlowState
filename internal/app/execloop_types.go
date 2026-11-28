@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"sync"
 
 	"github.com/baphled/flowstate/internal/provider"
 	"github.com/baphled/flowstate/internal/skill"
@@ -43,8 +44,8 @@ type ExecLoopConfig struct {
 	// the model-table default (ResolveMaxOutput).
 	MaxTokens int64
 	// SystemPrompt, when non-empty, is sent as a message of role system first
-	// in every provider request of the loop. It is not persisted as an event
-	// and is not part of replayed history.
+	// in every provider request of the loop, followed by the listing block of Offer when it has one
+	// (systemPrompt). It is not persisted as an event and is not part of replayed history.
 	SystemPrompt string
 	// Compaction is the config's compaction object; its zero value means the ADR-010
 	// defaults. It decides the automatic compaction before each provider request.
@@ -55,6 +56,10 @@ type ExecLoopConfig struct {
 	// Hooks is the loaded root hook set (ADR-012 D22); nil is the empty set. The loop fires its tool.before
 	// hooks as a gate before every allowed call.
 	Hooks HookSet
+	// Offer is the session's skills offer, re-read before each provider request (ADR-013 D17): one snapshot of
+	// the run's skills roots serves that turn's listing block, which is built at request time after SystemPrompt,
+	// and the gate. Nil when the session is offered no skills and requires none.
+	Offer *skillOffer
 	// Skills is the requirement of a session whose profile lists requires_skills (ADR-013 D10, D17): nil when
 	// nothing is required, which is every root. The loop seeds it from the session's log, refreshes the required
 	// files before each provider request and hands it to the gate of every tool call, after the allowlist.
@@ -85,6 +90,30 @@ type execOverflow struct {
 	cause error
 }
 
+// skillSet is the run's skills as the run read them when it started: the roots, kept so a session re-reads them
+// before each provider request (ADR-013 D17), and what they held then, which start validation holds profiles to.
+type skillSet struct {
+	roots  []skill.Root
+	loaded []skill.Skill
+}
+
+// skillOffer is a session's offer of the run's skills (ADR-013 D6, D7, D17): the offer list, the profile's body, the
+// required names and a snapshot of the roots, re-read before each provider request through a cache keyed by (path,
+// mtime, size). The snapshot, one per turn, serves the listing block, skill.load's catalog and the gate. The
+// mutex orders the turn's refresh against the tool calls of the turn before.
+type skillOffer struct {
+	roots    []skill.Root
+	entries  []string // the offer list: skills_default (byName) or the profile's skills
+	byName   bool
+	required []string
+	empty    bool // nothing was offered at the start: the definition of skill.load says so
+	cache    *skill.Cache
+	mu       sync.RWMutex
+	loaded   []skill.Skill
+	offered  []SkillEntry
+	dirs     map[string]string // the skills root holding each offered skill
+}
+
 // sessionSkills is what the loop needs to hold a session to its profile's requires_skills (ADR-013 D10, D17):
 // the required names in the profile's order, the run's loaded skills (the files to re-read), the hashes the
 // session's own log records as loaded (seeded when the loop starts, then kept by the one writer of skill.loaded)
@@ -92,8 +121,6 @@ type execOverflow struct {
 // request, uncached while its hash is apart from the log's, so a skill changed mid-run is unmet until re-loaded.
 type sessionSkills struct {
 	required []string
-	loaded   []skill.Skill
-	cache    *skill.Cache
 	log      map[string]skill.Skill // the SKILL.md loads the session's log holds, by name, as loaded
 	current  map[string]skill.Skill // the required skills as they are now, by name; a missing or invalid one is absent
 	reminded bool                   // a skill.reminder follows the log's most recent turn.start (seeded from the log, then kept)
