@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/baphled/flowstate/internal/agent"
+	"github.com/baphled/flowstate/internal/provider"
 	"github.com/baphled/flowstate/internal/session"
 	"github.com/baphled/flowstate/internal/skill"
 	"github.com/baphled/flowstate/internal/store"
@@ -191,7 +192,8 @@ func newSessionSkills(loaded []skill.Skill, required []string) *sessionSkills {
 
 // seedLog records the SKILL.md loads the session's own log holds so far, by the engine and at the hash each
 // recorded (a load naming SKILL.md included, as the tool delivers it): an earlier run of a resumed session counts,
-// a parent's never does (ADR-013 D12); once, when the loop starts. A nil sessionSkills seeds nothing.
+// a parent's never does (ADR-013 D12); once, when the loop starts. It also reads whether the reminder was given
+// in the current window (note). A nil sessionSkills seeds nothing.
 func (s *sessionSkills) seedLog(ctx context.Context, st *store.Store, sessionID string) error {
 	if s == nil {
 		return nil
@@ -201,6 +203,7 @@ func (s *sessionSkills) seedLog(ctx context.Context, st *store.Store, sessionID 
 		return err
 	}
 	for _, e := range events {
+		s.note(e)
 		if e.Type != TypeSkillLoaded || e.Actor != session.ActorEngine {
 			continue
 		}
@@ -249,10 +252,8 @@ func (s *sessionSkills) refresh() {
 // Unmet implements tool.SkillRequirement: the first required skill, in the profile's order, not loaded at the
 // hash it has now; missing or invalid at this turn is unmet.
 func (s *sessionSkills) Unmet() string {
-	for _, name := range s.required {
-		if now, ok := s.current[name]; !ok || s.log[name].SHA256 != now.SHA256 {
-			return name
-		}
+	if names := s.unmetNames(); len(names) > 0 {
+		return names[0]
 	}
 	return ""
 }
@@ -405,4 +406,143 @@ func skillListingBlock(offered []SkillEntry, required []string) string {
 		total += len(line)
 	}
 	return b.String() + skillListingClose
+}
+
+// TypeSkillReminder is the event the engine appends when a provider turn ends with text only while a required
+// skill is unmet (ADR-013 D10): actor engine, payload {names}, the unmet names in the profile's requires_skills
+// order. It is projected as a user-role message (skillReminderText) by the live loop, the rebuild,
+// LoadSessionHistory and the compaction readers. It cannot be a user.message: the history validator takes that
+// type from the actor user alone.
+const TypeSkillReminder = "skill.reminder"
+
+// skillReminderText is the user-role message a skill.reminder is projected as, in every reader: the fixed text with
+// the names joined by ", ".
+func skillReminderText(names []string) string {
+	return "skill_required: load " + strings.Join(names, ", ") + " with skill.load before answering"
+}
+
+// reminderNames reads the names of a skill.reminder payload; nil when it holds none or is not that shape.
+func reminderNames(payloadJSON string) []string {
+	var p struct {
+		Names []string `json:"names"`
+	}
+	if json.Unmarshal([]byte(payloadJSON), &p) != nil {
+		return nil
+	}
+	return p.Names
+}
+
+// reminderMessage is the user message the rebuild makes of a skill.reminder event.
+func reminderMessage(e store.RecordedEvent) (provider.Message, bool) {
+	names := reminderNames(e.PayloadJSON)
+	return provider.Message{Role: "user", Content: skillReminderText(names)}, len(names) > 0
+}
+
+// note folds one event of the session's log into the reminder state: a turn.start opens a window with no
+// reminder given and a skill.reminder closes it, so "given" is a reminder after the most recent turn.start
+// (turn.start is written once per task or resume brief, never per provider call). The one-shot awaiting flag is the
+// reminder turn itself: set by the reminder, cleared by the next assistant.message, so a resume without a brief
+// seeds it only from a log that ends reminder-then-nothing.
+func (s *sessionSkills) note(e store.RecordedEvent) {
+	switch e.Type {
+	case session.TypeTurnStart:
+		s.reminded, s.awaiting = false, false
+	case TypeSkillReminder:
+		if e.Actor == session.ActorEngine {
+			s.reminded, s.awaiting = true, true
+		}
+	case TypeAssistantMessage:
+		s.awaiting = false // the reminder turn answered: only a log ending reminder-then-nothing still awaits it
+	}
+}
+
+// unmetNames are the required skills not loaded at the hash they have at this turn, in the profile's order; nothing
+// for a session with no requirement.
+func (s *sessionSkills) unmetNames() []string {
+	if s == nil {
+		return nil
+	}
+	var out []string
+	for _, name := range s.required {
+		if now, ok := s.current[name]; !ok || s.log[name].SHA256 != now.SHA256 {
+			out = append(out, name)
+		}
+	}
+	return out
+}
+
+// endTextOnlyTurn settles a provider turn that made no tool call: the turn.after hooks first, then the
+// requirement. With every required skill loaded the session finishes as before. With one unmet and no reminder
+// given in the window, the engine appends a skill.reminder and the loop gives the model one more turn (true); with
+// the reminder given, or no turn left for the extra one, the session fails skill_required.
+func endTextOnlyTurn(ctx context.Context, cfg *ExecLoopConfig, res *ExecLoopResult, history *[]provider.Message, meter *compactRun) (bool, error) {
+	if err := fireTurnAfter(ctx, cfg, res, 0); err != nil {
+		return false, err
+	}
+	names := cfg.Skills.unmetNames()
+	if len(names) == 0 {
+		return false, nil
+	}
+	if cfg.Skills.reminded || res.Turns >= cfg.MaxTurns {
+		return false, failExecSkillRequired(ctx, cfg, names)
+	}
+	w, err := cfg.Store.NewEventWriter(ctx, cfg.Session.ID)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = w.Close() }()
+	if _, err := w.Append(ctx, session.ActorEngine, TypeSkillReminder, map[string]any{"names": names}); err != nil {
+		return false, err
+	}
+	cfg.Skills.reminded, cfg.Skills.awaiting = true, true
+	reminder := []provider.Message{{Role: "user", Content: skillReminderText(names)}}
+	*history = append(*history, reminder...)
+	meter.afterResults(reminder)
+	return true, nil
+}
+
+// endAwaiting reports whether this turn was the reminder turn and clears the flag: the reminder turn is judged once,
+// on every path, so a later turn that ends unmet is only gated call by call.
+func (s *sessionSkills) endAwaiting() bool {
+	if s == nil {
+		return false
+	}
+	was := s.awaiting
+	s.awaiting = false
+	return was
+}
+
+// endToolTurn settles a provider turn whose calls ran: the turn.after hooks (before the turn-limit check, so a
+// stop on the last allowed turn wins, ADR-012 D19), then, when this was the reminder turn, a requirement still
+// unmet at the end of it fails the session skill_required (the reminder turn is the model's one more turn;
+// it wins over max_turns when the limit was also reached). Any other turn is gated call by call only.
+// Otherwise a model that still wants to continue at the turn limit fails max_turns after the last turn's results
+// are recorded; a cancel during this turn's calls is a cancellation, not a success.
+func endToolTurn(ctx context.Context, cfg *ExecLoopConfig, res *ExecLoopResult, calls int) error {
+	if err := fireTurnAfter(ctx, cfg, res, calls); err != nil {
+		return err
+	}
+	if names := cfg.Skills.unmetNames(); cfg.Skills.endAwaiting() && len(names) > 0 {
+		return failExecSkillRequired(ctx, cfg, names)
+	}
+	if res.Turns < cfg.MaxTurns {
+		return nil
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return failExecLimit(ctx, cfg, res.Turns)
+}
+
+// failExecSkillRequired fails the run with the terminal reason skill_required, as failExecLimit does for
+// max_turns: the provider.error event is written before the session is marked failed. Only ErrSkillRequired is
+// wrapped, so the code is skill_required whether or not the turn limit was also reached.
+func failExecSkillRequired(ctx context.Context, cfg *ExecLoopConfig, names []string) error {
+	cause := fmt.Errorf("%w: the model ended its turn without loading %s", ErrSkillRequired, strings.Join(names, ", "))
+	w, err := cfg.Store.NewEventWriter(ctx, cfg.Session.ID)
+	if err != nil {
+		return fmt.Errorf("%w: record skill required: %w", cause, err)
+	}
+	defer func() { _ = w.Close() }()
+	return failExecTerminal(ctx, w, cfg.Store, cfg.Session.ID, cause, CodeSkillRequired)
 }

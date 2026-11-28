@@ -343,6 +343,10 @@ func spanEntries(span, log []store.RecordedEvent) []string {
 			out = append(out, "[User]: "+clip(payloadFieldText(e.PayloadJSON, "task"), CompactTextClip)+"\n")
 		case TypeUserMessage:
 			out = append(out, "[User]: "+clip(payloadFieldText(e.PayloadJSON, "content"), CompactTextClip)+"\n")
+		case TypeSkillReminder:
+			if names := reminderNames(e.PayloadJSON); len(names) > 0 {
+				out = append(out, "[User]: "+clip(skillReminderText(names), CompactTextClip)+"\n")
+			}
 		case TypeAssistantMessage:
 			out = append(out, "[Assistant]: "+clip(payloadFieldText(e.PayloadJSON, "content"), CompactTextClip)+"\n")
 		case tool.TypeToolCall:

@@ -101,6 +101,8 @@ func replayedType(e store.RecordedEvent, facts replayFacts) bool {
 	switch e.Type {
 	case session.TypeTurnStart, TypeUserMessage:
 		return true
+	case TypeSkillReminder:
+		return len(reminderNames(e.PayloadJSON)) > 0 // a user message the rebuild sends; never a cut point (cutEligible)
 	case TypeAssistantMessage:
 		return !facts.dropped[e.Seq]
 	case tool.TypeToolCall:
@@ -122,6 +124,8 @@ func replayedBytes(e store.RecordedEvent, facts replayFacts) int {
 	switch e.Type {
 	case session.TypeTurnStart:
 		return len(payloadFieldText(e.PayloadJSON, "task"))
+	case TypeSkillReminder:
+		return len(skillReminderText(reminderNames(e.PayloadJSON)))
 	case TypeUserMessage, TypeAssistantMessage:
 		return len(payloadFieldText(e.PayloadJSON, "content"))
 	case tool.TypeToolCall:
@@ -152,7 +156,7 @@ func newReplayFacts(events []store.RecordedEvent) replayFacts {
 		switch {
 		case e.Type == TypeAssistantMessage:
 			open = e.Seq
-		case e.Type == session.TypeTurnStart || e.Type == TypeUserMessage:
+		case e.Type == session.TypeTurnStart || e.Type == TypeUserMessage || e.Type == TypeSkillReminder:
 			open = -1
 		case e.Type == tool.TypeToolCall && f.answered[payloadFieldText(e.PayloadJSON, "tool_call_id")]:
 			open = -1

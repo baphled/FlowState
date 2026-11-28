@@ -239,3 +239,17 @@ var _ = Describe("The history a loop sends and the history rebuilt from its log"
 		Expect(assistantTexts(resume.reqs[0].Messages)).To(Equal([]string{"thought one", "thought two"}))
 	})
 })
+
+var _ = Describe("rebuildHistory of a skill.reminder (ADR-013 packet 5c)", func() {
+	It("sends it as a user message with the fixed text, between the text-only turn and the next", func() {
+		Expect(rebuildHistory([]store.RecordedEvent{
+			taskEvent("task"), saidEvent("text only"), logEvent(TypeSkillReminder, map[string]any{"names": []string{"a", "b"}}), saidEvent("then"), callEvent("c1"), resultEvent("c1"),
+		})).To(Equal([]provider.Message{userMsg("task"), assistantMsg("text only"),
+			userMsg("skill_required: load a, b with skill.load before answering"), assistantMsg("then", "c1"), wantResult("c1")}))
+	})
+
+	It("sends nothing for a reminder with no names", func() {
+		Expect(rebuildHistory([]store.RecordedEvent{taskEvent("task"), logEvent(TypeSkillReminder, map[string]any{"names": []string{}})})).
+			To(Equal([]provider.Message{userMsg("task")}))
+	})
+})
