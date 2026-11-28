@@ -38,3 +38,29 @@ var _ = Describe("ErrorCode for the hook errors", func() {
 		Expect(ErrorCode(fmt.Errorf("%w: %w", ErrHookRefused, session.ErrUsage))).To(Equal(CodeUsage))
 	})
 })
+
+// ADR-013 packet 5d pins the terminal code's contract by driving the mapping with the sentinel itself: nothing
+// produces ErrSkillRequired until packet 5c, the reminder turn.
+var _ = Describe("ErrorCode for the skill_required error (ADR-013 packet 5d)", func() {
+	It("maps ErrSkillRequired onto skill_required", func() {
+		Expect(ErrorCode(ErrSkillRequired)).To(Equal(CodeSkillRequired))
+	})
+	It("maps a wrapped ErrSkillRequired onto skill_required", func() {
+		Expect(ErrorCode(fmt.Errorf("%w: tdd was not loaded after the reminder", ErrSkillRequired))).To(Equal("skill_required"))
+	})
+	It("reports skill_required, not max_turns, when the last permitted turn was text-only", func() {
+		Expect(ErrorCode(fmt.Errorf("%w: %w", ErrMaxTurns, ErrSkillRequired))).To(Equal(CodeSkillRequired))
+	})
+	It("reports skill_required, not max_turns, whichever order the producer joins them in", func() {
+		Expect(ErrorCode(fmt.Errorf("%w: %w", ErrSkillRequired, ErrMaxTurns))).To(Equal(CodeSkillRequired))
+	})
+	It("keeps budget_exceeded when a budget stop is joined with ErrSkillRequired", func() {
+		Expect(ErrorCode(fmt.Errorf("%w: %w", ErrBudgetExceeded, ErrSkillRequired))).To(Equal(CodeBudgetExceeded))
+	})
+	It("reports skill_required when ErrOutputTruncated is joined with it", func() {
+		Expect(ErrorCode(fmt.Errorf("%w: %w", ErrOutputTruncated, ErrSkillRequired))).To(Equal(CodeSkillRequired))
+	})
+	It("reports skill_required when a hook stop is joined with it", func() {
+		Expect(ErrorCode(fmt.Errorf("%w: %w", ErrHookStop, ErrSkillRequired))).To(Equal(CodeSkillRequired))
+	})
+})

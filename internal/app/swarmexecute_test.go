@@ -387,6 +387,11 @@ var _ = Describe("ExecuteSwarm", func() {
 		Expect(execStop{res.Status, res.Reason, f.gateRan()}).To(Equal(execStop{SwarmExecFailed, CodeOutputTruncated, false}))
 	})
 
+	It("maps a coordinator that failed for skill_required onto its code, ahead of max_turns", func() {
+		status, reason, err := classifyCoordinatorStop(ctx, fmt.Errorf("%w: %w", ErrMaxTurns, ErrSkillRequired))
+		Expect(execStop{status, reason, err == nil}).To(Equal(execStop{SwarmExecFailed, CodeSkillRequired, true}))
+	})
+
 	It("carries ErrOutputTruncated as the cause of a coordinator cut off twice", func() {
 		f.scripts.byRole["coord-body"] = [][]provider.StreamEvent{lengthTurn("I"), lengthTurn("I")}
 		Expect(errors.Is(f.execute(ctx).Cause, ErrOutputTruncated)).To(BeTrue())

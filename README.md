@@ -531,12 +531,15 @@ request through a cache keyed by (path, mtime, size): a skill whose load matches
 that is unmet (not loaded yet, or changed) is read once uncached, so a skill edited mid-run is unmet again until the
 model re-loads it and the re-load converges even after a same-size rewrite that kept the mtime, the one change the
 cache cannot see. A text-only turn that ends with an unmet requirement still **completes** the session: the reminder
-and the terminal `skill_required` code are not built yet (below).
+is not built yet (below). The terminal `skill_required` code is defined (exit 5, HTTP 409, session `failed`; a child
+fails with reason `skill_required`; a text-only last permitted turn fails it, not `max_turns`) but nothing produces it
+until the reminder turn.
 
-Not built yet: the text-only reminder (`skill.reminder`) and the terminal `skill_required` reason; the listing block
-rebuilt from a fresh read of the roots at request time (a changed description shows after a resume), with it the
-root's own refresh, and the swarm coordinator's own session being held to its `requires_skills` (its packet children
-are); `agents validate` checking names against the loaded set and printing the warnings; the skills flags on `serve`.
+Not built yet: the text-only reminder (`skill.reminder`), the one producer of the terminal `skill_required` reason
+(exit 5, HTTP 409: defined, but nothing produces it until that packet); the listing block rebuilt from a fresh read of
+the roots at request time (a changed description shows after a resume), with it the root's own refresh, and the swarm
+coordinator's own session being held to its `requires_skills` (its packet children are); `agents validate` checking
+names against the loaded set and printing the warnings; the skills flags on `serve`.
 
 `skills list`, `skills validate`, `session run` and `swarm run --execute` take `--skills` and `--skills-path`; every
 other command, `serve` included, refuses them with a usage error (exit 2), as does an unknown scope or a relative
@@ -596,12 +599,11 @@ included.
   `profile`, `packet`, `status`, `turns`), `gates` (`name`, `passed`, `interrupted`) and `packets` (the admission
   decision, with a `reason` for a refusal and the admitting child as `evidence`).
 - Exit codes: 0 accepted; 8 `not_accepted` or `gate_failed` (as for the receipts-only run); a failed coordinator
-  keeps its own class (3 provider error, 5 budget, `max_turns`, `output_truncated` or `hook_stop` (a coordinator
-  stopped by a `turn.after` hook), 1 anything else, including a passed deadline); 130 cancelled by SIGINT, SIGTERM
-  or SIGHUP, with the children settled so no session stays
-  active; 2 usage errors, which include a manifest with no coordinator or a role with no profile, and 4
-  `config_invalid`, such as a profile in both directories under `--agents both`. A refused run creates no session or
-  run.
+  keeps its own class (3 provider error, 5 budget, `max_turns`, `output_truncated`, `skill_required` or `hook_stop` (a
+  coordinator stopped by a `turn.after` hook), 1 anything else, including a passed deadline); 130 cancelled by SIGINT,
+  SIGTERM or SIGHUP, with the children settled so no session stays active; 2 usage errors, which include a manifest
+  with no coordinator or a role with no profile, and 4 `config_invalid`, such as a profile in both directories under
+  `--agents both`. A refused run creates no session or run.
 - Gates run as plain argv (no shell) in the workdir. A gate that executes a file the swarm's write-capable roles can
   write (`./check.sh`) runs what they wrote, and a stale `REVIEW.md` from an earlier run satisfies `test -s REVIEW.md`:
   use a fresh workdir per run.
@@ -617,7 +619,7 @@ included.
 | 2 | Usage error, or `hook_refused` (a `user.prompt` hook refused the run before any provider request) |
 | 3 | Provider error |
 | 4 | `config_invalid`: bad configuration, an unopenable database, or a failed crash recovery or steering drain |
-| 5 | Budget stop (the session is paused), `max_turns` (the turn limit reached while still requesting tools; failed), `output_truncated` (a tool-loop turn cut off at the output cap twice; failed), or `hook_stop` (a `turn.after` hook stopped the run; root runs are paused) |
+| 5 | Budget stop (the session is paused), `max_turns` (the turn limit reached while still requesting tools; failed), `output_truncated` (a tool-loop turn cut off at the output cap twice; failed), `hook_stop` (a `turn.after` hook stopped the run; root runs are paused), or `skill_required` (a required skill still not loaded after the reminder turn; failed; nothing produces it until ADR-013 packet 5c) |
 | 6 | The session is already terminal |
 | 7 | Replay found a corrupt log |
 | 8 | A swarm run, receipts-only or `--execute`, was not accepted (failed gate or rejected packet), or a receipt is invalid |
@@ -768,7 +770,7 @@ op run --env-file zai.env -- flowstate session run <id>
 unless `FLOWSTATE_SERVE_TOKEN` is set, which then becomes a required bearer token. Request bodies are capped at 1 MiB
 and decoded strictly. Errors use the same `{code, message}` body as the command line, with the status for each code.
 A 409 has several causes; the body `code` tells them apart (`session_terminal`, `session_cancelled`, `budget_exceeded`,
-`max_turns`, `output_truncated`, `hook_stop`, `session_busy`).
+`max_turns`, `output_truncated`, `hook_stop`, `skill_required`, `session_busy`).
 
 | Endpoint | Purpose |
 | --- | --- |

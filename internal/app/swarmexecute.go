@@ -341,6 +341,8 @@ func classifyCoordinatorStop(ctx context.Context, err error) (status, reason str
 		return interruptedSwarm(ctx)
 	case errors.Is(err, ErrBudgetExceeded):
 		return SwarmExecFailed, "budget_exhausted", nil
+	case errors.Is(err, ErrSkillRequired):
+		return SwarmExecFailed, CodeSkillRequired, nil
 	case errors.Is(err, ErrMaxTurns):
 		return SwarmExecFailed, CodeMaxTurns, nil
 	case errors.Is(err, ErrOutputTruncated):
