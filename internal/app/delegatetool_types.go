@@ -48,6 +48,8 @@ type DelegateToolConfig struct {
 	// LoadedSkills is the root run's loaded skills (ADR-013 D3) every child, nested child and resumed child of this
 	// tool inherits: what a profile's `skills` selects from, so a child loads its own skills (D12).
 	LoadedSkills []skill.Skill
+	// SkillRoots are the run's skills roots every child inherits to re-read before each provider request (D17).
+	SkillRoots []skill.Root
 	// limiter is the cap shared down the tree and slot the descendant slot of the
 	// run this tool is bound to; both are nil for the root's own tool.
 	limiter *descendantLimiter

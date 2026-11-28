@@ -92,7 +92,7 @@ func (c *compactRun) before(ctx context.Context, cfg *ExecLoopConfig,
 	if c.failed || !ok {
 		return nil
 	}
-	overhead := estimateOverhead(cfg.SystemPrompt, definitions)
+	overhead := estimateOverhead(cfg.systemPrompt(), definitions)
 	if c.size(*history, overhead) <= limit {
 		return nil
 	}
@@ -201,7 +201,7 @@ func failExecOverflow(ctx context.Context, cfg *ExecLoopConfig, cause error) err
 func (c *compactRun) request(ctx context.Context, cfg *ExecLoopConfig, definitions []provider.ToolDefinition,
 	history *[]provider.Message, res *ExecLoopResult) (execTurn, error) {
 	limit, enabled := compactLimit(cfg)
-	overhead := estimateOverhead(cfg.SystemPrompt, definitions)
+	overhead := estimateOverhead(cfg.systemPrompt(), definitions)
 	over := enabled && c.size(*history, overhead) > limit
 	turn, err := runExecTurn(ctx, *cfg, definitions, *history, enabled)
 	res.recordTurn(turn)

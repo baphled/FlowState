@@ -132,7 +132,7 @@ func settleDelegatedPanic(ctx context.Context, req *DelegateRequest, run *delega
 // planDelegation validates the request without writing anything and returns the
 // child's registry, model and working directory, beside the skills its profile
 // offers the child, for its listing.
-func planDelegation(ctx context.Context, req *DelegateRequest) (*delegatePlan, []SkillEntry, error) {
+func planDelegation(ctx context.Context, req *DelegateRequest) (*delegatePlan, *skillOffer, error) {
 	if err := validateDelegateRequest(req); err != nil {
 		return nil, nil, err
 	}
@@ -161,7 +161,7 @@ func planDelegation(ctx context.Context, req *DelegateRequest) (*delegatePlan, [
 // skill_not_offered. The protection and the offer travel as the options handed to the
 // builder, so a custom NewRegistry receives them too and must pass them on. It returns the
 // registry, the offer (the child's listing, delegateLoopConfig) and the resolved directory.
-func childRegistry(req *DelegateRequest) (*tool.Registry, []SkillEntry, string, error) {
+func childRegistry(req *DelegateRequest) (*tool.Registry, *skillOffer, string, error) {
 	workdir, err := confineChildWorkdir(req.ParentWorkdir, req.Workdir)
 	if err != nil {
 		return nil, nil, "", err
@@ -175,10 +175,10 @@ func childRegistry(req *DelegateRequest) (*tool.Registry, []SkillEntry, string, 
 	if err := checkRequiredFresh(req.Profile, req.LoadedSkills); err != nil {
 		return nil, nil, "", err
 	}
-	offered, _, _ := selectSkills(req.LoadedSkills, req.Profile.Skills, false)
+	offer := newSkillOffer(skillSet{roots: req.SkillRoots, loaded: req.LoadedSkills}, req.Profile.Skills, req.Profile.RequiresSkills, false)
 	opts := []tool.FSOption{tool.WithProtectedDirs(req.ProtectedDirs...)}
 	if slices.Contains(req.Profile.Tools, agent.SkillLoadTool) {
-		opts = append(opts, tool.WithOfferedSkills(skillCatalog(req.LoadedSkills, offered)))
+		opts = append(opts, tool.WithOfferedSkills(offer.catalog()))
 	}
 	build := req.NewRegistry
 	if build == nil {
@@ -192,7 +192,7 @@ func childRegistry(req *DelegateRequest) (*tool.Registry, []SkillEntry, string, 
 	if _, derr := SessionToolDefinitions(registry, tools); derr != nil {
 		return nil, nil, "", fmt.Errorf("%w: profile %s tools: %v", ErrUsage, req.Profile.Name, derr)
 	}
-	return registry, offered, workdir, nil
+	return registry, offer, workdir, nil
 }
 
 // validateDelegateRequest rejects missing collaborators and a terminal parent.
@@ -337,11 +337,12 @@ func delegateLoopConfig(ctx context.Context, req *DelegateRequest, run *delegate
 	cfg := ExecLoopConfig{
 		Store: req.Store, Session: child, Streamer: req.Streamer, Registry: registry,
 		Allowlist: req.Profile.Tools,
-		// The listing follows the profile's body, in the profile's own order (ADR-013 D7), naming what it requires.
-		MaxTurns: grant, SystemPrompt: withSkillBlock(req.Profile.Body, skillListingBlock(run.offered, req.Profile.RequiresSkills)),
+		// The listing follows the profile's body, in the profile's own order (ADR-013 D7), naming what it requires;
+		// it is built at request time from the turn's snapshot (Offer).
+		MaxTurns: grant, SystemPrompt: req.Profile.Body, Offer: run.offered,
 		Compaction: req.Compaction, ProfileWindow: req.Profile.ContextWindow,
 		Hooks: emptyHookSet(req.Hooks), Workdir: run.workdir, Agent: req.Profile.Name, Depth: max(len(chain), 1),
-		Skills: newSessionSkills(req.LoadedSkills, req.Profile.RequiresSkills),
+		Skills: newSessionSkills(req.Profile.RequiresSkills),
 	}
 	if run.lease != nil {
 		cfg.Lease = run.lease

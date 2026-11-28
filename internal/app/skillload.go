@@ -33,20 +33,20 @@ const TypeSkillLoaded = "skill.loaded"
 // so a run that names no skill never reads a skills directory; an unset scope with something offered is
 // config_invalid, before any event is written (the zero scope never loads the user directory). The roots are the
 // request's scope and paths, the project directory under the project root and never the workdir (as for hooks).
-// This is the one read of the directories the run makes: a skill directory edited mid-run changes the next
-// run's listing, while a session that requires a skill re-reads that file before each turn (sessionSkills, D17).
-func runSkills(req SessionExecLoopRequest, profiles []agent.Profile) ([]skill.Skill, error) {
+// This is the read that validates the run at its start; each session then re-reads the roots it is handed before
+// every provider turn (skillOffer, D17), so a skill directory edited mid-run changes the next request.
+func runSkills(req SessionExecLoopRequest, profiles []agent.Profile) (skillSet, error) {
 	offers := len(req.SkillsDefault) > 0 || slices.ContainsFunc(profiles, func(p agent.Profile) bool { return len(p.Skills) > 0 })
 	if !offers {
-		return nil, nil
+		return skillSet{}, nil
 	}
 	roots, err := SkillsRoots(SkillsRequest{Scope: req.SkillsScope, ProjectRoot: HooksProjectRoot(req), Paths: req.SkillsPaths})
 	if err != nil {
-		return nil, err
+		return skillSet{}, err
 	}
-	loaded := skill.Load(roots).Skills
-	_, err = checkProfileSkills(profiles, loaded)
-	return loaded, err
+	set := skillSet{roots: roots, loaded: skill.Load(roots).Skills}
+	_, err = checkProfileSkills(profiles, set.loaded)
+	return set, err
 }
 
 // selectSkills is what an offer list selects from the run's loaded skills (ADR-013 D6). An exact entry is that
@@ -181,13 +181,93 @@ func checkRequiredFresh(p agent.Profile, loaded []skill.Skill) error {
 	return checkRequiredSkills(p, fresh)
 }
 
-// newSessionSkills is the requirement of a session whose profile requires required over the run's loaded skills;
-// nil when nothing is required, so a session without a requirement never pays for one.
-func newSessionSkills(loaded []skill.Skill, required []string) *sessionSkills {
+// newSessionSkills is the requirement of a session whose profile requires required; nil when nothing is
+// required, so a session without a requirement never pays for one.
+func newSessionSkills(required []string) *sessionSkills {
 	if len(required) == 0 {
 		return nil
 	}
-	return &sessionSkills{required: required, loaded: loaded, cache: &skill.Cache{}, log: map[string]skill.Skill{}}
+	return &sessionSkills{required: required, log: map[string]skill.Skill{}}
+}
+
+// newSkillOffer is a session's offer of the run's skills: entries is its offer list (byName for the root), required
+// its requires_skills and set what the run read at its start, the first snapshot. Nothing offered and nothing
+// required is nil: such a session never reads a skills directory.
+func newSkillOffer(set skillSet, entries, required []string, byName bool) *skillOffer {
+	if len(entries) == 0 && len(required) == 0 {
+		return nil
+	}
+	o := &skillOffer{roots: set.roots, entries: entries, byName: byName, required: required, cache: &skill.Cache{}}
+	o.apply(set.loaded)
+	o.empty = len(o.offered) == 0
+	return o
+}
+
+// apply makes loaded the snapshot: what the offer list selects from it, and where each offered skill is held.
+func (o *skillOffer) apply(loaded []skill.Skill) {
+	offered, _, _ := selectSkills(loaded, o.entries, o.byName)
+	dirs := make(map[string]string, len(offered))
+	for _, s := range loaded {
+		dirs[s.Name] = filepath.Dir(filepath.Dir(s.Path)) // the directory above the skill's own: os.OpenRoot follows a symlink in its argument
+	}
+	for name := range dirs {
+		if !slices.ContainsFunc(offered, func(e SkillEntry) bool { return e.Name == name }) {
+			delete(dirs, name)
+		}
+	}
+	o.mu.Lock()
+	o.loaded, o.offered, o.dirs = loaded, offered, dirs
+	o.mu.Unlock()
+}
+
+// refresh is the turn's one discovery (ADR-013 D17), before the request is built: the run's roots through the
+// cache, so an unchanged SKILL.md costs one stat. A session with no roots keeps the snapshot it has. Nil refreshes
+// nothing.
+func (o *skillOffer) refresh() {
+	if o == nil || len(o.roots) == 0 {
+		return
+	}
+	o.apply(skill.LoadCached(o.roots, o.cache).Skills)
+}
+
+// block is the listing of this turn's snapshot, the required line included, after base; the prompt as the session
+// built it before the block moved to request time when nothing changed. Nil is base alone.
+func (o *skillOffer) block(base string) string {
+	if o == nil {
+		return base
+	}
+	o.mu.RLock()
+	defer o.mu.RUnlock()
+	return withSkillBlock(base, skillListingBlock(o.offered, o.required))
+}
+
+// current is the skill of that name in this turn's snapshot; ok is false when it is not discovered now.
+func (o *skillOffer) current(name string) (skill.Skill, bool) {
+	if o == nil {
+		return skill.Skill{}, false
+	}
+	o.mu.RLock()
+	defer o.mu.RUnlock()
+	i := slices.IndexFunc(o.loaded, func(s skill.Skill) bool { return s.Name == name })
+	if i < 0 {
+		return skill.Skill{}, false
+	}
+	return o.loaded[i], true
+}
+
+// catalog is the skill.load catalog of the session: a name resolves through the snapshot of the turn, so a skill
+// added mid-run loads when it is offered and one removed is refused. A session offered nothing at its start is
+// marked None.
+func (o *skillOffer) catalog() tool.SkillCatalog {
+	if o == nil {
+		return tool.SkillCatalog{Finder: skillFinder(nil), Format: skillFormat(), None: true}
+	}
+	find := func(name string) (string, error) {
+		o.mu.RLock()
+		defer o.mu.RUnlock()
+		return skillFinder(o.dirs)(name)
+	}
+	return tool.SkillCatalog{Finder: find, Format: skillFormat(), None: o.empty}
 }
 
 // seedLog records the SKILL.md loads the session's own log holds so far, by the engine and at the hash each
@@ -226,25 +306,22 @@ func (s *sessionSkills) record(loaded tool.LoadedSkill) {
 	}
 }
 
-// refresh reads each required skill again through the cache before a provider request (ADR-013 D17), the current
-// turn's view: a hash apart from the logged one (not loaded yet, or changed) is read once more, uncached, since
-// skill.load reads fresh and a same-size rewrite under the old mtime is the one change the cache cannot see.
-// A nil one refreshes nothing.
-func (s *sessionSkills) refresh() {
+// refresh takes each required skill from the turn's snapshot of the offer (ADR-013 D17), the current turn's view: a
+// hash apart from the logged one (not loaded yet, or changed) is read once more, uncached, since skill.load reads
+// fresh and a same-size rewrite under the old mtime is the one change the cache cannot see. A skill the snapshot
+// does not hold is gone or invalid: unmet. A nil one refreshes nothing.
+func (s *sessionSkills) refresh(o *skillOffer) {
 	if s == nil {
 		return
 	}
 	s.current = make(map[string]skill.Skill, len(s.required))
-	for _, l := range s.loaded {
-		if !slices.Contains(s.required, l.Name) {
-			continue
-		}
-		now, ok := s.cache.Current(l)
-		if ok && now.SHA256 != s.log[l.Name].SHA256 {
-			now, ok = s.cache.Fresh(l)
+	for _, name := range s.required {
+		now, ok := o.current(name)
+		if ok && now.SHA256 != s.log[name].SHA256 {
+			now, ok = o.cache.Fresh(now)
 		}
 		if ok {
-			s.current[l.Name] = now
+			s.current[name] = now
 		}
 	}
 }
@@ -256,25 +333,6 @@ func (s *sessionSkills) Unmet() string {
 		return names[0]
 	}
 	return ""
-}
-
-// skillCatalog is the skill.load catalog of an offer: each offered skill resolves to the skills root holding it
-// and opens through it, never directly, so any other name is not offered and no message carries a path. An empty
-// offer refuses every name as not offered and is marked None, so the tool's definition says so: a profile that lists
-// skill.load keeps the tool whatever it is offered (childRegistry), while the root, offered nothing, registers none
-// (rootRegistry).
-func skillCatalog(loaded []skill.Skill, offered []SkillEntry) tool.SkillCatalog {
-	byName := make(map[string]skill.Skill, len(loaded))
-	for _, s := range loaded {
-		byName[s.Name] = s
-	}
-	roots := make(map[string]string, len(offered))
-	for _, e := range offered {
-		if s, ok := byName[e.Name]; ok {
-			roots[e.Name] = filepath.Dir(filepath.Dir(s.Path)) // the directory above the skill's own: os.OpenRoot follows a symlink in its argument
-		}
-	}
-	return tool.SkillCatalog{Finder: skillFinder(roots), Format: skillFormat(), None: len(offered) == 0}
 }
 
 // skillFinder resolves an offered name to the skills root holding it, so each skill is opened through its own root;
@@ -337,15 +395,8 @@ const (
 // open one.
 var xmlEscaper = strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;", `"`, "&quot;", "'", "&apos;")
 
-// withSkillListing is the system prompt of a session offered skills and requiring none: its listing block after
-// the session's own prompt (a session that requires skills joins its own block with withSkillBlock). Like the
-// prompt it is sent per request and never persisted or replayed.
-func withSkillListing(prompt string, offered []SkillEntry) string {
-	return withSkillBlock(prompt, skillListingBlock(offered, nil))
-}
-
-// withSkillBlock is the system prompt of a session offered skills: the listing block after the session's own
-// prompt, a blank line between, or the block alone when it has none (the root). Nothing offered is no block.
+// withSkillBlock is the system prompt of a session offered skills, per request and never persisted or replayed: the
+// listing block after the session's own prompt, a blank line between, or the block alone when it has none (the root). Nothing offered is no block.
 func withSkillBlock(prompt, block string) string {
 	switch {
 	case block == "":
@@ -366,9 +417,11 @@ func skillRequiredLine(required []string) string {
 }
 
 // skillListingBlock is the listing of a session's offered skills, in order (ADR-013 D7): the preamble, the line
-// naming the required skills when there are any, the framed entries and, when any is left out, the count line
-// after the closing tag. No entry carries a path. Nothing offered is no block. The required line is outside the
-// budget: the walk below measures the listing as if it were not there, so a required skill is never dropped.
+// naming the required skills when there are any, the framed entries and, when any is left out, the count line after
+// the closing tag. No entry carries a path. Nothing offered and nothing required is no block; a requirement whose
+// offer emptied mid-run keeps the preamble and its line, so the prompt still names what the gate waits for. The
+// required line is outside the budget: the walk below measures the listing as if it were not there, so a required
+// skill is never dropped.
 //
 // The walk is the ADR's, every size in bytes. The total starts at 204: the framing and the count-line reserve, held
 // whether or not the line is written. An entry is written in full while total plus its full line is at most 6144;
@@ -380,7 +433,10 @@ func skillRequiredLine(required []string) string {
 // 8193. Name and description are XML-escaped before they are measured.
 func skillListingBlock(offered []SkillEntry, required []string) string {
 	if len(offered) == 0 {
-		return ""
+		if len(required) == 0 {
+			return ""
+		}
+		return skillListingPreamble + skillRequiredLine(required)
 	}
 	total := skillListingFrame + skillListingReserve
 	limit := SkillListingMaxBytes - max(len(strconv.Itoa(len(offered)))-skillListingCountDigits, 0)

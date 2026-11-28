@@ -807,7 +807,7 @@ var _ = Describe("the swarm coordinator's hook set (ADR-012 D22)", func() {
 	})
 
 	It("carries the root set in the coordinator's delegate tool, so a packet child inherits it", func() {
-		tc := coordinatorToolConfig(nil, &store.Session{}, agent.Profile{}, cfg, nil, nil, nil)
+		tc := coordinatorToolConfig(nil, &store.Session{}, agent.Profile{}, cfg, nil, nil, skillSet{})
 		Expect(tc.Hooks).To(Equal(HookSet(stubHookSet("root"))))
 	})
 
@@ -817,7 +817,7 @@ var _ = Describe("the swarm coordinator's hook set (ADR-012 D22)", func() {
 	})
 
 	It("keeps an empty set empty in the coordinator's delegate tool", func() {
-		tc := coordinatorToolConfig(nil, &store.Session{}, agent.Profile{}, ExecuteSwarmConfig{}, nil, nil, nil)
+		tc := coordinatorToolConfig(nil, &store.Session{}, agent.Profile{}, ExecuteSwarmConfig{}, nil, nil, skillSet{})
 		Expect(tc.Hooks).To(BeNil())
 	})
 })
@@ -916,6 +916,22 @@ var _ = Describe("The skills of a swarm (ADR-013 D6, D12)", func() {
 		})
 	})
 
+	Describe("a coordinator whose profile requires a skill", func() {
+		BeforeEach(func() {
+			f.cfg.Profiles[0].RequiresSkills = []string{"tdd"}
+			script(callTurn(delegateCall(`{"agent":"writer","task":"[packet p1] write it"}`)), finishText("swarm done"))
+			res = f.execute(ctx)
+		})
+
+		It("is refused a tool before it loads the skill, as a child is", func() {
+			Expect(resultCodeOf(must(f.st.Replay(ctx, res.CoordinatorID)))).To(Equal(tool.SkillRequiredCode))
+		})
+
+		It("is sent the line naming it, after the preamble", func() {
+			Expect(systemMessage(coord())).To(ContainSubstring("Required before any other tool call: tdd\n"))
+		})
+	})
+
 	DescribeTable("keeps skill.load, registered and refusing, over an empty offer",
 		func(skills []string) {
 			f.cfg.Profiles[0].Skills = skills
@@ -951,13 +967,20 @@ var _ = Describe("The skills of a swarm (ADR-013 D6, D12)", func() {
 	})
 
 	It("hands the run's loaded skills to the coordinator's delegate tool, so a packet child resolves its offer", func() {
-		tc := coordinatorToolConfig(nil, &store.Session{}, agent.Profile{}, f.cfg, nil, nil, []skill.Skill{{Name: "tdd"}})
+		tc := coordinatorToolConfig(nil, &store.Session{}, agent.Profile{}, f.cfg, nil, nil, skillSet{loaded: []skill.Skill{{Name: "tdd"}}})
 		Expect(tc.LoadedSkills).To(Equal([]skill.Skill{{Name: "tdd"}}))
 	})
 
+	It("hands the run's skills roots to the coordinator's delegate tool, so a packet child re-reads them", func() {
+		roots := []skill.Root{{Dir: "d", Source: skill.SourcePath}}
+		tc := coordinatorToolConfig(nil, &store.Session{}, agent.Profile{}, f.cfg, nil, nil, skillSet{roots: roots})
+		Expect(tc.SkillRoots).To(Equal(roots))
+	})
+
 	It("follows the coordinator's body with the block of its offer", func() {
-		loop := coordinatorLoopConfig(nil, &store.Session{}, agent.Profile{Body: "b"}, f.cfg, nil, []SkillEntry{{Name: "tdd", Description: "d"}}, 1)
-		Expect(loop.SystemPrompt).To(Equal("b\n\n" + oracleListing([]SkillEntry{{Name: "tdd", Description: "d"}})))
+		offer := newSkillOffer(skillSet{loaded: []skill.Skill{{Name: "tdd", Description: "d"}}}, []string{"tdd"}, nil, false)
+		loop := coordinatorLoopConfig(nil, &store.Session{}, agent.Profile{Body: "b"}, f.cfg, nil, offer, 1)
+		Expect(loop.systemPrompt()).To(Equal("b\n\n" + oracleListing([]SkillEntry{{Name: "tdd", Description: "d"}})))
 	})
 })
 
