@@ -386,3 +386,42 @@ var _ = Describe("Bounded session history", func() {
 		})
 	})
 })
+
+var _ = Describe("a skill.reminder in the history (ADR-013 packet 5c)", func() {
+	var limits HistoryLimits
+	BeforeEach(func() {
+		limits = HistoryLimits{MaxEvents: 100, MaxMessages: 100, MaxBytes: 100000, MaxResultBytes: 10000}
+	})
+	between := func(reminder store.RecordedEvent) ([]provider.Message, error) {
+		return replaySessionHistory([]store.RecordedEvent{
+			historyRow("user.message", `{"content":"request"}`), historyRow("assistant.message", `{"content":"text only"}`), reminder,
+		}, limits)
+	}
+
+	It("is the user message with the fixed text", func() {
+		messages, err := between(historyRow(TypeSkillReminder, `{"names":["tdd","review"]}`))
+		if err != nil {
+			panic(err)
+		}
+		Expect(messages[2]).To(Equal(userMsg("skill_required: load tdd, review with skill.load before answering")))
+	})
+
+	DescribeTable("is refused",
+		func(reminder store.RecordedEvent) {
+			_, err := between(reminder)
+			Expect(err).To(MatchError(ErrInvalidHistory))
+		},
+		Entry("from the user", store.RecordedEvent{Type: TypeSkillReminder, Actor: "user", PayloadJSON: `{"names":["tdd"]}`}),
+		Entry("from a tool", store.RecordedEvent{Type: TypeSkillReminder, Actor: "tool:echo", PayloadJSON: `{"names":["tdd"]}`}),
+		Entry("with no names", historyRow(TypeSkillReminder, `{"names":[]}`)),
+		Entry("without the names field", historyRow(TypeSkillReminder, `{}`)),
+		Entry("naming an invalid skill", historyRow(TypeSkillReminder, `{"names":["Not Valid"]}`)),
+		Entry("naming a skill twice", historyRow(TypeSkillReminder, `{"names":["tdd","tdd"]}`)),
+		Entry("with an unknown field", historyRow(TypeSkillReminder, `{"names":["tdd"],"extra":1}`)),
+	)
+
+	It("is refused inside a tool call and result pair", func() {
+		_, err := replaySessionHistory(append(historyBatch(), historyRow(TypeSkillReminder, `{"names":["tdd"]}`)), limits)
+		Expect(err).To(MatchError(ErrInvalidHistory))
+	})
+})

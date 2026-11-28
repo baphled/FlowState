@@ -7,9 +7,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"unicode/utf8"
 
+	"github.com/baphled/flowstate/internal/agent"
 	"github.com/baphled/flowstate/internal/provider"
 	"github.com/baphled/flowstate/internal/session"
 	"github.com/baphled/flowstate/internal/skill"
@@ -64,6 +66,8 @@ func (h *historyState) accept(event store.RecordedEvent) error {
 		return h.toolEvent(event)
 	case TypeSkillLoaded:
 		return h.skillLoaded(event)
+	case TypeSkillReminder:
+		return h.skillReminder(event)
 	case TypeAssistantDelta:
 		var payload historyMessagePayload
 		if historyDecode(event.PayloadJSON, &payload) != nil || payload.Delta == nil || len(h.pending) != 0 || !historyAssistantActor(event.Actor) {
@@ -103,6 +107,28 @@ func (h *historyState) message(event store.RecordedEvent) error {
 	}
 	h.streaming = false
 	return h.add(provider.Message{Role: role, Content: *payload.Content, ToolCalls: payload.ToolCalls})
+}
+
+// skillReminder accepts the engine's skill.reminder between turns (no call pending, no assistant stream open): actor
+// engine alone, never the user, and exactly a non-empty names list of valid skill names, at most agent.MaxRequiredSkills;
+// it is the user message skillReminderText makes of it (ADR-013 D10).
+func (h *historyState) skillReminder(event store.RecordedEvent) error {
+	var payload struct {
+		Names []string `json:"names"`
+	}
+	dec := json.NewDecoder(strings.NewReader(event.PayloadJSON))
+	dec.DisallowUnknownFields()
+	if event.Actor != session.ActorEngine || len(h.pending) != 0 || h.streaming || historyDecode(event.PayloadJSON, &payload) != nil ||
+		dec.Decode(&payload) != nil || len(payload.Names) == 0 || len(payload.Names) > agent.MaxRequiredSkills {
+		return ErrInvalidHistory
+	}
+	for i, name := range payload.Names {
+		if !skill.ValidName(name) || slices.Contains(payload.Names[:i], name) {
+			return ErrInvalidHistory
+		}
+	}
+	h.loaded = ""
+	return h.add(provider.Message{Role: "user", Content: skillReminderText(payload.Names)})
 }
 
 func historyAssistantActor(actor string) bool {

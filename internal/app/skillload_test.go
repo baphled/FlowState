@@ -1364,3 +1364,217 @@ var _ = It("checkRequiredFresh refuses, naming the bound, required files that gr
 	err := checkRequiredFresh(agent.Profile{Name: "a", RequiresSkills: []string{"tdd", "code-a", "code-b"}}, loaded)
 	Expect(err).To(MatchError(ContainSubstring("bytes of skills, over the 65536 allowed")))
 })
+
+const tddReminder = "skill_required: load tdd with skill.load before answering"
+
+// reminderRun is a gated child run to its end: its result, error and log.
+type reminderRun struct {
+	f      *gateFixture
+	res    DelegateResult
+	err    error
+	events []store.RecordedEvent
+}
+
+// runReminder runs the gated child (it requires tdd) with maxTurns turns over turns.
+func runReminder(maxTurns int, turns ...[]provider.StreamEvent) *reminderRun {
+	f := newGateFixture(turns...)
+	f.profile.MaxTurns = maxTurns
+	res, err := RunDelegatedChild(context.Background(), f.request())
+	return &reminderRun{f: f, res: res, err: err, events: must(f.st.Replay(context.Background(), res.ChildID))}
+}
+
+func (r *reminderRun) reminders() []store.RecordedEvent {
+	return slices.DeleteFunc(slices.Clone(r.events), func(e store.RecordedEvent) bool { return e.Type != TypeSkillReminder })
+}
+
+// messages are the messages of request n, the system prompt left out.
+func (r *reminderRun) messages(n int) []provider.Message {
+	return slices.DeleteFunc(slices.Clone(r.f.streamer.reqs[n].Messages), func(m provider.Message) bool { return m.Role == "system" })
+}
+
+var _ = Describe("the text-only reminder (ADR-013 packet 5c)", func() {
+	Describe("a text-only turn with the requirement unmet, then the load and the answer", func() {
+		var r *reminderRun
+		BeforeEach(func() {
+			r = runReminder(4, finishText("I know it"), callTurn(skillCall("l1", `{"name":"tdd"}`)), finishText("done"))
+		})
+
+		It("writes one skill.reminder", func() { Expect(r.reminders()).To(HaveLen(1)) })
+		It("writes it as the engine", func() { Expect(r.reminders()[0].Actor).To(Equal(session.ActorEngine)) })
+		It("carries the unmet names", func() { Expect(r.reminders()[0].PayloadJSON).To(MatchJSON(`{"names":["tdd"]}`)) })
+		It("writes it straight after the text-only turn's message", func() {
+			i := slices.IndexFunc(r.events, func(e store.RecordedEvent) bool { return e.Type == TypeSkillReminder })
+			Expect(r.events[i-1].Type).To(Equal(TypeAssistantMessage))
+		})
+		It("gives the model one more turn that carries it as a user message with the fixed text", func() {
+			Expect(r.messages(1)).To(Equal([]provider.Message{userMsg("review the change"), assistantMsg("I know it"), userMsg(tddReminder)}))
+		})
+		It("completes once the skill is loaded", func() { Expect(r.res.Status).To(Equal(DelegateStatusCompleted)) })
+		It("counts the reminder turn as a turn", func() { Expect(r.res.Turns).To(Equal(int64(3))) })
+		It("counts the reminder turn for a resume (countTurns)", func() {
+			turns, _ := countTurns(r.events)
+			Expect(turns).To(Equal(int64(3)))
+		})
+		It("draws a pool unit for the reminder turn", func() { Expect(r.f.reservation(r.res.ChildID).Consumed).To(Equal(int64(3))) })
+		It("is rebuilt from the log as the live request carried it", func() {
+			Expect(rebuildHistory(r.events[:r.reminders()[0].Seq+1])).To(Equal(r.messages(1)))
+		})
+		It("shows in the summariser's transcript", func() {
+			Expect(spanEntries(r.events, r.events)).To(ContainElement("[User]: " + tddReminder + "\n"))
+		})
+	})
+
+	It("writes no reminder for a turn that made a tool call", func() {
+		r := runReminder(4, callTurn(echoCall("r1")), callTurn(skillCall("l1", `{"name":"tdd"}`)), finishText("done"))
+		Expect(r.reminders()).To(BeEmpty())
+	})
+
+	It("writes none when the skill was loaded before the text-only turn", func() {
+		r := runReminder(4, callTurn(skillCall("l1", `{"name":"tdd"}`)), finishText("done"))
+		Expect(r.reminders()).To(BeEmpty())
+	})
+
+	Describe("a second text-only turn", func() {
+		var r *reminderRun
+		BeforeEach(func() { r = runReminder(4, finishText("one"), finishText("two"), finishText("never")) })
+
+		It("fails the child with the reason skill_required", func() { Expect(r.res.Reason).To(Equal(CodeSkillRequired)) })
+		It("ends the child failed", func() { Expect(r.f.status(r.res.ChildID)).To(Equal("failed")) })
+		It("asks for no third turn", func() { Expect(r.f.streamer.reqs).To(HaveLen(2)) })
+		It("reminds once", func() { Expect(r.reminders()).To(HaveLen(1)) })
+		It("records the terminal reason", func() {
+			terminal := r.events[len(r.events)-1]
+			Expect(payloadFieldText(terminal.PayloadJSON, "reason")).To(Equal(CodeSkillRequired))
+		})
+	})
+
+	It("fails skill_required when the reminder turn's tool calls leave the skill unloaded", func() {
+		r := runReminder(4, finishText("one"), callTurn(echoCall("r1")), finishText("never"))
+		Expect(r.res.Reason).To(Equal(CodeSkillRequired))
+	})
+
+	It("lets a tool call of the reminder turn be gated as usual", func() {
+		r := runReminder(4, finishText("one"), callTurn(echoCall("r1")), finishText("never"))
+		Expect(callCode(r.events, "r1")).To(Equal("skill_required"))
+	})
+
+	Describe("a skill edited after the reminder was obeyed", func() {
+		It("is no skill_required: the gate refuses, the model re-loads and the child completes", func() {
+			f := newGateFixture()
+			f.profile.MaxTurns = 8
+			req := f.request()
+			req.Streamer = &editingStreamer{n: 3, edit: func() { putSkill(f.root, "tdd", "Write the test second.\n") },
+				execLoopStreamer: execLoopStreamer{turns: [][]provider.StreamEvent{
+					finishText("I know it"), callTurn(skillCall("l1", `{"name":"tdd"}`)), callTurn(echoCall("r1")), callTurn(echoCall("r2")),
+					callTurn(skillCall("l2", `{"name":"tdd"}`)), finishText("done"),
+				}}}
+			res, err := RunDelegatedChild(context.Background(), req)
+			check(err)
+			Expect(res.Status).To(Equal(DelegateStatusCompleted))
+		})
+	})
+
+	Describe("the reminder turn read back from a log", func() {
+		note := func(events ...store.RecordedEvent) bool {
+			s := &sessionSkills{}
+			for _, e := range events {
+				s.note(e)
+			}
+			return s.awaiting
+		}
+		engineReminder := func() store.RecordedEvent {
+			return store.RecordedEvent{Type: TypeSkillReminder, Actor: session.ActorEngine, PayloadJSON: `{"names":["tdd"]}`}
+		}
+
+		It("awaits when the log ends reminder-then-nothing", func() {
+			Expect(note(logEvent(session.TypeTurnStart, nil), engineReminder())).To(BeTrue())
+		})
+		It("does not await once an assistant message follows the reminder", func() {
+			Expect(note(engineReminder(), logEvent(TypeAssistantMessage, map[string]any{"content": "x"}))).To(BeFalse())
+		})
+		It("does not await in a new window", func() {
+			Expect(note(engineReminder(), logEvent(session.TypeTurnStart, nil))).To(BeFalse())
+		})
+	})
+
+	It("sends the same messages after an empty text-only turn as the rebuild of the log (the empty reply is dropped)", func() {
+		r := runReminder(4, finishText(""), callTurn(skillCall("l1", `{"name":"tdd"}`)), finishText("done"))
+		Expect(r.messages(1)).To(Equal(rebuildHistory(r.events[:r.reminders()[0].Seq+1])))
+	})
+
+	It("keeps a whitespace-only reply, live and rebuilt alike", func() {
+		r := runReminder(4, finishText(" \n"), callTurn(skillCall("l1", `{"name":"tdd"}`)), finishText("done"))
+		Expect(r.messages(1)).To(Equal(rebuildHistory(r.events[:r.reminders()[0].Seq+1])))
+	})
+
+	Describe("a text-only turn that was the last permitted", func() {
+		var r *reminderRun
+		BeforeEach(func() { r = runReminder(1, finishText("one"), finishText("never")) })
+
+		It("fails skill_required, not max_turns", func() { Expect(r.res.Reason).To(Equal(CodeSkillRequired)) })
+		It("gives no extra turn", func() { Expect(r.f.streamer.reqs).To(HaveLen(1)) })
+		It("writes no reminder", func() { Expect(r.reminders()).To(BeEmpty()) })
+	})
+
+	It("counts the reminder turn against max_turns: a tool call on the last turn is max_turns", func() {
+		r := runReminder(2, finishText("one"), callTurn(skillCall("l1", `{"name":"tdd"}`)), finishText("never"))
+		Expect(r.res.Reason).To(Equal(CodeMaxTurns))
+	})
+
+	It("fails skill_required alone when the reminder turn is the last and ends unmet", func() {
+		r := runReminder(2, finishText("one"), callTurn(echoCall("r1")))
+		Expect(r.res.Reason).To(Equal(CodeSkillRequired))
+	})
+
+	Describe("a session stopped at its budget in the reminder turn", func() {
+		var (
+			f     *gateFixture
+			child *store.Session
+		)
+		BeforeEach(func() {
+			f = newGateFixture()
+			child = f.seedGatedChild(finishText("one"))
+		})
+
+		It("has written its reminder before the stop", func() {
+			events := must(f.st.Replay(context.Background(), child.ID))
+			Expect(types(events)).To(ContainElement(TypeSkillReminder))
+		})
+
+		It("reminds once more after a resume brief, a new window", func() {
+			f.streamer.turns = [][]provider.StreamEvent{finishText("two"), finishText("never")}
+			rr := f.resumeRequest(child.ID, "carry on") // a resume brief writes a turn.start
+			rr.LoadedSkills = f.loaded
+			check2(ResumeDelegatedChild(context.Background(), rr))
+			events := must(f.st.Replay(context.Background(), child.ID))
+			Expect(strings.Count(strings.Join(types(events), " "), TypeSkillReminder)).To(Equal(2))
+		})
+
+		Describe("run again in the same window, with no new turn.start", func() {
+			var (
+				streamer *execLoopStreamer
+				rerr     error
+			)
+			BeforeEach(func() {
+				req := f.request()
+				registry, offered, workdir, err := childRegistry(&req)
+				check(err)
+				cfg, err := delegateLoopConfig(context.Background(), &req, &delegateRun{child: child, grant: 3, workdir: workdir, offered: offered}, registry)
+				check(err)
+				lease, release := acquireTestLease(f.st, "exec:"+child.ID, delegateLeasePrefix+"same")
+				DeferCleanup(release)
+				streamer = &execLoopStreamer{turns: [][]provider.StreamEvent{finishText("two"), finishText("never")}}
+				cfg.Lease, cfg.Pool, cfg.TurnBudget, cfg.MaxTurns, cfg.Streamer = lease, NewBudgetPool(2), 1, 4, streamer
+				_, rerr = RunExecLoop(context.Background(), cfg)
+			})
+
+			It("does not remind twice: the reminder is derived from the log, so it asks for no further turn", func() {
+				Expect(streamer.reqs).To(HaveLen(1))
+			})
+			It("fails skill_required", func() { Expect(rerr).To(MatchError(ErrSkillRequired)) })
+		})
+	})
+})
+
+// check2 panics on the error of a call whose result the spec does not need.
+func check2(_ DelegateResult, err error) { check(err) }

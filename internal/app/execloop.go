@@ -110,9 +110,15 @@ func runExecTurns(ctx context.Context, cfg *ExecLoopConfig) (*ExecLoopResult, er
 		if terr != nil {
 			return res, terr
 		}
-		history = append(history, provider.Message{Role: "assistant", Content: turn.Content, ToolCalls: turn.Calls})
+		if reply := (provider.Message{Role: "assistant", Content: turn.Content, ToolCalls: turn.Calls}); sendable(reply) {
+			history = append(history, reply) // the rebuild's predicate: an empty reply is never sent, live or replayed
+		}
 		if len(turn.Calls) == 0 {
-			return res, fireTurnAfter(ctx, cfg, res, 0)
+			again, serr := endTextOnlyTurn(ctx, cfg, res, &history, meter)
+			if serr != nil || !again {
+				return res, serr
+			}
+			continue // the reminder turn: an ordinary turn, counted and drawn from the pool like any
 		}
 		results, rerr := executeCalls(ctx, *cfg, turn.Calls)
 		res.ToolCalls += int64(len(turn.Calls))
@@ -121,19 +127,8 @@ func runExecTurns(ctx context.Context, cfg *ExecLoopConfig) (*ExecLoopResult, er
 		}
 		history = append(history, results...)
 		meter.afterResults(results)
-		// turn.after sits before the turn-limit check: a stop on the last allowed turn wins (ADR-012 D19).
-		if herr := fireTurnAfter(ctx, cfg, res, len(turn.Calls)); herr != nil {
+		if herr := endToolTurn(ctx, cfg, res, len(turn.Calls)); herr != nil {
 			return res, herr
-		}
-		if res.Turns >= cfg.MaxTurns {
-			// The model still wants to continue and the limit is reached. A
-			// cancel during this turn's calls is a cancellation, not a
-			// success; otherwise the run fails, after the last turn's
-			// results are recorded.
-			if ctx.Err() != nil {
-				return res, ctx.Err()
-			}
-			return res, failExecLimit(ctx, cfg, res.Turns)
 		}
 	}
 	return res, nil
@@ -154,9 +149,15 @@ func (r *ExecLoopResult) recordTurn(turn execTurn) {
 // status untouched. The result wraps ErrMaxTurns and any persistence failure.
 func failExecMaxTurns(ctx context.Context, w EventWriter, st SessionRepo, sessionID string, turns int64) error {
 	cause := fmt.Errorf("%w: the model still requested tools after %d turns", ErrMaxTurns, turns)
-	payload := map[string]any{"error": cause.Error(), "reason": CodeMaxTurns, "terminal": true}
+	return failExecTerminal(ctx, w, st, sessionID, cause, CodeMaxTurns)
+}
+
+// failExecTerminal records a terminal limit failure: a provider.error event with the reason and terminal true,
+// appended before the session is marked failed. The result is cause, joined with any persistence failure.
+func failExecTerminal(ctx context.Context, w EventWriter, st SessionRepo, sessionID string, cause error, reason string) error {
+	payload := map[string]any{"error": cause.Error(), "reason": reason, "terminal": true}
 	if _, aerr := w.Append(ctx, session.ActorEngine, TypeProviderError, payload); aerr != nil {
-		return fmt.Errorf("%w: record max turns: %w", cause, aerr)
+		return fmt.Errorf("%w: record %s: %w", cause, reason, aerr)
 	}
 	if uerr := st.UpdateSessionStatus(ctx, sessionID, "failed"); uerr != nil {
 		return fmt.Errorf("%w: mark session failed: %w", cause, uerr)

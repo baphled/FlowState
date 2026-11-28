@@ -33,8 +33,8 @@ const (
 	CodeMaxTurns = "max_turns"
 	// CodeSkillRequired marks a run that ended with a required skill still not loaded: a text-only turn
 	// after the one reminder ADR-013 D10 gives, or a text-only last permitted turn (skill_required, not
-	// max_turns). A failed-terminal limit code like max_turns: exit 5, HTTP 409. ADR-013 packet 5c, the
-	// reminder turn, is its only producer; nothing produces it until that packet.
+	// max_turns). A failed-terminal limit code like max_turns: exit 5, HTTP 409. The
+	// reminder turn (skillload.go) is its only producer.
 	CodeSkillRequired = "skill_required"
 	// CodeOutputTruncated marks a run whose model finished `length` with no complete tool call,
 	// again after one retry with a doubled output cap (a limit failure, like max_turns).
@@ -85,7 +85,7 @@ var ErrHookStop = errors.New("hook_stop")
 // ErrSkillRequired reports a run that ended with a required skill still not loaded after the reminder turn
 // ADR-013 D10 gives (code skill_required, exit 5, HTTP 409): the session fails, a child fails with the
 // reason skill_required, and a text-only last permitted turn fails this way rather than max_turns.
-// Nothing produces it until ADR-013 packet 5c, the reminder turn.
+// The reminder turn (skillload.go) is its only producer.
 var ErrSkillRequired = errors.New("skill_required")
 
 // ErrorCode maps any error onto the closed error-code set of the

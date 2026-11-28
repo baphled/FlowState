@@ -530,16 +530,27 @@ file does not count as the skill, a load naming `SKILL.md` does. The required fi
 request through a cache keyed by (path, mtime, size): a skill whose load matches costs one `stat` a turn, while one
 that is unmet (not loaded yet, or changed) is read once uncached, so a skill edited mid-run is unmet again until the
 model re-loads it and the re-load converges even after a same-size rewrite that kept the mtime, the one change the
-cache cannot see. A text-only turn that ends with an unmet requirement still **completes** the session: the reminder
-is not built yet (below). The terminal `skill_required` code is defined (exit 5, HTTP 409, session `failed`; a child
-fails with reason `skill_required`; a text-only last permitted turn fails it, not `max_turns`) but nothing produces it
-until the reminder turn.
+cache cannot see. A turn that ends with text only while a required skill is unmet does not finish the session: the
+engine appends a `skill.reminder` event (actor `engine`, payload `{"names":[...]}`, the unmet names in the profile's
+order) and gives the model one more turn. The model sees it as a user message, in the live request and in every
+rebuild of the log (a resume, a compaction's tail and transcript, `LoadSessionHistory`): `skill_required: load a, b
+with skill.load before answering`. One reminder is given per turn window, and "given" is read from the log: a
+`skill.reminder` after the session's most recent `turn.start` (written once per task or resume brief), so a resumed
+session does not remind twice in the same window, while a new task or resume brief allows one again. The reminder turn
+is an ordinary turn: it counts against `max_turns`, draws a pool unit and follows the budget rule. The session then
+**fails** with `skill_required` (exit 5, HTTP 409, session `failed`; a child fails with that reason and its parent
+gets the delegate summary) in two cases: the reminder turn ends with a required skill still unloaded (text again, or
+tool calls that load too little; a tool call in it is gated as usual), or the text-only turn was the last permitted
+one, so there is no extra turn (no reminder is written, and the reason is `skill_required`, not `max_turns`).
+Only the reminder turn is judged: a later tool-call turn that ends unmet (a skill edited after it was loaded) is gated
+call by call and the model may re-load, but a later text-only turn fails, as one reminder is given per window. An
+empty text-only reply is dropped from the history, live and rebuilt alike (whitespace-only text is kept). A resume
+brief after a pending reminder sends two consecutive user messages (the reminder, then the brief).
 
-Not built yet: the text-only reminder (`skill.reminder`), the one producer of the terminal `skill_required` reason
-(exit 5, HTTP 409: defined, but nothing produces it until that packet); the listing block rebuilt from a fresh read of
-the roots at request time (a changed description shows after a resume), with it the root's own refresh, and the swarm
-coordinator's own session being held to its `requires_skills` (its packet children are); `agents validate` checking
-names against the loaded set and printing the warnings; the skills flags on `serve`.
+Not built yet: the listing block rebuilt from a fresh read of the roots at request time (a changed description shows
+after a resume), with it the root's own refresh, and the swarm coordinator's own session being held to its
+`requires_skills` (its packet children are); `agents validate` checking names against the loaded set and printing the
+warnings; the skills flags on `serve`.
 
 `skills list`, `skills validate`, `session run` and `swarm run --execute` take `--skills` and `--skills-path`; every
 other command, `serve` included, refuses them with a usage error (exit 2), as does an unknown scope or a relative

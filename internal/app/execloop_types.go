@@ -96,6 +96,8 @@ type sessionSkills struct {
 	cache    *skill.Cache
 	log      map[string]skill.Skill // the SKILL.md loads the session's log holds, by name, as loaded
 	current  map[string]skill.Skill // the required skills as they are now, by name; a missing or invalid one is absent
+	reminded bool                   // a skill.reminder follows the log's most recent turn.start (seeded from the log, then kept)
+	awaiting bool                   // the reminder turn has not ended yet: set with the reminder, cleared at the end of the next turn (one-shot)
 }
 
 // retryAfter says what the overflow retry follows: a provider error (cause) or, with no cause, a
