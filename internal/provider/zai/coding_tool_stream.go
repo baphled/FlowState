@@ -62,6 +62,7 @@ func (state *codingAssembly) chunk(ctx context.Context, out chan<- provider.Stre
 			}
 		}
 		if choice.Delta.Content != "" {
+			state.sent = true
 			codingSend(ctx, out, provider.StreamEvent{Kind: provider.StreamEventText, Content: choice.Delta.Content})
 		}
 		state.finish = choice.FinishReason
@@ -145,6 +146,9 @@ func codingRead(ctx context.Context, body io.Reader, out chan<- provider.StreamE
 				return &ToolProtocolError{Reason: "stream ended before [DONE]"}
 			}
 			if err == io.EOF {
+				if state.sent || state.finish != "" {
+					return truncatedStream()
+				}
 				return nil
 			}
 			return err

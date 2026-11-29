@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -242,4 +244,106 @@ var _ = Describe("Failure classes on every route", func() {
 		var f *provider.Failure
 		Expect(errors.As(err, &f)).To(BeFalse())
 	})
+})
+
+// cutBody serves data, then calls onEOF and reports io.EOF: a connection that closed cleanly.
+type cutBody struct {
+	r     io.Reader
+	onEOF func()
+}
+
+func (b *cutBody) Read(p []byte) (int, error) {
+	n, err := b.r.Read(p)
+	if errors.Is(err, io.EOF) {
+		b.onEOF()
+	}
+	return n, err
+}
+
+func (b *cutBody) Close() error { return nil }
+
+type cutTransport struct {
+	data  string
+	onEOF func()
+}
+
+func (t cutTransport) RoundTrip(*http.Request) (*http.Response, error) {
+	body := &cutBody{r: strings.NewReader(t.data), onEOF: t.onEOF}
+	return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: body}, nil
+}
+
+// openAIStream runs one OpenAI-style stream of sse on a route whose body ends in EOF, and returns
+// the events and errors seen. onEOF runs when the body reaches EOF.
+func openAIStream(ctx context.Context, route, sse string, onEOF func()) (events []provider.StreamEvent, errs []error) {
+	opts := []zai.Option{zai.WithClient(&http.Client{Transport: cutTransport{data: sse, onEOF: onEOF}})}
+	if route == "coding" {
+		opts = append(opts, zai.WithCoding())
+	}
+	for ev := range zai.New("k", opts...).Stream(ctx, &provider.ChatRequest{}) {
+		events = append(events, ev)
+		if ev.Err != nil {
+			errs = append(errs, ev.Err)
+		}
+	}
+	return events, errs
+}
+
+var _ = Describe("OpenAI-style streams cut before [DONE]", func() {
+	const text = `data: {"choices":[{"delta":{"content":"hi"}}]}` + "\n"
+	const finish = `data: {"choices":[{"delta":{},"finish_reason":"stop"}]}` + "\n"
+	noop := func() {}
+	for _, route := range []string{"plain", "coding"} {
+		Describe("the "+route+" route", func() {
+			It("types EOF after content as transport", func() {
+				_, errs := openAIStream(context.Background(), route, text, noop)
+				if len(errs) != 1 {
+					panic(fmt.Sprintf("want one error, got %v", errs))
+				}
+				Expect(failureOf(errs[0]).Class).To(Equal(provider.ClassTransport))
+			})
+
+			It("keeps ErrStreamEnded matchable on EOF after content", func() {
+				_, errs := openAIStream(context.Background(), route, text, noop)
+				Expect(errs).To(ContainElement(MatchError(zai.ErrStreamEnded)))
+			})
+
+			It("types EOF after a finish_reason chunk without [DONE] as transport", func() {
+				_, errs := openAIStream(context.Background(), route, text+finish, noop)
+				Expect(errs).To(ContainElement(MatchError(zai.ErrStreamEnded)))
+			})
+
+			It("does not persist the transport failure", func() {
+				_, errs := openAIStream(context.Background(), route, text, noop)
+				if len(errs) != 1 {
+					panic(fmt.Sprintf("want one error, got %v", errs))
+				}
+				Expect(failureOf(errs[0]).Persist).To(BeFalse())
+			})
+
+			It("keeps a stream that ends with [DONE] clean", func() {
+				_, errs := openAIStream(context.Background(), route, text+finish+"data: [DONE]\n", noop)
+				Expect(errs).To(BeEmpty())
+			})
+
+			It("leaves a zero-event EOF unchanged", func() {
+				_, errs := openAIStream(context.Background(), route, "", noop)
+				Expect(errs).To(BeEmpty())
+			})
+
+			It("does not type a cancelled run context as transport", func() {
+				// The send of a late error races ctx.Done, so repeat until a typed one would show.
+				typed := 0
+				for range 200 {
+					ctx, cancel := context.WithCancel(context.Background())
+					_, errs := openAIStream(ctx, route, text, cancel)
+					cancel()
+					var f *provider.Failure
+					if errors.As(errors.Join(errs...), &f) {
+						typed++
+					}
+				}
+				Expect(typed).To(BeZero())
+			})
+		})
+	}
 })

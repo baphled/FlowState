@@ -219,7 +219,9 @@ func (p *Provider) Chat(ctx context.Context, req *provider.ChatRequest) (*provid
 
 // Stream performs one streaming turn, emitting content deltas in
 // order. The channel closes after the stream ends or a terminal
-// error event is emitted; ctx cancellation stops the stream.
+// error event is emitted; ctx cancellation stops the stream. A stream that
+// hits EOF after content without the [DONE] terminator ends with a transport
+// provider.Failure (on the plain and coding OpenAI-style routes).
 func (p *Provider) Stream(ctx context.Context, req *provider.ChatRequest) <-chan provider.StreamEvent {
 	if p.coding {
 		return p.codingStream(ctx, req)
@@ -243,7 +245,9 @@ func (p *Provider) Stream(ctx context.Context, req *provider.ChatRequest) <-chan
 				}
 			}
 			if err != nil {
-				if !errors.Is(err, io.EOF) {
+				if errors.Is(err, io.EOF) {
+					p.endEOF(ctx, out, state)
+				} else {
 					select {
 					case out <- provider.StreamEvent{Err: fmt.Errorf("zai: stream read: %w", err)}:
 					case <-ctx.Done():
@@ -254,6 +258,18 @@ func (p *Provider) Stream(ctx context.Context, req *provider.ChatRequest) <-chan
 		}
 	}()
 	return out
+}
+
+// endEOF handles EOF without [DONE]: after content or a finish_reason the stream was cut, which
+// is a transport failure; a cancelled run context or a stream with neither is left as it was.
+func (p *Provider) endEOF(ctx context.Context, out chan<- provider.StreamEvent, state *sseState) {
+	if ctx.Err() != nil || (!state.content && state.finish == "") {
+		return
+	}
+	select {
+	case out <- provider.StreamEvent{Err: truncatedStream()}:
+	case <-ctx.Done():
+	}
 }
 
 // emitSSELine parses one SSE line and emits any content delta, remembering the
@@ -294,6 +310,7 @@ func (p *Provider) emitSSELine(ctx context.Context, out chan<- provider.StreamEv
 			state.finish = c.FinishReason
 		}
 		if c.Delta.Content != "" {
+			state.content = true
 			select {
 			case out <- provider.StreamEvent{Content: c.Delta.Content}:
 			case <-ctx.Done():

@@ -75,6 +75,8 @@ type streamChunk struct {
 type sseState struct {
 	finish string
 	usage  *provider.Usage
+	// content is set once a text delta was emitted.
+	content bool
 }
 
 // openAIUsage is the OpenAI-style usage object: prompt_tokens counts the cached
