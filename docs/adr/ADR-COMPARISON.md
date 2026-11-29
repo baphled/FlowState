@@ -82,8 +82,8 @@ The Go CLI is not a port of the prototype: it is a greenfield CLI sharing the pr
 | Provider Registry Schema | Implemented | `internal/provider/registry` |
 | Recall Context Management | Not applicable | no recall in the CLI |
 | Session Orchestrator for Surface Parity | Partially implemented | exec loop + resume; no orchestrator service |
-| Skill Classification and Always-Active Skills | Not applicable | no skills surface in the CLI |
-| Skills as XDG_CONFIG with Embedded Seeding | Not applicable | — |
+| Skill Classification and Always-Active Skills | Not applicable | CLI skills are on demand per profile ([[ADR - Skills and Their Enforcement]]); no classes, no always-active set |
+| Skills as XDG_CONFIG with Embedded Seeding | Partially implemented | user skills in the OS config directory ([[ADR - Skills and Their Enforcement]]); no embedded seeding |
 | Streaming Architecture | Implemented | SSE provider stream into the turn loop |
 | Streaming Liveness and Heartbeat | Partially implemented | streaming works; no heartbeat events |
 | Swarm Dispatch Across Access Methods | Not applicable | swarm is fswt harness |
