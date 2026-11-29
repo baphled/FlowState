@@ -558,6 +558,21 @@ call by call and the model may re-load, but a later text-only turn fails, as one
 empty text-only reply is dropped from the history, live and rebuilt alike (whitespace-only text is kept). A resume
 brief after a pending reminder sends two consecutive user messages (the reminder, then the brief).
 
+**A swarm packet's `requires_skills`:** a packet in a swarm manifest may carry `requires_skills:` (exact skill names,
+no `*`, at most 16, no duplicate; the manifest is invalid otherwise). The packet's role must list `skill.load` in its
+tools and offer each name in its `skills:`, else `swarm run --execute` is `config_invalid` (exit 4) naming the packet
+and the skill, before any session is written. **What binds:** when the coordinator's `delegate` starts a child whose
+brief carries `[packet <id>]` for a manifest packet (the attribution rule: marker, role and the packet's task
+verbatim), the child's requirement is its profile's `requires_skills` followed by the packet's, without repeats, held
+by the same gate, listing line and reminder as a profile's. A resume re-derives the binding from the child's first
+`turn.start`, never from the resume message; a child without the marker is not a packet child and is not bound.
+**What admission checks**, from the child's own log whether or not it was bound: a `skill.loaded` for each required
+skill (the file empty or `SKILL.md`) before the child's first tool call other than `skill.load` that was not refused
+with `skill_required`, and before the log ends. A refused call, then the loads, then the work is admitted; a tool
+that ran first, or a skill never loaded, is not, and the packet's receipt reason is `skill_not_loaded_first: <name>`
+or `skill_not_loaded: <name>`. A manifest without the key is digested exactly as before (the field is omitted from
+the JSON that `manifest_sha256` is taken from when empty).
+
 Not built yet: `agents validate` checking names against the loaded set and printing the warnings; the skills flags on
 `serve`; a root run whose offer was empty at its start gaining `skill.load` when a skill appears later.
 

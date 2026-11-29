@@ -24,6 +24,11 @@ type Packet struct {
 	// Role names the agent profile the packet is delegated to when the
 	// swarm runs with a coordinator; empty leaves the choice to it.
 	Role string `json:",omitempty"`
+	// RequiresSkills names the skills, by exact name, the packet's child must load before its first tool call that
+	// is not skill.load (ADR-013 D10, D12): bound to the child at start through the `[packet <id>]` marker and
+	// verified at admission from the child's own log. The role's profile must offer each. omitempty keeps the
+	// digest of every manifest recorded without the key unchanged.
+	RequiresSkills []string `json:",omitempty"`
 }
 
 // AdmissionLog is the in-memory record of admitted packets backing

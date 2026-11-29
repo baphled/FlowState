@@ -97,6 +97,9 @@ type ExecutedChild struct {
 	// Reason is the reason of the child's terminal provider.error (for example max_turns or
 	// output_truncated); empty when the child's log has none.
 	Reason string
+	// SkillGap is why the child's own log does not satisfy its packet's requires_skills (ADR-013 D12), as
+	// `skill_not_loaded_first: <name>` or `skill_not_loaded: <name>`; empty when it does or the packet requires none.
+	SkillGap string
 }
 
 // ExecutedGate is the engine's own result of one manifest gate.

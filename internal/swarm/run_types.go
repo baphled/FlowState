@@ -59,6 +59,8 @@ type packetDoc struct {
 	ParentID      string   `yaml:"parent_id"`
 	Prerequisites []string `yaml:"prerequisites"`
 	Role          string   `yaml:"role"`
+	// RequiresSkills is the packet's requires_skills key.
+	RequiresSkills []string `yaml:"requires_skills"`
 }
 
 // gateDoc mirrors Gate with snake_case yaml keys.

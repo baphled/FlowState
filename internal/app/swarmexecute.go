@@ -169,6 +169,9 @@ func checkExecuteSwarm(st *Store, cfg ExecuteSwarmConfig) (agent.Profile, error)
 				"use another profile", ErrUsage, p.ID, p.Role)
 		}
 	}
+	if err := checkPacketSkills(m, cfg.Profiles); err != nil {
+		return agent.Profile{}, err
+	}
 	coord := cfg.Profiles[slices.Index(names, m.Coordinator)]
 	if !slices.Contains(coord.Tools, agent.DelegateTool) {
 		return agent.Profile{}, fmt.Errorf("%w: execute swarm: coordinator profile %q does not list `delegate` in its tools: add it",
@@ -230,6 +233,15 @@ func swarmSkillProfiles(m swarm.Manifest, coord agent.Profile, profiles []agent.
 			offers = append(offers, profiles[i])
 		}
 	}
+	// A packet child is bound to its role's requirement and its packet's (D12), held to the run's skills as one
+	// profile each: a name the scope does not load, or past the byte bound, is refused here and not mid-run.
+	for _, pk := range m.Packets {
+		if i := slices.IndexFunc(profiles, func(p agent.Profile) bool { return p.Name == pk.Role }); i >= 0 && len(pk.RequiresSkills) > 0 {
+			bound := profiles[i]
+			bound.RequiresSkills = mergeRequires(bound.RequiresSkills, pk.RequiresSkills)
+			offers = append(offers, bound)
+		}
+	}
 	return offers
 }
 
@@ -271,6 +283,7 @@ func coordinatorToolConfig(st *Store, sess *store.Session, coord agent.Profile, 
 		Store: st, Parent: sess, Streamer: cfg.Streamer, Pool: pool, Workdir: cfg.Workdir, Profiles: cfg.Profiles,
 		DelegatorProfile: coord.Name, AllowedProfiles: swarmAllowlist(cfg.Manifest, coord), Compaction: cfg.Compaction,
 		Hooks: emptyHookSet(cfg.Hooks), ProtectedDirs: protected, LoadedSkills: skills.loaded, SkillRoots: skills.roots,
+		PacketRequires: packetRequires(cfg.Manifest),
 	}
 }
 
@@ -421,6 +434,7 @@ func describeSwarmChild(ctx context.Context, st *Store, id, profile string, m sw
 		child.PacketID = attributedPacket(payloadFieldText(e.PayloadJSON, "task"), profile, m)
 		break
 	}
+	child.SkillGap = packetSkillGap(events, packetNamed(m, child.PacketID).RequiresSkills)
 	return child, nil
 }
 
@@ -519,7 +533,7 @@ func attributedChildren(children []ExecutedChild) map[string]ExecutedChild {
 		if c.PacketID == "" {
 			continue
 		}
-		if prev, ok := out[c.PacketID]; ok && prev.Status == "completed" {
+		if prev, ok := out[c.PacketID]; ok && prev.Status == "completed" && (prev.SkillGap == "" || c.SkillGap != "" || c.Status != "completed") {
 			continue
 		}
 		out[c.PacketID] = c
@@ -552,6 +566,8 @@ func (a *packetAdmitter) decide(p swarm.Packet, body []byte) error {
 		return fmt.Errorf("child %s is %s, not completed (reason: %s)", child.ID, child.Status, child.Reason)
 	case child.Status != "completed":
 		return fmt.Errorf("child %s is %s, not completed", child.ID, child.Status)
+	case child.SkillGap != "":
+		return fmt.Errorf("child %s: %s", child.ID, child.SkillGap)
 	}
 	return a.inner.Admit(p, body)
 }
