@@ -3,6 +3,7 @@ package zai
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"time"
@@ -46,6 +47,14 @@ func transportFailure(err error) error {
 		return provider.NewFailure(provider.ClassTransport, 0, err)
 	}
 	return err
+}
+
+// truncatedStream types a stream that hit EOF after content but before the [DONE] terminator
+// as transport. It wraps ErrStreamEnded, so errors.Is still matches the anthropic route's
+// sentinel.
+func truncatedStream() error {
+	return provider.NewFailure(provider.ClassTransport, 0,
+		fmt.Errorf("zai: stream cut before the [DONE] terminator: %w", ErrStreamEnded))
 }
 
 // streamFailure types an in-stream Messages "error" event by its Anthropic type name (RECALLED
