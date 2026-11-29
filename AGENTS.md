@@ -37,7 +37,9 @@ observed agent identity and merge authorisation remain required.
 Fetch actual `origin/next`; work in a registered feature worktree inside the
 verified bare root. Do not commit directly to `main`/`next` or transplant prototype
 runtime. An unmerged prerequisite needs an explicit scoped disposition in Dropbox.
-Keep PRs small and run the actual commands/hooks; never bypass protection.
+Keep PRs small and run the actual commands/hooks; never bypass protection. Work on one PR at a time, and
+read [the delivery process](docs/development/DELIVERY-PROCESS.md) for the review bar and the practices that keep
+delivery fast.
 Read [the PR review budget](rules/PR_SCOPE.md): one outcome, with the changed-line
 limit set by `FLOWSTATE_PR_MAX_LINES` in the protected target branch's `.env.ci`
 (currently 600), and at most 10 paths including tests/docs. Estimate before delegation; checkpoint
