@@ -125,7 +125,7 @@ func (p *Provider) codingDo(ctx context.Context, req *provider.ChatRequest, stre
 	}
 	resp, err := p.client.Do(httpReq)
 	if err != nil {
-		return nil, fmt.Errorf("zai: request: %w", err)
+		return nil, transportFailure(fmt.Errorf("zai: request: %w", err))
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, codingAPIError(resp)
@@ -133,7 +133,7 @@ func (p *Provider) codingDo(ctx context.Context, req *provider.ChatRequest, stre
 	return resp.Body, nil
 }
 
-// codingAPIError converts a non-2xx coding response into an APIError.
+// codingAPIError converts a non-2xx coding response into a classified APIError (apiFailure).
 func codingAPIError(resp *http.Response) error {
 	defer resp.Body.Close()
 	apiErr := &APIError{Status: resp.StatusCode}
@@ -153,5 +153,5 @@ func codingAPIError(resp *http.Response) error {
 	} else {
 		apiErr.Message = resp.Status
 	}
-	return apiErr
+	return apiFailure(resp, apiErr)
 }
