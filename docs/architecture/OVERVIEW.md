@@ -19,6 +19,7 @@ lifecycle; transports and concrete storage remain outside that boundary.
 | `internal/server` | HTTP transport adapter (ADR-007); owns the `net/http` surface cmd is banned from |
 | `internal/agent` | Agent profiles: pure, filesystem-only loading and validation (the application layer supplies the tool catalog); a `delegates` allowlist names the profiles a delegating profile may spawn |
 | `internal/skill` | Skills (ADR-013): pure, filesystem-only discovery and validation of skill directories; the application layer composes it |
+| `internal/providerhealth` | Provider cooldown file (ADR-014): a hint shared across runs, never part of the log; registered ahead of its code |
 | `internal/provider`, `internal/tool` | Replaceable ports and domain-facing values |
 | Provider/auth/storage adapters | Implement external effects through those ports |
 
