@@ -38,8 +38,9 @@ govern how it is changed. There is no TUI yet: the command line and the HTTP API
 - **HTTP API.** `flowstate serve` exposes the same operations, with server-sent events for a live log.
 
 **Not built yet:** the receipts-only `swarm run` does not execute provider turns for its children (it creates,
-budgets and gates them; `swarm run --execute` is the path that runs them). Skills, hooks, MCP, provider failover
-and a frontend are also outstanding. Nothing here is claimed to be production ready; see
+budgets and gates them; `swarm run --execute` is the path that runs them).
+Hooks and skills are partly built (see [Hook scope](#hook-scope) and [Skills settings](#skills-settings));
+MCP, provider failover and a frontend are outstanding. Nothing here is claimed to be production ready; see
 [the architecture overview](docs/architecture/OVERVIEW.md) for the exact current behaviour.
 
 ## Quick start
@@ -654,7 +655,7 @@ included.
 | 2 | Usage error, or `hook_refused` (a `user.prompt` hook refused the run before any provider request) |
 | 3 | Provider error |
 | 4 | `config_invalid`: bad configuration, an unopenable database, or a failed crash recovery or steering drain |
-| 5 | Budget stop (the session is paused), `max_turns` (the turn limit reached while still requesting tools; failed), `output_truncated` (a tool-loop turn cut off at the output cap twice; failed), `hook_stop` (a `turn.after` hook stopped the run; root runs are paused), or `skill_required` (a required skill still not loaded after the reminder turn; failed; nothing produces it until ADR-013 packet 5c) |
+| 5 | Budget stop (the session is paused), `max_turns` (the turn limit reached while still requesting tools; failed), `output_truncated` (a tool-loop turn cut off at the output cap twice; failed), `hook_stop` (a `turn.after` hook stopped the run; root runs are paused), or `skill_required` (a required skill still not loaded after the reminder turn; failed) |
 | 6 | The session is already terminal |
 | 7 | Replay found a corrupt log |
 | 8 | A swarm run, receipts-only or `--execute`, was not accepted (failed gate or rejected packet), or a receipt is invalid |

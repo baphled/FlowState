@@ -234,11 +234,12 @@ All resolution (ambient lookup, precedence merge, hash computation) lives in `cm
 
 ## Sources
 
-- `cmd/flowstate/config.go:33` — secret-key regex `(?i)key|token|secret|password`.
-- `cmd/flowstate/config.go:76` — `dec.DisallowUnknownFields()`.
-- `cmd/flowstate/config.go:91-107` — `rejectSecretKeys` at any depth, pre-decode.
-- `cmd/flowstate/config.go:181-212` — canonical composition map (sorted keys via `json.Marshal` of a map) and SHA-256.
-- `cmd/flowstate/config.go:184-208` — `sort.Strings` on the allowlist; `filepath.Clean` on the db path.
+- `cmd/flowstate/config.go:35` — secret-key regex `(?i)key|token|secret|password`.
+- `cmd/flowstate/config.go:90` — `dec.DisallowUnknownFields()`.
+- `cmd/flowstate/config.go:133-152` — `rejectSecretKeys` at any depth, pre-decode.
+- `cmd/flowstate/config.go:300-319` and `:341-348` — canonical composition map (sorted keys via `json.Marshal` of a
+  map) and SHA-256.
+- `cmd/flowstate/config.go:305` and `:308` — `sort.Strings` on the allowlist; `filepath.Clean` on the db path.
 - `internal/session/storeext.go:147` — `DefaultHarness` = `flowstate-cli`.
 - Dropbox `CLI-AND-API-CONTRACT.md` §4 — the contract sentence this ADR implements.
 - PR #290 (prerequisite), PR #292 (landing); live dogfood receipt against `z.ai/glm-5.3-flash`.
