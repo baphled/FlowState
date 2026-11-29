@@ -13,6 +13,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"strings"
 
@@ -114,22 +115,37 @@ func (a *APIKey) Stream(ctx context.Context, req *provider.ChatRequest) <-chan p
 func (a *APIKey) wrapErr(err error) error {
 	var apiErr *zai.APIError
 	if errors.As(err, &apiErr) {
-		return &APIError{
+		return keepFailure(err, &APIError{
 			Status: apiErr.Status, Type: a.redact(apiErr.Code), Message: a.redact(apiErr.Message),
 			cause: errors.Unwrap(apiErr),
-		}
+		})
 	}
 	msg := "anthropic: " + a.redact(strings.TrimPrefix(err.Error(), "zai: "))
 	for _, cause := range []error{context.Canceled, context.DeadlineExceeded, zai.ErrStreamEnded} {
 		if errors.Is(err, cause) {
-			return &routeError{msg: msg, cause: cause}
+			return keepFailure(err, &routeError{msg: msg, cause: cause})
 		}
 	}
 	var protocol *zai.ToolProtocolError
 	if errors.As(err, &protocol) {
 		return &routeError{msg: msg, cause: protocol}
 	}
-	return &routeError{msg: msg}
+	// A connect error, reset or net timeout keeps its net error so it stays transport.
+	var netErr net.Error
+	if errors.As(err, &netErr) {
+		return keepFailure(err, &routeError{msg: msg, cause: netErr})
+	}
+	return keepFailure(err, &routeError{msg: msg})
+}
+
+// keepFailure carries the class of the client's provider.Failure, if it has one, over to the
+// renamed, redacted error; an error the client left unclassified stays unclassified.
+func keepFailure(from, renamed error) error {
+	var f *provider.Failure
+	if errors.As(from, &f) {
+		return f.Rewrap(renamed)
+	}
+	return renamed
 }
 
 // redact removes the API key from s.

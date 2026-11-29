@@ -329,7 +329,7 @@ func (p *Provider) post(ctx context.Context, req *provider.ChatRequest, stream b
 	}
 	resp, err := p.client.Do(httpReq)
 	if err != nil {
-		return nil, fmt.Errorf("zai: request: %w", err)
+		return nil, transportFailure(fmt.Errorf("zai: request: %w", err))
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		defer resp.Body.Close()
@@ -349,7 +349,7 @@ func (p *Provider) post(ctx context.Context, req *provider.ChatRequest, stream b
 		if apiErr.Message == "" {
 			apiErr.Message = resp.Status
 		}
-		return nil, apiErr
+		return nil, apiFailure(resp, apiErr)
 	}
 	return resp.Body, nil
 }

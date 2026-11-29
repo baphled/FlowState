@@ -23,6 +23,15 @@ const (
 	think  = `{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"x"}}}`
 )
 
+// failureOf returns the typed failure in err's chain, panicking when there is none.
+func failureOf(err error) *provider.Failure {
+	var f *provider.Failure
+	if !errors.As(err, &f) {
+		panic("no provider.Failure in " + err.Error())
+	}
+	return f
+}
+
 var finish = provider.StreamEvent{Kind: provider.StreamEventFinish, FinishReason: "stop"}
 
 func text(s string) provider.StreamEvent { return provider.StreamEvent{Content: s} }
@@ -102,6 +111,48 @@ var _ = Describe("stream parsing", func() {
 		Entry("falling back to fixed text with no message or subtype", MatchError(MatchRegexp(`: unknown error$`)),
 			`{"type":"result","is_error":true}`),
 	)
+
+	DescribeTable("types a failed result by the status Claude Code relayed",
+		func(want provider.Class, status string) {
+			line := `{"type":"result","is_error":true,"result":"x","api_error_status":` + status + `}`
+			Expect(failureOf(last(stream(line)).Err).Class).To(Equal(want))
+		},
+		Entry("429 is rate_limit", provider.ClassRateLimit, "429"),
+		Entry("a string 429 is rate_limit", provider.ClassRateLimit, `"429"`),
+		Entry("529 is overloaded", provider.ClassOverloaded, "529"),
+		Entry("500 is overloaded", provider.ClassOverloaded, "500"),
+		Entry("401 is auth", provider.ClassAuth, "401"),
+		Entry("403 is auth", provider.ClassAuth, "403"),
+		Entry("404 is invalid_request", provider.ClassInvalidRequest, "404"),
+		Entry("408 is transport", provider.ClassTransport, "408"),
+		Entry("409 is unclassified", provider.ClassUnclassified, "409"),
+	)
+
+	It("keeps the relayed status on the typed error", func() {
+		line := `{"type":"result","is_error":true,"result":"x","api_error_status":529}`
+		Expect(failureOf(last(stream(line)).Err).Status).To(Equal(529))
+	})
+
+	It("keeps the message of a typed 529", func() {
+		line := `{"type":"result","is_error":true,"result":"overloaded","api_error_status":529}`
+		Expect(last(stream(line)).Err).To(MatchError("anthropic: overloaded"))
+	})
+
+	It("gives a failed result with no status no class", func() {
+		var f *provider.Failure
+		Expect(errors.As(last(stream(`{"type":"result","is_error":true,"result":"boom"}`)).Err, &f)).To(BeFalse())
+	})
+
+	It("gives a failed result with an odd status type no class", func() {
+		line := `{"type":"result","is_error":true,"result":"boom","api_error_status":{"x":[1]}}`
+		var f *provider.Failure
+		Expect(errors.As(last(stream(line)).Err, &f)).To(BeFalse())
+	})
+
+	It("types not-signed-in as auth when only the assistant line signals it", func() {
+		line := `{"type":"assistant","error":"authentication_failed","message":{"content":[]}}`
+		Expect(failureOf(last(stream(line)).Err).Class).To(Equal(provider.ClassAuth))
+	})
 
 	DescribeTable("produces a stream the provider validator accepts",
 		func(result string) {
