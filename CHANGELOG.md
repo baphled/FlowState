@@ -2,6 +2,38 @@
 
 All notable changes to the FlowState project will be documented in this file.
 
+## [1.14.0](https://github.com/baphled/FlowState/compare/v1.13.0...v1.14.0) (2026-11-30)
+
+### Features
+
+* **app:** carry the root hook set to children and swarm packet children ([#491](https://github.com/baphled/FlowState/issues/491)) ([fd563ad](https://github.com/baphled/FlowState/commit/fd563ad149e907a29e3ac892db86e4b86a1311b2))
+* **app:** load and validate hook files without running them ([#488](https://github.com/baphled/FlowState/issues/488)) ([3767fd5](https://github.com/baphled/FlowState/commit/3767fd5006b694d119b85126b35d5c9322df92e3))
+* **build:** add the reconcile config loader and live target resolver ([#501](https://github.com/baphled/FlowState/issues/501)) ([bd20356](https://github.com/baphled/FlowState/commit/bd203566cb4ed616a276d6d5bb993d7920dc2d3a))
+* **build:** add the reconcile gate configuration keys ([#505](https://github.com/baphled/FlowState/issues/505)) ([4ab3b40](https://github.com/baphled/FlowState/commit/4ab3b40259c1e88d98195d01867fbb055e8fac4a))
+* **build:** add the reconcile path grammar and glob matcher ([#509](https://github.com/baphled/FlowState/issues/509)) ([68dad19](https://github.com/baphled/FlowState/commit/68dad19796c53210b816be738cc1d514d42f504b))
+* **build:** add the reconciliation evidence record ([#506](https://github.com/baphled/FlowState/issues/506)) ([d60a2fb](https://github.com/baphled/FlowState/commit/d60a2fb374317d359f13453ce1c018ed214d6c50))
+* **build:** add the release disposition validator ([#511](https://github.com/baphled/FlowState/issues/511)) ([c006a52](https://github.com/baphled/FlowState/commit/c006a52fccc9f6698eaf54525e85431f377c8793))
+* **build:** read live dropbox bytes and verify admission read evidence ([#512](https://github.com/baphled/FlowState/issues/512)) ([dca8909](https://github.com/baphled/FlowState/commit/dca89090bcdcdb889600a531e48753784dbf9bee))
+* **build:** register the skill package as an owned area ([#496](https://github.com/baphled/FlowState/issues/496)) ([49f2a52](https://github.com/baphled/FlowState/commit/49f2a52921a9529b03c5783a9f92b5aa0ac0114f))
+* **session:** add the hook_refused and hook_stop error codes ([#490](https://github.com/baphled/FlowState/issues/490)) ([0181cbf](https://github.com/baphled/FlowState/commit/0181cbf67b99f65049f658c410a10e66bc18fa5d))
+* **session:** add the transform phase and tool.after hooks ([#498](https://github.com/baphled/FlowState/issues/498)) ([0414d42](https://github.com/baphled/FlowState/commit/0414d423843aec98b52d27f4f43903de0f231d45))
+* **session:** classify a truncated child, map output_truncated to http 409 ([#486](https://github.com/baphled/FlowState/issues/486)) ([1000da0](https://github.com/baphled/FlowState/commit/1000da0f917ce6dd335c23151fb28ecfecd090cd))
+* **session:** fire tool.before hooks as a gate in the tool loop ([#494](https://github.com/baphled/FlowState/issues/494)) ([d2d75d2](https://github.com/baphled/FlowState/commit/d2d75d2e741c444bed10320bd831d05f21c43bd2))
+* **session:** fire turn.after hooks and let one stop the run ([#499](https://github.com/baphled/FlowState/issues/499)) ([0f96e26](https://github.com/baphled/FlowState/commit/0f96e26611a15a203f7e812f947109247be27b69))
+* **session:** fire user.prompt and session hooks on a root run ([#497](https://github.com/baphled/FlowState/issues/497)) ([59b8767](https://github.com/baphled/FlowState/commit/59b8767d1e42eb49feddfc047bd46afc66bbb00f))
+* **session:** load and validate agent skills directories and list them ([#500](https://github.com/baphled/FlowState/issues/500)) ([057fc8e](https://github.com/baphled/FlowState/commit/057fc8e8224db69021f6fc0047a4aeea1129b1ec))
+* **session:** parse --hooks and carry the scope to the run requests ([#493](https://github.com/baphled/FlowState/issues/493)) ([bf1cfd8](https://github.com/baphled/FlowState/commit/bf1cfd81c473fb8e449c2db6cc27f5c1068db76e))
+* **session:** report the hooks in session doctor and its http twin ([#504](https://github.com/baphled/FlowState/issues/504)) ([f6234d1](https://github.com/baphled/FlowState/commit/f6234d1dc6d1fa7abe69d04eb094dce18914025e))
+* **session:** retry a turn cut off by the output cap once, then fail it ([#485](https://github.com/baphled/FlowState/issues/485)) ([bc84d60](https://github.com/baphled/FlowState/commit/bc84d60a1af658428e4b83a8d1c63f8a2f4b9cc7))
+* **tools:** protect the hook directories in every file-tool registry ([#503](https://github.com/baphled/FlowState/issues/503)) ([6932c95](https://github.com/baphled/FlowState/commit/6932c953557903dd784b496d84e5e54116ff259f))
+* **tools:** refuse file writes into hook directories by identity ([#492](https://github.com/baphled/FlowState/issues/492)) ([6ace4f8](https://github.com/baphled/FlowState/commit/6ace4f84e9133dd760b8de34bb618c40536257ad))
+* **tools:** run a command hook with caps, a process group and a scrubbed env ([#489](https://github.com/baphled/FlowState/issues/489)) ([0b323e6](https://github.com/baphled/FlowState/commit/0b323e6f1dd762370dbd8234e6425f2bbe7e94e6))
+
+### Bug Fixes
+
+* **app:** project a hook denial identically in replay and compaction ([#487](https://github.com/baphled/FlowState/issues/487)) ([0ae89ec](https://github.com/baphled/FlowState/commit/0ae89ec06bf85b31cb0e26a6c0699c1ea68f6ebf))
+* **provider:** drop a tool call cut off by the output cap instead of failing ([#484](https://github.com/baphled/FlowState/issues/484)) ([b6aedc0](https://github.com/baphled/FlowState/commit/b6aedc0465b1b0bcd0332bcc91561814368cb0be))
+
 ## [1.13.0](https://github.com/baphled/FlowState/compare/v1.12.0...v1.13.0) (2026-11-30)
 
 ### Features
