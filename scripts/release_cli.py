@@ -99,6 +99,17 @@ def dry_run(ctx, candidate, required):
     return _finalize_dry(ctx, staging, candidate, failed=False)
 
 
+def restore_from_record(ctx, record_dir):
+    """Restore ``main``'s protection from a release record's backup, read it back and compare."""
+    with open(os.path.join(record_dir, "main-protection-backup.json"), encoding="utf-8") as handle:
+        backup = json.load(handle)
+    ctx.transport.put_protection(ctx.config.repo, "main", prot.restore_payload(backup))
+    matched, field = prot.restored_matches(backup, ctx.transport.get_protection(ctx.config.repo, "main"))
+    if not matched:
+        raise rc.RestoreMismatch("restore did not match; first differing field: " + field)
+    return record_dir
+
+
 def build_context(worktree, now=None):
     """A release ``Context`` for a worktree: live transport, git runner, config and Dropbox attempts root."""
     config = load_config(os.path.join(worktree, "reconcile.json"))
@@ -112,6 +123,7 @@ def _parser():
     parser.add_argument("--worktree", default=os.getcwd(), help="repository worktree (default: cwd)")
     parser.add_argument("--boundary", help="an explicit candidate SHA on the integration tip (default: the tip)")
     parser.add_argument("--dry-run", action="store_true", help="run the prepare checks only; no lift/merge/push")
+    parser.add_argument("--restore", metavar="RECORD", help="restore main protection from a release record dir")
     return parser
 
 
@@ -119,6 +131,19 @@ def main(argv=None):
     """Resolve the candidate, checks and assets and run the release; returns the process exit code."""
     args = _parser().parse_args(argv)
     ctx = build_context(args.worktree)
+    if args.restore is not None:
+        if not args.restore:
+            print("release-restore needs RECORD=<dir>", file=sys.stderr)
+            return 2
+        try:
+            print("protection restored from", restore_from_record(ctx, args.restore))
+        except rc.RestoreMismatch as error:
+            print("RESTORE MISMATCH (exit 6):", error, file=sys.stderr)
+            return 6
+        except (OSError, ValueError) as error:
+            print("release-restore failed:", error, file=sys.stderr)
+            return 2
+        return 0
     candidate = args.boundary or ctx.transport.api(ctx.config.repo, ctx.config.integration_branch)[1]
     required = required_checks(ctx.transport, ctx.config.repo, ctx.config.integration_branch)
     assets = expected_assets(os.path.join(args.worktree, ".releaserc.json"))

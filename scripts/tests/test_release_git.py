@@ -60,6 +60,9 @@ class _Repo(unittest.TestCase):
                "GIT_CONFIG_KEY_3": "init.defaultBranch", "GIT_CONFIG_VALUE_3": "main"}
         self.env = {**os.environ, **env}
         self._git("init")
+        # Repo-local identity so merges via the production git_runner (which carries no env) have a committer.
+        self._git("config", "user.name", "t")
+        self._git("config", "user.email", "t@e")
         self._commit("base")
         self._git("branch", "next")
         self._git("checkout", "next")

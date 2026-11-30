@@ -13,7 +13,8 @@ from datetime import datetime, timedelta, timezone
 from unittest import mock
 
 from scripts import release_cut as rc
-from scripts.release_cli import (dry_run, expected_assets, main, required_checks, wait_for_release)
+from scripts.release_cli import (dry_run, expected_assets, main, required_checks, restore_from_record,
+                                 wait_for_release)
 from scripts.release_git import ReleaseGitError, Result
 
 
@@ -145,6 +146,53 @@ class DryRunSpec(unittest.TestCase):
         self.assertEqual(os.listdir(self.attempts), [os.path.basename(final)])
 
 
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+
+class ProtectedGlobsSpec(unittest.TestCase):
+    """The release scripts write main's protection, so they must stay in the committed protected set."""
+    def _globs(self):
+        with open(os.path.join(ROOT, "reconcile.json"), encoding="utf-8") as handle:
+            return json.load(handle)["protected_globs"]
+
+    def test_the_release_modules_and_tests_are_protected(self):
+        self.assertIn("scripts/release_*.py", self._globs())
+        self.assertIn("scripts/tests/test_release_*.py", self._globs())
+
+
+class RestoreFromRecordSpec(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        with open(os.path.join(self.tmp, "main-protection-backup.json"), "w", encoding="utf-8") as handle:
+            json.dump({"required_status_checks": {"strict": True, "contexts": ["Build"]},
+                       "required_pull_request_reviews": {"required_approving_review_count": 1},
+                       "enforce_admins": {"enabled": True}, "restrictions": None,
+                       "allow_force_pushes": {"enabled": False}, "allow_deletions": {"enabled": False},
+                       "required_conversation_resolution": {"enabled": True},
+                       "required_linear_history": {"enabled": False}}, handle)
+
+    def _ctx(self, read_back):
+        transport = type("T", (), {"puts": [],
+                                   "put_protection": lambda s, repo, branch, body: s.puts.append(body),
+                                   "get_protection": lambda s, repo, branch: read_back})()
+        config = type("C", (), {"repo": "o/r"})()
+        return type("Ctx", (), {"transport": transport, "config": config})(), transport
+
+    def test_restore_puts_the_backup_when_the_read_back_matches(self):
+        matching = json.load(open(os.path.join(self.tmp, "main-protection-backup.json")))
+        ctx, transport = self._ctx(matching)
+        self.assertEqual(restore_from_record(ctx, self.tmp), self.tmp)
+        self.assertEqual(len(transport.puts), 1)
+
+    def test_restore_raises_on_a_read_back_mismatch(self):
+        drift = json.load(open(os.path.join(self.tmp, "main-protection-backup.json")))
+        drift["enforce_admins"] = {"enabled": False}
+        ctx, _ = self._ctx(drift)
+        with self.assertRaises(rc.RestoreMismatch):
+            restore_from_record(ctx, self.tmp)
+
+
 class MainExitSpec(unittest.TestCase):
     def _run(self, cut_result=None, cut_error=None):
         ctx = mock.Mock()
@@ -167,6 +215,16 @@ class MainExitSpec(unittest.TestCase):
 
     def test_a_restore_mismatch_exits_6(self):
         self.assertEqual(self._run(cut_error=rc.RestoreMismatch("drift")), 6)
+
+    def test_an_empty_restore_record_exits_2_and_does_not_release(self):
+        ctx = mock.Mock()
+        ctx.config.repo, ctx.config.integration_branch = "o/r", "next"
+        with mock.patch("scripts.release_cli.build_context", return_value=ctx), \
+             mock.patch("scripts.release_cli.rc.cut") as cut, \
+             mock.patch("scripts.release_cli.restore_from_record") as restore:
+            self.assertEqual(main(["--restore", ""]), 2)
+        cut.assert_not_called()
+        restore.assert_not_called()
 
 
 if __name__ == "__main__":
