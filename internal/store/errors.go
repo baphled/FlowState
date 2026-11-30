@@ -6,6 +6,10 @@ var (
 	// ErrClosed is returned by operations on a closed Store.
 	ErrClosed = errors.New("store: database is closed")
 
+	// ErrNoDatabase is returned by OpenReadOnly for a path that holds
+	// no database file; nothing is created.
+	ErrNoDatabase = errors.New("store: database does not exist")
+
 	// ErrFutureSchema is returned when the database holds a migration
 	// version newer than the code understands (downgrades forbidden).
 	ErrFutureSchema = errors.New("store: database schema is newer than this build")
@@ -44,4 +48,21 @@ var (
 
 	// ErrEmptyType rejects empty event types.
 	ErrEmptyType = errors.New("store: event type must not be empty")
+
+	// ErrReferentialIntegrity is returned when opening a database whose
+	// rows reference parents that do not exist, so the store
+	// refuses to open it. Nothing has been changed.
+	ErrReferentialIntegrity = errors.New("store: database holds rows that reference missing rows")
+
+	// ErrBackupExists is returned when the v9 pre-migration backup
+	// path is already taken; the file is never overwritten.
+	ErrBackupExists = errors.New("store: pre-v9 backup already exists")
+
+	// ErrMigratedElsewhere is returned when the backup name is taken and
+	// the database now records v9: another process migrated it first.
+	// Opening again succeeds.
+	ErrMigratedElsewhere = errors.New("store: another process migrated the database to v9")
+
+	// ErrRowCountMismatch is returned when a rebuilt table loses or gains rows.
+	ErrRowCountMismatch = errors.New("store: rebuilt table row count differs")
 )

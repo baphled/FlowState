@@ -327,6 +327,71 @@
       }
     }
   },
+  "agents-list": {
+    "type": "array",
+    "items": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "description", "tools", "model", "max_turns", "source", "path", "sha256"],
+      "properties": {
+        "name": { "type": "string" },
+        "description": { "type": "string" },
+        "tools": { "type": "array", "items": { "type": "string" } },
+        "model": { "type": "string" },
+        "max_turns": { "type": "integer" },
+        "source": { "type": "string", "enum": ["user", "project"] },
+        "path": { "type": "string" },
+        "sha256": { "type": "string" }
+      }
+    }
+  },
+  "agents-validate": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": ["path", "ok"],
+    "properties": {
+      "path": { "type": "string" },
+      "ok": { "type": "boolean" },
+      "error": { "type": "string" }
+    }
+  },
+  "store-info": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+      "schema_version",
+      "journal_mode",
+      "foreign_keys_enforced",
+      "driver",
+      "driver_version",
+      "sqlite_version",
+      "path",
+      "go_version",
+      "tables"
+    ],
+    "properties": {
+      "schema_version": { "type": "integer" },
+      "journal_mode": { "type": "string" },
+      "foreign_keys_enforced": { "type": "boolean" },
+      "driver": { "type": "string" },
+      "driver_version": { "type": "string" },
+      "sqlite_version": { "type": "string" },
+      "path": { "type": "string" },
+      "go_version": { "type": "string" },
+      "tables": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["name", "foreign_keys"],
+          "properties": {
+            "name": { "type": "string" },
+            "foreign_keys": { "type": "integer" }
+          }
+        }
+      }
+    }
+  },
   "session-doctor": {
     "type": "object",
     "additionalProperties": false,

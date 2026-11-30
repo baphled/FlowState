@@ -17,6 +17,7 @@ lifecycle; transports and concrete storage remain outside that boundary.
 | `internal/app` | Compose collaborators and application use cases, including the turn and tool loops |
 | `internal/session` | Lifecycle, identity and ordering policy |
 | `internal/server` | HTTP transport adapter — ratified ahead of implementation (ADR-007); owns the `net/http` surface cmd is banned from |
+| `internal/agent` | Agent profiles: pure, filesystem-only loading and validation (the application layer supplies the tool catalog) |
 | `internal/provider`, `internal/tool` | Replaceable ports and domain-facing values |
 | Provider/auth/storage adapters | Implement external effects through those ports |
 
@@ -98,7 +99,8 @@ keys are 400 `usage` (client input, unlike the config's `config_invalid`).
 
 `internal/app` owns the M2 execution loop (`RunExecLoop`): a leased, fenced run replays
 verified history and drives bounded provider turns; replay skips uncorrelated denial
-results.
+results. `ExecLoopConfig.SystemPrompt`, when set, is sent as a role-`system` message first in every
+provider request; it is neither an event nor part of replayed history.
 `internal/provider` owns `ToolDefinition`, complete `ToolCall` values and message
 result correlation through `ToolCallID`. `ChatRequest.Validate` rejects malformed
 identifiers, non-object JSON arguments/parameters, duplicate call IDs and unmatched
@@ -125,7 +127,9 @@ duplicate IDs, invalid complete arguments and truncated streams terminate with
 stream completes. Context cancellation unblocks event sends and closes the body.
 
 The selectable Anthropic coding route rejects structured tools/history before
-HTTP. Nonstream coding `Chat` encodes tool requests but rejects tool responses
+HTTP, except for the Anthropic API-key route, which translates them (see below), sending the dots of
+tool names such as `fs.read` as `_` and mapping reply names back.
+Nonstream coding `Chat` on the OpenAI route encodes tool requests but rejects tool responses
 with `ToolProtocolError`; use `Stream` for tool calls. Legacy text coding streams
 remain supported, while unsolicited tool deltas fail closed. Other adapters and
 the engine retain their existing behavior. Consumers still validate structured
@@ -190,8 +194,9 @@ others reach it would route their requests through the owner's plan, which the p
 The `api_key` route (`anthropic.APIKey`) is ordinary Anthropic API billing, independent of the subscription route. It
 sends the key (`ANTHROPIC_API_KEY`) as `x-api-key` to `<base>/v1/messages` (`ANTHROPIC_BASE_URL`, else
 `https://api.anthropic.com`), reusing the Messages wire client in `internal/provider/zai`. It never reads the Claude
-Code sign-in or runs `claude`. It supports text chat and streaming, system messages and `MaxTokens`; structured tools
-are refused, a truncated stream is an error, and nothing is retried.
+Code sign-in or runs `claude`. It supports text chat and streaming, system messages, `MaxTokens` and structured tools
+(`tool_use` / `tool_result` blocks); a truncated stream is an error, and nothing is retried. The subscription route
+still refuses structured tools.
 See ADR-008.
 
 ## Session tool catalog
@@ -298,7 +303,12 @@ environment only, never the config file. Every config failure exits 4 with code
 
 Explicit flags strictly override config values; a config `tool_allowlist`
 activates the same bounded execution loop as `--allow` when no tool-surface flag
-is given, with unchanged permission gates. `session new` pins the composition:
+is given, with unchanged permission gates. `--allow` and `--allow-file` replace
+the config allowlist; `--workdir` does not select an allowlist, it only sets
+where the tools operate, so alone it keeps the config `tool_allowlist`. A loop
+run whose effective allowlist is empty (for example `--workdir` with no config
+allowlist, or an empty `--allow-file` manifest) fails with a usage error (exit
+2, code `usage`) rather than running with no tools. `session new` pins the composition:
 it persists `config_sha256`, the SHA-256 of the canonical effective composition —
 a sorted-key, whitespace-free JSON object `{db_path, config_source, harness,
 model, provider, tool_allowlist}` (allowlist sorted, `config_source` one of the

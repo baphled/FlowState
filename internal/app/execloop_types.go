@@ -21,6 +21,10 @@ type ExecLoopConfig struct {
 	// MaxTokens caps each provider turn's response tokens; <= 0 uses
 	// the provider default.
 	MaxTokens int64
+	// SystemPrompt, when non-empty, is sent as a message of role system first
+	// in every provider request of the loop. It is not persisted as an event
+	// and is not part of replayed history.
+	SystemPrompt string
 }
 
 // ExecLoopResult reports one completed bounded run.
@@ -52,6 +56,9 @@ type SessionExecLoopRequest struct {
 	Allow []string
 	// AllowFile is the --allow-file manifest path.
 	AllowFile string
+	// RequireAllowlist makes an empty loaded allowlist (inline plus
+	// manifest) a usage error instead of a tool-less loop run.
+	RequireAllowlist bool
 	// Workdir is the --workdir override; empty defaults beside the db.
 	Workdir string
 	// Budget is the total loop budget pool; <= 0 means unlimited turns.

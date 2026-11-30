@@ -2,28 +2,38 @@ package store
 
 import (
 	"fmt"
-	"time"
+
+	"gorm.io/gorm"
 )
 
 // knownSchemaVersion is the highest schema version this code manages.
 // v4 adds the sessions.parent_id column for child-session delegation;
 // v5 adds sessions.budget_pool and the budget_reservations table for
 // durable shared budgets; v7 adds the swarm run tables; v8 adds
-// swarm_run_children, the child sessions a swarm run created.
-const knownSchemaVersion = int64(8)
+// swarm_run_children, the child sessions a swarm run created; v9 adds
+// the foreign keys older databases lack (see migrateForeignKeys).
+const knownSchemaVersion = foreignKeyVersion
 
 // migrate applies forward-only schema management through the ORM:
 // idempotent AutoMigrate (v4 parent_id, v5 budget_pool and
 // budget_reservations, missing tables/indexes; never drops or
-// rewrites rows), then v1..v8 bookkeeping. A database whose
-// recorded version exceeds knownSchemaVersion fails with
-// ErrFutureSchema, checked before any migration touches the schema.
+// rewrites rows), then v1..v8 bookkeeping and the v9 foreign-key
+// rebuild. A database whose recorded version exceeds knownSchemaVersion
+// fails with ErrFutureSchema, checked before any migration touches the schema.
+// A database with orphan rows in tables that declare no foreign key is
+// refused with ErrReferentialIntegrity before anything is changed.
 func (s *Store) migrate() error {
 	if err := s.rejectFutureSchema(); err != nil {
 		return err
 	}
-	if err := s.gdb.AutoMigrate(migrateModels()...); err != nil {
-		return fmt.Errorf("automigrate schema: %w", err)
+	if err := s.refuseOrphans(); err != nil {
+		return err
+	}
+	if err := s.backupExistingDatabase(); err != nil {
+		return err
+	}
+	if err := s.autoMigrateModels(); err != nil {
+		return err
 	}
 	maxApplied, err := s.maxAppliedVersion()
 	if err != nil {
@@ -32,13 +42,41 @@ func (s *Store) migrate() error {
 	if maxApplied > knownSchemaVersion {
 		return fmt.Errorf("%w: db at %d, code knows %d", ErrFutureSchema, maxApplied, knownSchemaVersion)
 	}
-	for v := int64(1); v <= knownSchemaVersion; v++ {
+	for v := int64(1); v < foreignKeyVersion; v++ {
 		if v <= maxApplied {
 			continue
 		}
-		row := schemaMigrationRow{Version: v, AppliedAtUTC: iso(time.Now().UTC())}
-		if err := s.gdb.Create(&row).Error; err != nil {
-			return fmt.Errorf("record schema version %d: %w", v, err)
+		if err := s.recordVersion(s.gdb, v); err != nil {
+			return err
+		}
+	}
+	if maxApplied >= foreignKeyVersion {
+		return nil
+	}
+	return s.migrateForeignKeys()
+}
+
+// autoMigrateModels migrates the models parents-first. A table that
+// does not exist yet is created with CreateTable, which emits the
+// declared foreign keys inline and, unlike AutoMigrate, does not pull
+// in (and re-migrate) the tables it references. A table that already
+// exists is migrated with constraint creation disabled, because SQLite
+// can only add a foreign key by rebuilding the table, which would drop
+// the WITHOUT ROWID shape of the legacy events table and rewrite rows.
+func (s *Store) autoMigrateModels() error {
+	existing := s.gdb.Session(&gorm.Session{NewDB: true})
+	cfg := *existing.Config
+	cfg.DisableForeignKeyConstraintWhenMigrating = true
+	existing.Config = &cfg
+	for _, model := range migrateModels() {
+		var err error
+		if s.gdb.Migrator().HasTable(model) {
+			err = existing.AutoMigrate(model)
+		} else {
+			err = s.gdb.Migrator().CreateTable(model)
+		}
+		if err != nil {
+			return fmt.Errorf("automigrate schema: %w", err)
 		}
 	}
 	return nil

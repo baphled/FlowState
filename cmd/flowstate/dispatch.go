@@ -29,6 +29,10 @@ func routeTopLevel(ctx context.Context, args []string, stdout, stderr *os.File) 
 		return routeSwarm(ctx, args, stdout, stderr), true
 	case "serve":
 		return routeServe(ctx, args, stdout, stderr), true
+	case "store":
+		return routeStore(args, stdout, stderr)
+	case "agents":
+		return routeAgents(args[1:], stdout, stderr), true
 	}
 	return 0, false
 }
@@ -331,12 +335,17 @@ session doctor <id> [--db path]
 session message <id> --from <parent> --body <text|@file> [--db path]
 session list   [--status <s>] [--db path]
 session run    <id> [--budget <n>] [--max-tokens <n>] [--allow <name>]... [--allow-file <manifest>] [--workdir <path>] [--db path]
+               (--allow/--allow-file replace the config tool_allowlist; --workdir only sets where tools
+               run and needs an allowlist from --allow, --allow-file or tool_allowlist)
 session events <id> [--follow] [--db path]
 session close  <id> [--db path]
 session cancel <id> [--db path]
 session replay <id> [--db path]
 receipt validate <file...>
 session tool   <id> --tool <name> [--tool-arg <json>] [--allow <name>]... [--allow-file <manifest>] [--db path]
+store info [--db path]
+agents list [--agents user|project|both] [--workdir path]
+agents validate <file...>
 
 common flags: --db <path> (default ./flowstate.db), --config <path> (default ./flowstate.json), --json
 `)
