@@ -738,7 +738,7 @@ var _ = Describe("OpenStore on a database with orphan rows", func() {
 			`CREATE TABLE swarm_run_children (id text PRIMARY KEY, run_id text NOT NULL, packet_id text NOT NULL,
 				session_id text NOT NULL, created_at_utc text NOT NULL)`,
 			`INSERT INTO swarm_run_children VALUES ('c','ghost','p','s','t')`,
-			`DELETE FROM schema_migrations WHERE version = 9`,
+			`DELETE FROM schema_migrations WHERE version >= 9`,
 		} {
 			if _, err := db.Exec(q); err != nil {
 				panic(err)
@@ -753,5 +753,34 @@ var _ = Describe("OpenStore on a database with orphan rows", func() {
 
 	It("still names the referential-integrity refusal", func() {
 		Expect(openErr).To(MatchError(store.ErrReferentialIntegrity))
+	})
+})
+
+var _ = Describe("TurnWithOptions max_tokens", func() {
+	It("sends the capped table maximum of a known model when none is set", func() {
+		st := newStore()
+		ctx := context.Background()
+		sess, err := session.Create(ctx, st, "z.ai", "glm-5.3", session.DefaultHarness, "sha", "say hi")
+		if err != nil {
+			panic(err)
+		}
+		fake := &capturingStreamer{fakeStreamer: fakeStreamer{events: []provider.StreamEvent{{Content: "hi"}}}}
+		if _, err = TurnWithOptions(ctx, st, sess, fake, TurnOptions{}); err != nil {
+			panic(err)
+		}
+		Expect(fake.got.MaxTokens).To(Equal(int64(32768)))
+	})
+	It("takes the table entry of an overriding model on a known model", func() {
+		st := newStore()
+		ctx := context.Background()
+		sess, err := session.Create(ctx, st, "z.ai", "not-in-the-table", session.DefaultHarness, "sha", "say hi")
+		if err != nil {
+			panic(err)
+		}
+		fake := &capturingStreamer{fakeStreamer: fakeStreamer{events: []provider.StreamEvent{{Content: "hi"}}}}
+		if _, err = TurnWithOptions(ctx, st, sess, fake, TurnOptions{ModelID: "glm-5.3"}); err != nil {
+			panic(err)
+		}
+		Expect(fake.got.MaxTokens).To(Equal(int64(32768)))
 	})
 })

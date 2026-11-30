@@ -59,7 +59,8 @@ flowstate session doctor <id>  # crash state, messages, budget, finish reason, t
 
 By default everything is stored in `./flowstate.db`; pass `--db <path>` to any subcommand to use another file.
 
-Run with tools by allowing them explicitly, and say where they operate:
+Run with tools by allowing them explicitly, and say where they operate (a relative `--workdir`, such as `.`, is
+resolved against the current directory; `~` is not expanded):
 
 ```sh
 flowstate session run <id> --allow fs.read --allow fs.write --workdir ./work
@@ -77,14 +78,16 @@ flowstate session new --provider anthropic --model haiku --task "Say hello"
 `session compact <id> [--instructions <text>]` summarises the old part of a long session with the session's own
 provider and model (no tools, at most 8192 tokens) and appends one `context.compacted` event; the log is never
 rewritten, and `session replay` still shows everything. The newest turns (about 20000 estimated tokens) stay verbatim.
-It takes the session's exec lease under its own unique owner, so a session that holds a `cli` or `run:` exec lease
-(running, or crashed and not yet resumed with `session run`) cannot be compacted: run `session run` first to recover
-it. The lease row of a compaction that crashed is cleared by the next `session run` or `session compact`. So a
-`session run` or a second compaction started during a compaction takes its lease, and the one in flight fails fenced
-and writes nothing. It is refused unless the session is `active` or `paused`; it recovers a crashed turn whose lease
-is gone first; a paused session stays paused. It never releases a lease it did not take. It has no loop, so no budget
-pool applies: every flag that does not apply (`--budget`, `--max-tokens`, `--max-turns`, `--allow`, `--workdir`,
-`--provider`, `--model` and the like) is refused with exit 2 naming it. `--instructions` is one line of at most 1000
+It takes the session's exec lease under its own unique owner, `compact:<uuid>`, by the judged acquire, so a session
+whose lease is held by a live run cannot be compacted (nothing is written). A crashed `run:` or `compact:` row of this
+machine is taken over by the next `session run`, `session compact` or `tool run`. A legacy row, one written by an
+older binary (`cli`, `delegate:` or `compact:`), records no machine and cannot be judged: every one of them refuses it,
+naming the holder (exit 9, code `session_busy`), and it needs `flowstate session unlock <id> --force`; a leftover
+`compact:` row is no longer cleared silently. A compaction whose row was taken from it fails fenced and writes nothing.
+It is refused unless the session is `active` or `paused`; it recovers a crashed turn under its lease first; a paused
+session stays paused. It never releases a lease it did not take. It has no loop, so no budget pool applies:
+every flag that does not apply (`--budget`, `--max-tokens`, `--max-turns`, `--allow`, `--workdir`, `--provider`,
+`--model` and the like) is refused with exit 2 naming it. `--instructions` is one line of at most 1000
 bytes with no control characters (a tab counts), appended as a focus for the summary. It prints one JSON object:
 `session`, `event_seq`, `first_kept_seq`, `tokens_before`, `tokens_after`, `reason`, `model` and `usage`. The
 summariser's input is capped at 400 KiB: of a very long span only the newest part is summarised, though the events
@@ -93,14 +96,38 @@ before the cut still leave the rebuilt history.
 Exit codes: 0 done; 2 usage, including `no_cut` (nothing new to compact, or the history is too short, so nothing is
 written); 3 the provider failed, or the summary was empty, cut off at the token cap or invalid (code
 `provider_error`); 4 the database or crash recovery failed (`config_invalid`); 6 a finished session; 7 a corrupt log;
-130 cancelled by a signal (no compaction event was written); 1 an unknown session, a held lease, or a log that
-changed during the summary (code `internal`: run again). A failed compaction writes no compaction event (crash
+130 cancelled by a signal (no compaction event was written); 9 the lease is held or cannot be judged (code
+`session_busy`: wait, or see `session unlock`); 1 an unknown session, or a log that changed during the summary (code
+`internal`: run again). A failed compaction writes no compaction event (crash
 recovery may add its interruption marker first).
 
 What exists today: a tool-loop session (`session run` with `--allow` or the other tool-loop flags) honours a
 compaction on its next run, compacts itself automatically near the window (see Configuration), and `session doctor`
 counts the compactions. The plain text-turn path never rebuilds history from the log, so a compaction does not
 change what it sends; for the retry after a provider overflow see [Overflow retry](#compaction).
+
+## Unlocking a lease
+
+`session unlock <id> [--force]` deals with the exec lease row that a run leaves while it works on a session (ADR-011).
+Use it when a run refuses a session because a row that cannot be judged is in the way: a row written by another
+machine, or one from before the lease columns existed (a legacy row, with no machine and no lock). Without `--force`
+it only reports: it prints one JSON object (`session`, `item`, `outcome`, `holder` with `owner`, `host`, `pid`, `token`
+and `acquired_at`, `machine_matches`, `legacy_row`, `event_appended` and `message`), deletes nothing and exits 1 when a
+row exists and its holder cannot be judged (outcome `reported`); with no row it exits 0 (outcome `no_lease`). A
+live holder on this machine is refused even without `--force`: the report is still printed, but the exit is 9, code
+`session_busy`. A legacy or otherwise unjudgeable row without `--force` stays exit 1, `reported`. The report
+writes nothing to the lease row or the log, but it may create the lock directory beside the database.
+
+With `--force` it deletes the row it read, only if the row is still the one it showed (a replaced row survives and the
+exit is 1), appends one `session.unlocked` event to the log (none for a finished session), writes one line on stderr
+naming the owner, host and pid, and prints the report (outcome `deleted`). It runs no recovery: the next `session run`
+acquires the lease, recovers a crashed turn from the log and runs. A lease whose lock is held by a live process on this
+machine is refused even with `--force` (the holder is printed, exit 9, code `session_busy`): stop that process instead.
+
+**Danger.** A legacy row holds no lock, so `--force` cannot tell whether its run is still alive. If it is, deleting the
+row leaves two writers on one log. Check that nothing is running the session before you force; the stderr line repeats
+the warning for a legacy row. The owner and host come from the row, so both are escaped for a terminal in the JSON and
+on stderr. Flags that do not apply (`--budget`, `--model` and the like) are refused with exit 2 naming the first.
 
 ## Commands
 
@@ -109,6 +136,7 @@ change what it sends; for the retry after a provider overflow see [Overflow retr
 | `session new` | Create a session: `--provider`, `--model`, `--task <text\|@file>`, `--parent`, `--reserve` |
 | `session run <id>` | One turn or tool loop: `--budget`, `--max-tokens`, `--max-turns`, `--allow`, `--allow-file`, `--workdir`, `--agents` |
 | `session compact <id>` | Compact a tool-loop session's context by hand: `--instructions <text>`; see [Compaction](#compaction) |
+| `session unlock <id>` | Report, or with `--force` delete, a lease row that cannot be judged; see [Unlocking a lease](#unlocking-a-lease) |
 | `session list [--status <s>]` | List sessions |
 | `session events <id> [--follow]` | Print or follow the event log |
 | `session replay <id>` | Replay and verify the log |
@@ -116,7 +144,7 @@ change what it sends; for the retry after a provider overflow see [Overflow retr
 | `session budget <id>` | Show a session's budget and reservations |
 | `session message <id>` | Send a steering message from a parent to a child |
 | `session cancel <id>` / `session close <id>` | End a session |
-| `session tool <id>` | Run one allowed tool directly |
+| `session tool <id>` | Run one allowed tool directly (holds the session's run lease, so a live run refuses it) |
 | `swarm validate <manifest>` | Validate a swarm manifest (YAML) |
 | `swarm run <manifest>` | Run one: requires `--parent <id>` and `--budget <n>` |
 | `swarm run <manifest> --execute` | Run one with a coordinator agent that delegates the packets; see [Running a swarm](#running-a-swarm) |
@@ -262,9 +290,10 @@ flowstate session run "$id" --budget 200 --agents user --allow delegate --workdi
   "<id>"} or start a new one`), a finished one lost its result, which is not delivered, and the model starts a new one
   only if it still needs the work. The text says no child had started only when none had. Paths and profile names are
   never repeated to the model. The leases that unfinished children's killed runners left are cleared, so they can be
-  resumed. Each child's start is recorded as a `delegation.started` event in the parent's log. Recovery assumes no
-  other process is running the session. A call answered late (a log an earlier build left with the call unanswered)
-  gets its result after later events, which a provider that wants the result next to the call may reject.
+  resumed (a live resumed child can be fenced: known limit L1, ADR-011). Each child's start is recorded as a
+  `delegation.started` event in the parent's log. Under `session run`, serve and `delegate resume` a judged lease
+  (ADR-011) keeps other runs out. A call answered late (a log an earlier build left with the call unanswered) gets its
+  result after later events, which a provider that wants the result next to the call may reject.
 - `tasks` runs several children in one call: an array of `{agent, task, cwd?}`, at most 8, exclusive with `agent`,
   `task` and `cwd`. At most 4 run at once; the rest start as slots free (calls in one turn run one after another, so the
   cap of 4 applies per call). Every entry is validated before any child starts: a ninth task, an unknown agent, a blank
@@ -389,7 +418,7 @@ included.
 | Code | Meaning |
 | --- | --- |
 | 0 | Completed (a truncated answer is still 0, with one warning line on standard error) |
-| 1 | Unknown session, or any other failure without its own class (code `internal`) |
+| 1 | Unknown session, or any other failure without its own class (code `internal`); a lease lost mid-run (fenced) is `internal`, exit 1 |
 | 2 | Usage error |
 | 3 | Provider error |
 | 4 | `config_invalid`: bad configuration, an unopenable database, or a failed crash recovery or steering drain |
@@ -397,6 +426,7 @@ included.
 | 6 | The session is already terminal |
 | 7 | Replay found a corrupt log |
 | 8 | A swarm run, receipts-only or `--execute`, was not accepted (failed gate or rejected packet), or a receipt is invalid |
+| 9 | `session_busy`: the session's lease is held by a live run, or by a holder that cannot be judged; nothing was written |
 | 130 | Cancelled by SIGINT, SIGTERM or SIGHUP (SIGHUP is left alone when ignored, as under `nohup`) |
 
 ## Configuration
@@ -415,6 +445,37 @@ secret.
 
 `ANTHROPIC_API_KEY` alone never selects the API route: many tools export that key, and you may still want the
 subscription. Only `FLOWSTATE_ANTHROPIC_AUTH=api_key` does.
+
+**`exec.run` environment.** The child gets an allowlisted pass-through of the engine's own environment, chosen per
+binary. Every binary gets `PATH`, `LANG`, `LC_ALL`, `LC_CTYPE`, `TERM`, `TZ`, `TMPDIR`, `TMP`, `TEMP` and the Windows
+`SYSTEMROOT`, `PATHEXT`, `COMSPEC` and `WINDIR`. Only `go` and `make` also get `HOME`, `USER`, `LOGNAME`, `GOPATH`,
+`GOCACHE`, `GOMODCACHE`, `GOTOOLCHAIN`, `GOROOT`, `GOENV`, `GOPROXY`, `GOSUMDB`, `GOPRIVATE`, `GONOSUMDB`,
+`GONOPROXY`, `GONOSUMCHECK`, `GOINSECURE`, `GOVCS`, `GOOS`, `GOARCH`, `CGO_ENABLED`, `CC`, `CXX`, `XDG_CACHE_HOME` and the
+Windows `USERPROFILE`, `LOCALAPPDATA` and `APPDATA`; `git` and `gh` never see them. `go`
+and `make` also always get `GIT_CONFIG_GLOBAL` and `NETRC` set to the null device, `GIT_CONFIG_NOSYSTEM=1` and
+`GIT_TERMINAL_PROMPT=0`, so `go` and the `git` it spawns read no user git config, credential helper, `insteadOf` rule
+or `~/.netrc`; fetching a private module then needs your own `GOPRIVATE` and transport. A name unset in the engine is
+not set in the child. Any name matching `key`, `token`, `secret`, `password`, `credential` or `auth`
+(case-insensitively) is never forwarded, and neither is `FLOWSTATE_*`, `HTTP(S)_PROXY`, `NO_PROXY`, `GOAUTH` or anything
+else unlisted. A `GOPROXY` or `GOSUMDB` entry with userinfo (`user:pass@host`, with or without a scheme) or a query
+token is dropped: the WHOLE variable is dropped, and a dropped `GOPROXY` becomes `GOPROXY=off` (go fails closed rather
+than using the public proxy); a dropped `GOSUMDB` stays unset, so default checksum verification stays on. The
+neutraliser claims were verified with git 2.56 and libcurl 8.22 only: `GIT_CONFIG_GLOBAL` needs git 2.32 or later, and
+`NETRC` needs a libcurl that honours it. `GOFLAGS`, `XDG_CONFIG_HOME` and `XDG_DATA_HOME` are never forwarded (`GOFLAGS`
+can run a program through `-toolexec` and no value filter is reliable; an operator who needs `-mod=vendor` uses the
+`go.mod`/vendor layout).
+
+Residual risks: the split only stops `HOME`, XDG, netrc and gitconfig-file credential discovery for `gh` and `git`, and
+stops `go` reading your git and netrc credentials. It does not stop OS-keyring tokens (`gh auth token` still returns one
+through the session bus), system-level credential helpers or ssh keys read through the passwd home. The exec allowlist
+(the subcommand gate: `gh pr`/`gh run`, the listed `git` subcommands) is the real control for `gh` and `git`. It is not
+a confidentiality boundary against an allowlisted binary that runs code (`git fetch --upload-pack`, `go test
+-exec`/`-toolexec`/`-vettool`, `make`), and same-UID code can read `/proc/<engine>/environ` and the passwd home
+directory. That was true before the split. `go env -w` is not allowlisted. A `make` recipe can use `gh` and `git` with
+your credentials: it gets `HOME`, so `~/.config/gh` and `~/.gitconfig` stay reachable (this is the accepted `make`
+escape; the XDG directories are not forwarded). Because `XDG_CONFIG_HOME` is not forwarded, `go` does not read your go
+env file through XDG, but it does read `$HOME/.config/go/env` through the forwarded `HOME`, so a `GOPROXY`, `GOAUTH` or
+`GOFLAGS` set there bypasses the value filter (only you can write that file).
 
 **Session defaults** come from an optional `flowstate.json` (the working directory's file, or `--config <path>`):
 
@@ -437,23 +498,28 @@ match case-insensitively and a repeated key takes its last value.
 **Automatic compaction.** In the tool loop (`session run` with a tool surface, and the `delegate` children it starts)
 the engine measures the context before each provider request: the last reported turn context plus an estimate (bytes /
 4) of the tool results appended since, or, when no turn has reported usage or the session was just resumed, an
-estimate of the whole rebuilt history with the system prompt and tool definitions. Above `window - reserve` (`reserve`
-raised to the run's `--max-tokens` when larger) it summarises the older turns with the session's own model, appends
-one `context.compacted` event (reason `auto`) and continues from the rebuilt history, keeping about `keep_recent`
-tokens verbatim. `enabled`, `reserve`, `keep_recent` and `context_window` take effect there. The summary draws one
-unit from the budget pool before the turn's own reservation, so it can spend a pool's last unit; a compaction is not a
-turn and does not count against `max_turns`. A compaction that fails (no eligible cut, an empty or truncated summary,
-a failed summary call, a pool that cannot cover it, or a `tokens_after` still above the line) writes nothing, is not
-retried in that run (so a `no_cut` on the first over-the-line turn turns compaction off for the rest of the run), and
-the run continues; a `no_cut` gives its pool unit back. A window not larger than the reserve (or `--max-tokens`) never
-compacts: raise the window or lower the reserve or `max_tokens`. In `swarm run --execute` the coordinator and its
-children, nested ones included, compact by the same `compaction` settings, including `enabled: false`; the coordinator's
-window is its profile's `context_window` when set, and each compaction draws from the swarm pool. `session compact`
-summarises by hand.
+estimate of the whole rebuilt history with the system prompt and tool definitions. Above `window - max(reserve,
+output)` (`output` is the run's `--max-tokens` when set, else the default described below) it summarises the older
+turns with the session's own model, appends one `context.compacted` event (reason `auto`) and continues from the
+rebuilt history, keeping about `keep_recent` tokens verbatim. `enabled`, `reserve`, `keep_recent` and `context_window`
+take effect there. The summary draws one unit from the budget pool before the turn's own reservation, so it can spend
+a pool's last unit; a compaction is not a turn and does not count against `max_turns`. A compaction that fails (no
+eligible cut, an empty or truncated summary, a failed summary call, a pool that cannot cover it, or a `tokens_after`
+still above the line) writes nothing, is not retried in that run (so a `no_cut` on the first over-the-line turn turns
+compaction off for the rest of the run), and the run continues; a `no_cut` gives its pool unit back. A window not
+larger than the reserve (or `--max-tokens`) never compacts: raise the window or lower the reserve or `max_tokens`.
+Without `--max-tokens` a run sends the model's maximum output from the registry table, capped at 32768 (an unknown
+model: 8192), and a known model's line is `window - max(reserve, that value)`, the value limited to a quarter of the
+window (an unknown model's line is the reserve alone). An explicit `--max-tokens` is not limited. A delegate or swarm
+child sends its own model's default, not the parent's explicit cap (passing it down is a follow-up). With
+`compaction.enabled` false the larger default cap shrinks the input headroom, and the reactive overflow retry below is
+the only net. In `swarm run --execute` the coordinator and its children, nested ones included, compact by the same
+`compaction` settings, including `enabled: false`; the coordinator's window is its profile's `context_window` when
+set, and each compaction draws from the swarm pool. `session compact` summarises by hand.
 
 **Overflow retry.** The tool loop also has a reactive net: when the provider says a request does not fit the window
 (`provider.ErrContextOverflow`), or answers with a `length` finish and no tool calls on a request whose context was
-already over `window - reserve`, the engine compacts (reason `overflow`) and retries that request once; it needs a
+already over the compaction line, the engine compacts (reason `overflow`) and retries that request once; it needs a
 known window and `compaction.enabled`, as the automatic trigger does. The first overflow writes a `provider.error`
 event with `reason` `context_overflow` and `terminal` false, which leaves the session `active`; the retry draws a
 second pool unit and counts as a second turn in the run result, but the log counts only the answered requests, so a
@@ -498,6 +564,8 @@ op run --env-file zai.env -- flowstate session run <id>
 `flowstate serve` listens on `127.0.0.1:7600` (`--addr` to change it). It refuses to bind a non-loopback address
 unless `FLOWSTATE_SERVE_TOKEN` is set, which then becomes a required bearer token. Request bodies are capped at 1 MiB
 and decoded strictly. Errors use the same `{code, message}` body as the command line, with the status for each code.
+A 409 has several causes; the body `code` tells them apart (`session_terminal`, `session_cancelled`, `budget_exceeded`,
+`max_turns`, `session_busy`).
 
 | Endpoint | Purpose |
 | --- | --- |

@@ -1,25 +1,45 @@
 package app
 
 import (
+	"context"
+
 	"github.com/baphled/flowstate/internal/provider"
 	"github.com/baphled/flowstate/internal/store"
 	"github.com/baphled/flowstate/internal/tool"
 )
 
+// ExecLease is a held exec lease the loop is given by its caller (ADR-011 rule 8). *store.RunLease
+// satisfies it. The loop only fences it: it never acquires or releases a lease it was given,
+// because the caller keeps it held until the post-loop state writers have returned and releases
+// it afterwards. The interface therefore has no Release.
+type ExecLease interface {
+	// Item is the leased item, for example "exec:<session id>".
+	Item() string
+	// Owner is the lease owner the fence is checked for.
+	Owner() string
+	// Token is the fencing token the lease was granted with.
+	Token() int64
+	// Fence fails with store.ErrLeaseFenced once another owner or token replaced the lease.
+	Fence(ctx context.Context) error
+}
+
 // ExecLoopConfig carries the collaborators and limits for one provider-driven run.
 type ExecLoopConfig struct {
-	Store      *store.Store
-	Session    *store.Session
-	Streamer   provider.Streamer
-	Registry   *tool.Registry
-	Allowlist  []string
-	Pool       *BudgetPool
-	LeaseItem  string
-	LeaseAgent string
+	Store     *store.Store
+	Session   *store.Session
+	Streamer  provider.Streamer
+	Registry  *tool.Registry
+	Allowlist []string
+	Pool      *BudgetPool
+	// Lease is the lease the caller holds for the run, and is required: the loop never acquires or
+	// releases a lease, it fences this one, and the compaction fences it too. The item, owner and
+	// token come from it. The caller keeps it held until the post-loop state writers have returned
+	// and then releases it; its Item must not be empty.
+	Lease      ExecLease
 	MaxTurns   int64
 	TurnBudget int64
 	// MaxTokens caps each provider turn's response tokens; <= 0 uses
-	// the provider default.
+	// the model-table default (ResolveMaxOutput).
 	MaxTokens int64
 	// SystemPrompt, when non-empty, is sent as a message of role system first
 	// in every provider request of the loop. It is not persisted as an event
@@ -114,12 +134,17 @@ type SessionExecLoopRequest struct {
 	ProjectRoot string
 	// Budget is the total loop budget pool; <= 0 means unlimited turns.
 	Budget int64
-	// MaxTokens caps each provider response; <= 0 means provider default.
+	// MaxTokens caps each provider response; <= 0 uses the model-table default (ResolveMaxOutput).
 	MaxTokens int64
 	// MaxTurns bounds the loop; <= 0 uses execDefaultMaxTurns (25).
 	MaxTurns int64
 	// Compaction is the config's compaction object, applied to the run's sessions.
 	Compaction CompactionConfig
+	// Lease is the exec lease the caller holds for the run, and is required; RunSessionExecLoop
+	// forwards it to the loop, which neither acquires nor releases it. Its Item must be
+	// "exec:"+Session.ID. The caller releases it after RunSessionExecLoop has returned, that is
+	// after the post-loop state writers.
+	Lease ExecLease
 }
 
 // UsageTotals sums the provider usage of the turns that reported it. A turn
@@ -151,3 +176,11 @@ type SessionUsage struct {
 	// usage; it is meaningful only when Totals.UsageTurns > 0.
 	LastContextTokens int64
 }
+
+const (
+	// DefaultOutputCap bounds the default max_tokens of a model whose table
+	// maximum is larger (ResolveMaxOutput).
+	DefaultOutputCap = 32768
+	// DefaultMaxOutput is the max_tokens of a model the output table lacks.
+	DefaultMaxOutput int64 = 8192
+)

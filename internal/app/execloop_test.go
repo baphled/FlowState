@@ -59,7 +59,36 @@ func execLoopFixture(streamer *execLoopStreamer) ExecLoopConfig {
 	DeferCleanup(func() { _ = st.Close() })
 	registry, err := NewSessionToolRegistry("")
 	execMust(err)
-	return ExecLoopConfig{Store: st, Session: sess, Streamer: streamer, Registry: registry, Allowlist: []string{"echo"}, LeaseItem: "exec:" + sess.ID, LeaseAgent: "agent-a", MaxTurns: 4}
+	lease, _ := acquireTestLease(st, "exec:"+sess.ID, "agent-a")
+	return ExecLoopConfig{Store: st, Session: sess, Streamer: streamer, Registry: registry, Allowlist: []string{"echo"}, Lease: lease, MaxTurns: 4}
+}
+
+// acquireTestLease takes the judged exec lease for item under owner on st, as a caller of the loop does,
+// and returns the handle with its release. The release is also registered with DeferCleanup, so the
+// handle is held for the whole spec; the release is idempotent, so a spec may call it earlier.
+func acquireTestLease(st *store.Store, item, owner string) (*store.RunLease, func()) {
+	lease, err := st.AcquireRunLease(context.Background(), item, owner)
+	if err != nil {
+		panic(err)
+	}
+	release := func() { _ = lease.Release(context.Background()) }
+	DeferCleanup(release)
+	return lease, release
+}
+
+// heldSessionLease is the judged exec lease of sess under the owner "cli", held until the spec ends.
+func heldSessionLease(st *store.Store, sess *store.Session) ExecLease {
+	lease, _ := acquireTestLease(st, "exec:"+sess.ID, "cli")
+	return lease
+}
+
+// stealTestLease replaces the lease held by handle with one of thief, as a second process taking over a
+// dead row would: the handle fails its fence from then on.
+func stealTestLease(cfg ExecLoopConfig, thief string) {
+	if err := cfg.Lease.(*store.RunLease).Release(context.Background()); err != nil {
+		panic(err)
+	}
+	acquireTestLease(cfg.Store, cfg.Lease.Item(), thief)
 }
 func echoCall(id string) provider.ToolCall { // an allowlisted echo invocation
 	return provider.ToolCall{ID: id, Name: "echo", Arguments: json.RawMessage(`{"message":"hi"}`)}
@@ -166,7 +195,7 @@ func budgetLoopFixture(ctx context.Context) ExecLoopConfig { // two budgeted tur
 func fencedLoopFixture(ctx context.Context) ExecLoopConfig { // lease already held by agent-b
 	streamer := &execLoopStreamer{turns: [][]provider.StreamEvent{{provText("late")}}}
 	cfg := execLoopFixture(streamer)
-	_, _ = cfg.Store.AcquireLease(ctx, cfg.LeaseItem, "agent-b")
+	stealTestLease(cfg, "agent-b")
 	return cfg
 }
 func annotatedCallIDs(ctx context.Context, cfg ExecLoopConfig) []string {
@@ -782,5 +811,163 @@ var _ = Describe("failExecMaxTurns", func() {
 		execMust(w.Close())
 		_ = failExecMaxTurns(context.Background(), w, st, sess.ID, 3)
 		Expect(statusOf(st, sess.ID)).To(Equal("active"))
+	})
+})
+
+// heldLeaseFake is a lease handle the caller holds: it counts Fence calls, can fail the n-th
+// Fence, and reports what the log held at each Fence through observe. It has no Release, as the
+// ExecLease interface has none; the real row staying in place is checked in execloop_session_test.go.
+// An emptyItem handle reports an empty Item.
+type heldLeaseFake struct {
+	fences    int
+	failOn    int
+	emptyItem bool
+	observe   func() int
+	seen      []int
+}
+
+func (h *heldLeaseFake) Item() string {
+	if h.emptyItem {
+		return ""
+	}
+	return "exec:held-fake"
+}
+func (h *heldLeaseFake) Owner() string { return "run:held-fake" }
+func (h *heldLeaseFake) Token() int64  { return 7 }
+func (h *heldLeaseFake) Fence(context.Context) error {
+	h.fences++
+	if h.observe != nil {
+		h.seen = append(h.seen, h.observe())
+	}
+	if h.fences == h.failOn {
+		return store.ErrLeaseFenced
+	}
+	return nil
+}
+
+// heldLoopFixture is a loop config with the fake handle; the fixture's real handle stays held on the
+// session's exec item, so any acquire by the loop fails.
+func heldLoopFixture(streamer *execLoopStreamer, held *heldLeaseFake) ExecLoopConfig {
+	cfg := execLoopFixture(streamer)
+	cfg.Lease = held
+	return cfg
+}
+
+var _ = Describe("Execution loop given a held lease", func() {
+	var (
+		held *heldLeaseFake
+		cfg  ExecLoopConfig
+		res  *ExecLoopResult
+		err  error
+	)
+	BeforeEach(func() { held = &heldLeaseFake{} })
+
+	Context("when the run succeeds", func() {
+		BeforeEach(func() {
+			cfg = heldLoopFixture(&execLoopStreamer{turns: [][]provider.StreamEvent{{provText("done"), provFinish()}}}, held)
+			res, err = RunExecLoop(context.Background(), cfg)
+		})
+		It("runs without acquiring a lease of its own", func() { Expect(res.FinalContent).To(Equal("done")) })
+		It("fences the handle at the start and before the request", func() { Expect(held.fences).To(Equal(2)) })
+	})
+
+	Context("when the third fence of the handle fails", func() {
+		var streamer *execLoopStreamer
+		BeforeEach(func() {
+			held.failOn = 3
+			streamer = &execLoopStreamer{turns: toolsEveryTurn(4)}
+			cfg = heldLoopFixture(streamer, held)
+			cfg.MaxTurns = 4
+			res, err = RunExecLoop(context.Background(), cfg)
+		})
+		It("ends the run fenced", func() { Expect(err).To(MatchError(ErrExecLoopFenced)) })
+		It("makes no provider request after the failed fence", func() { Expect(streamer.reqs).To(HaveLen(1)) })
+	})
+
+	Context("when the first fence of the handle fails", func() {
+		BeforeEach(func() {
+			held.failOn = 1
+			cfg = heldLoopFixture(&execLoopStreamer{}, held)
+			_, err = RunExecLoop(context.Background(), cfg)
+		})
+		It("ends the run fenced, not with the raw fence error", func() { Expect(err).To(MatchError(ErrExecLoopFenced)) })
+	})
+
+	Context("when the fence before the compaction append fails", func() {
+		BeforeEach(func() {
+			held.failOn = 5
+			cfg, _ = autoConfig(usedTurn("c1", 1, 100), usedTurn("c2", 1, 100), overflowTurn(), summaryTurn("the summary"), doneTurn())
+			cfg.Lease = held
+			_, err = RunExecLoop(context.Background(), cfg)
+		})
+		It("ends the run fenced", func() { Expect(err).To(MatchError(ErrExecLoopFenced)) })
+		It("appends no compaction", func() { Expect(countOf(cfg, TypeContextCompacted)).To(BeZero()) })
+	})
+
+	Context("when the handle has an empty item", func() {
+		It("is a misconfiguration, refused before the loop starts", func() {
+			held.emptyItem = true
+			cfg = heldLoopFixture(&execLoopStreamer{}, held)
+			Expect(runExec(context.Background(), cfg).ErrConfig).To(BeTrue())
+		})
+	})
+
+	Context("when a request overflows the window and the retry succeeds", func() {
+		BeforeEach(func() {
+			cfg, _ = autoConfig(usedTurn("c1", 1, 100), usedTurn("c2", 1, 100), overflowTurn(), summaryTurn("the summary"), doneTurn())
+			cfg.Lease = held
+			held.observe = func() int { return countOf(cfg, TypeContextCompacted) }
+			_, err = RunExecLoop(context.Background(), cfg)
+		})
+		It("fences the handle at the start, each request, before the compaction append and before the retry", func() {
+			Expect(held.seen).To(Equal([]int{0, 0, 0, 0, 0, 1}))
+		})
+		It("completes the compaction under the handle", func() { Expect(countOf(cfg, TypeContextCompacted)).To(Equal(1)) })
+	})
+
+	Context("when it is given no handle", func() {
+		BeforeEach(func() {
+			cfg = execLoopFixture(&execLoopStreamer{turns: [][]provider.StreamEvent{{provText("never")}}})
+			_ = cfg.Lease.(*store.RunLease).Release(context.Background())
+			cfg.Lease = nil
+			_, err = RunExecLoop(context.Background(), cfg)
+		})
+		It("is a misconfiguration", func() { Expect(err).To(MatchError(ErrExecLoopConfig)) })
+		It("takes no lease", func() {
+			_, found, rerr := cfg.Store.ReadLease(context.Background(), "exec:"+cfg.Session.ID)
+			if rerr != nil {
+				panic(rerr)
+			}
+			Expect(found).To(BeFalse())
+		})
+		It("makes no provider request", func() { Expect(cfg.Streamer.(*execLoopStreamer).reqs).To(BeEmpty()) })
+		It("appends no event beyond the seed", func() {
+			events, rerr := cfg.Store.Replay(context.Background(), cfg.Session.ID)
+			if rerr != nil {
+				panic(rerr)
+			}
+			Expect(events).To(HaveLen(1))
+		})
+	})
+})
+
+var _ = Describe("the max_tokens of a provider request", func() {
+	requested := func(providerName, model string, explicit int64) int64 {
+		streamer := &execLoopStreamer{turns: [][]provider.StreamEvent{{{Kind: provider.StreamEventFinish, FinishReason: "stop"}}}}
+		cfg := execLoopFixture(streamer)
+		cfg.Session.Provider, cfg.Session.ModelID, cfg.MaxTokens = providerName, model, explicit
+		if out := runExec(context.Background(), cfg); !out.NoErr {
+			panic("the scripted run failed")
+		}
+		return streamer.reqs[0].MaxTokens
+	}
+	It("defaults to the capped table maximum for a known model", func() {
+		Expect(requested("z.ai", "glm-5.3", 0)).To(Equal(int64(32768)))
+	})
+	It("defaults to 8192 for an unknown model", func() {
+		Expect(requested("scripted", "scripted-model", 0)).To(Equal(int64(8192)))
+	})
+	It("takes the explicit value for a known model", func() {
+		Expect(requested("z.ai", "glm-5.3", 1000)).To(Equal(int64(1000)))
 	})
 })

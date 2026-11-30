@@ -28,32 +28,34 @@ var ErrMaxTurns = errors.New("max_turns")
 
 const execTurnBudgetFloor int64 = 1 // minimum sane reservation unit per turn
 
-// RunExecLoop runs the bounded provider-driven loop to a budget/fence/provider stop.
+// RunExecLoop runs the bounded provider-driven loop to a budget/fence/provider stop under the lease
+// handle cfg.Lease, which the caller holds: the loop only fences it and never acquires or releases a
+// lease; the caller releases it once the post-loop state writers have returned. A config with no handle
+// is refused with ErrExecLoopConfig before anything is read, written or leased.
 func RunExecLoop(ctx context.Context, cfg ExecLoopConfig) (*ExecLoopResult, error) {
 	if err := validateExecLoopConfig(&cfg); err != nil {
 		return nil, err
 	}
-	token, err := acquireExecLease(ctx, &cfg)
-	if err != nil {
-		return nil, err
+	if err := cfg.Lease.Fence(ctx); err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrExecLoopFenced, err)
 	}
-	defer func() { _ = cfg.Store.ReleaseLease(context.Background(), cfg.LeaseItem, cfg.LeaseAgent, token) }()
-	return runExecTurns(ctx, &cfg, token)
+	return runExecTurns(ctx, &cfg)
 }
-func acquireExecLease(ctx context.Context, cfg *ExecLoopConfig) (int64, error) {
-	token, err := cfg.Store.AcquireLease(ctx, cfg.LeaseItem, cfg.LeaseAgent)
-	if err != nil {
-		if errors.Is(err, store.ErrLeaseHeld) {
-			return 0, fmt.Errorf("%w: %v", ErrExecLoopFenced, err)
-		}
-		return 0, fmt.Errorf("exec loop lease: %w", err)
-	}
-	if err := cfg.Store.FenceLease(ctx, cfg.LeaseItem, cfg.LeaseAgent, token); err != nil {
-		return 0, fmt.Errorf("%w: %v", ErrExecLoopFenced, err)
-	}
-	return token, nil
+
+// fenceExecLease checks the loop's lease is still held through the caller's handle.
+func fenceExecLease(ctx context.Context, cfg *ExecLoopConfig) error {
+	return cfg.Lease.Fence(ctx)
 }
-func runExecTurns(ctx context.Context, cfg *ExecLoopConfig, token int64) (*ExecLoopResult, error) {
+
+// execCompactLease is the lease the loop hands to Compact: the caller's handle, with its item, owner
+// and token. Token is informational: when Held is set, Compact fences through Held, which is
+// authoritative.
+func execCompactLease(cfg *ExecLoopConfig) CompactLease {
+	h := cfg.Lease
+	return CompactLease{Item: h.Item(), Agent: h.Owner(), Token: h.Token(), Held: h}
+}
+
+func runExecTurns(ctx context.Context, cfg *ExecLoopConfig) (*ExecLoopResult, error) {
 	definitions, err := SessionToolDefinitions(cfg.Registry, cfg.Allowlist)
 	if err != nil {
 		// A tool-surface mismatch is argument misuse, not a provider
@@ -69,13 +71,13 @@ func runExecTurns(ctx context.Context, cfg *ExecLoopConfig, token int64) (*ExecL
 		if ctx.Err() != nil {
 			return res, ctx.Err()
 		}
-		if err := meter.before(ctx, cfg, token, definitions, &history); err != nil {
+		if err := meter.before(ctx, cfg, definitions, &history); err != nil {
 			return res, err
 		}
-		if err := beginExecRequest(ctx, cfg, token, res); err != nil {
+		if err := beginExecRequest(ctx, cfg, res); err != nil {
 			return res, err
 		}
-		turn, terr := meter.request(ctx, cfg, token, definitions, &history, res)
+		turn, terr := meter.request(ctx, cfg, definitions, &history, res)
 		if terr != nil {
 			return res, terr
 		}
@@ -141,7 +143,7 @@ func failExecLimit(ctx context.Context, cfg *ExecLoopConfig, turns int64) error 
 
 // beginExecRequest reserves the pool unit of one provider request and checks the lease is still held. A
 // pool that cannot cover it ends the run budget_exhausted.
-func beginExecRequest(ctx context.Context, cfg *ExecLoopConfig, token int64, res *ExecLoopResult) error {
+func beginExecRequest(ctx context.Context, cfg *ExecLoopConfig, res *ExecLoopResult) error {
 	stop, serr := reserveExecBudget(ctx, cfg)
 	if serr != nil {
 		return serr
@@ -150,7 +152,7 @@ func beginExecRequest(ctx context.Context, cfg *ExecLoopConfig, token int64, res
 		res.BudgetExhausted = true
 		return ErrExecLoopBudget
 	}
-	if err := cfg.Store.FenceLease(ctx, cfg.LeaseItem, cfg.LeaseAgent, token); err != nil {
+	if err := fenceExecLease(ctx, cfg); err != nil {
 		return fmt.Errorf("%w: %v", ErrExecLoopFenced, err)
 	}
 	return nil
@@ -191,7 +193,8 @@ func runExecTurn(ctx context.Context, cfg ExecLoopConfig, definitions []provider
 	}
 	defer func() { _ = w.Close() }()
 	var turn execTurn
-	req := &provider.ChatRequest{Tools: definitions, Messages: withSystemPrompt(cfg.SystemPrompt, history), Model: cfg.Session.ModelID, MaxTokens: cfg.MaxTokens}
+	req := &provider.ChatRequest{Tools: definitions, Messages: withSystemPrompt(cfg.SystemPrompt, history), Model: cfg.Session.ModelID,
+		MaxTokens: ResolveMaxOutput(cfg.Session.Provider, cfg.Session.ModelID, cfg.MaxTokens)}
 	for ev := range cfg.Streamer.Stream(ctx, req) {
 		switch {
 		case ev.Err != nil && recoverable && errors.Is(ev.Err, provider.ErrContextOverflow):
@@ -319,8 +322,10 @@ func validateExecLoopConfig(cfg *ExecLoopConfig) error {
 	switch {
 	case cfg.Store == nil, cfg.Session == nil, cfg.Streamer == nil, cfg.Registry == nil:
 		return fmt.Errorf("%w: store, session, streamer and registry are required", ErrExecLoopConfig)
-	case cfg.LeaseItem == "" || cfg.LeaseAgent == "":
-		return fmt.Errorf("%w: lease item and agent are required", ErrExecLoopConfig)
+	case cfg.Lease == nil:
+		return fmt.Errorf("%w: a held lease handle is required", ErrExecLoopConfig)
+	case cfg.Lease.Item() == "":
+		return fmt.Errorf("%w: lease handle has no item", ErrExecLoopConfig)
 	case cfg.MaxTurns <= 0:
 		return fmt.Errorf("%w: max turns must be positive", ErrExecLoopConfig)
 	case cfg.Pool != nil && cfg.TurnBudget < execTurnBudgetFloor:

@@ -161,9 +161,10 @@ func (f *nestFixture) turnsOf(name string, turns int) {
 
 // runRoot runs the root loop, which may call delegate, under ctx.
 func (f *nestFixture) runRoot(ctx context.Context) (*ExecLoopResult, error) {
+	lease, _ := acquireTestLease(f.st, "exec:"+f.parent.ID, "cli")
 	return RunExecLoop(ctx, ExecLoopConfig{
 		Store: f.st, Session: f.parent, Streamer: f.scripts, Registry: f.registry, Allowlist: []string{"delegate"},
-		Pool: f.pool, TurnBudget: 1, LeaseItem: "exec:" + f.parent.ID, LeaseAgent: "cli", MaxTurns: 4,
+		Pool: f.pool, TurnBudget: 1, Lease: lease, MaxTurns: 4,
 	})
 }
 
@@ -362,6 +363,25 @@ var _ = Describe("Nested delegation", func() {
 			must(f.runRoot(ctx))
 			Expect(f.scripts.turns("lead-body") + f.scripts.turns("specialist-body")).To(Equal(4))
 		})
+	})
+
+	Describe("a lead and its specialist running at once", func() {
+		var leadBusy, specBusy bool
+		BeforeEach(func() {
+			f := newNestFixture(0)
+			f.scripts.hook = func(_ context.Context, role string) {
+				if role != "specialist-body" {
+					return
+				}
+				lead := f.childOf(f.parent.ID)
+				leadBusy, specBusy = leaseBusy(f.st, lead), leaseBusy(f.st, f.childOf(lead))
+			}
+			f.say("root", delegates(`{"agent":"lead","task":"plan it"}`), finishText("root done"))
+			f.say("lead", delegates(`{"agent":"specialist","task":"read it"}`), finishText("lead done"))
+			must(f.runRoot(ctx))
+		})
+		It("holds the lead's own lease", func() { Expect(leadBusy).To(BeTrue()) })
+		It("holds the specialist's own lease", func() { Expect(specBusy).To(BeTrue()) })
 	})
 
 	Describe("a root cancelled while a grandchild runs", func() {

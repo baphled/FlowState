@@ -264,6 +264,17 @@ var _ = Describe("crash recovery of a dangling delegate call", func() {
 		recoverParent()
 		Expect(strings.Count(message(), "resume it with delegate")).To(Equal(2))
 	})
+	It("known limit L1: deletes a live judged delegate row, so the holder is fenced", func() {
+		danglingCall("delegate", "d1")
+		id := started("active")
+		live, err := st.AcquireRunLease(ctx, "exec:"+id, "delegate:live")
+		if err != nil {
+			panic(err)
+		}
+		DeferCleanup(func() { _ = live.Release(ctx) })
+		recoverParent()
+		Expect(live.Fence(ctx)).To(MatchError(store.ErrLeaseNotFound))
+	})
 	// finishedChild records a child that finished and whose receipt was written.
 	finishedChild := func() string {
 		id := started("completed")
@@ -423,6 +434,65 @@ var _ = Describe("crash recovery of a dangling delegate call", func() {
 		})
 		It("releases the second child's lease", func() {
 			Expect(st.LeaseToken(ctx, "exec:"+second)).To(BeZero())
+		})
+	})
+})
+
+var _ = Describe("AcquireSessionRunLease", func() {
+	var ctx context.Context
+	var st *store.Store
+	var stale *store.Session
+	// canTake reports whether the run lease of the session can be taken now, and releases it again.
+	canTake := func(id string) bool {
+		h, err := st.AcquireRunLease(ctx, "exec:"+id, "run:probe")
+		if err != nil {
+			return false
+		}
+		if rerr := h.Release(ctx); rerr != nil {
+			panic(rerr)
+		}
+		return true
+	}
+
+	BeforeEach(func() {
+		ctx = context.Background()
+		st = mustOpenCrashStore()
+		stale = mustCreateCrashSession(ctx, st)
+	})
+
+	Context("a session that became terminal after the caller loaded it", func() {
+		var err error
+		BeforeEach(func() {
+			if cerr := st.UpdateSessionStatus(ctx, stale.ID, "completed"); cerr != nil {
+				panic(cerr)
+			}
+			_, _, err = AcquireSessionRunLease(ctx, st, stale)
+		})
+
+		It("is refused with ErrTerminal", func() { Expect(err).To(MatchError(ErrTerminal)) })
+		It("has released the lease for the next holder", func() { Expect(canTake(stale.ID)).To(BeTrue()) })
+	})
+
+	Context("a session whose row cannot be read once the lease is held", func() {
+		var err error
+		var ghost *store.Session
+		BeforeEach(func() {
+			ghost = &store.Session{ID: "01JZ0000000000000000000000", Status: "active"}
+			_, _, err = AcquireSessionRunLease(ctx, st, ghost)
+		})
+
+		It("is refused with the read failure", func() { Expect(err).To(MatchError(store.ErrUnknownSession)) })
+		It("has released the lease for the next holder", func() { Expect(canTake(ghost.ID)).To(BeTrue()) })
+	})
+
+	Context("an active session", func() {
+		It("returns the row read under the lease", func() {
+			lease, fresh, err := AcquireSessionRunLease(ctx, st, &store.Session{ID: stale.ID, Status: "stale"})
+			if err != nil {
+				panic(err)
+			}
+			DeferCleanup(func() { _ = lease.Release(ctx) })
+			Expect(fresh.Status).To(Equal("active"))
 		})
 	})
 })

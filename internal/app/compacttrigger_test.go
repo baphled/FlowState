@@ -11,6 +11,7 @@ import (
 	. "github.com/onsi/gomega"
 
 	"github.com/baphled/flowstate/internal/provider"
+	"github.com/baphled/flowstate/internal/store"
 )
 
 func intPtr(n int) *int { return &n }
@@ -76,7 +77,7 @@ var _ = Describe("The automatic compaction trigger", func() {
 	)
 	run := func() { res, err = RunExecLoop(context.Background(), cfg) }
 
-	Context("when the reported context crosses window - reserve", func() {
+	Context("when the reported context crosses the compaction line", func() {
 		BeforeEach(func() {
 			cfg, streamer = autoConfig(usedTurn("c1", 1, 100), usedTurn("c2", 1, 950), summaryTurn("the summary"), doneTurn())
 			cfg.MaxTurns = 3
@@ -157,7 +158,7 @@ var _ = Describe("The automatic compaction trigger", func() {
 			cfg.Streamer = streamer
 			history := []provider.Message{}
 			meter := &compactRun{hasBase: true, base: 7000}
-			if berr := meter.before(context.Background(), &cfg, leaseToken(cfg), nil, &history); berr != nil {
+			if berr := meter.before(context.Background(), &cfg, nil, &history); berr != nil {
 				panic(berr)
 			}
 		})
@@ -174,7 +175,7 @@ var _ = Describe("The automatic compaction trigger", func() {
 			cfg.Streamer = streamer
 			history := []provider.Message{}
 			meter := &compactRun{hasBase: true, base: 900}
-			if berr := meter.before(context.Background(), &cfg, leaseToken(cfg), nil, &history); berr != nil {
+			if berr := meter.before(context.Background(), &cfg, nil, &history); berr != nil {
 				panic(berr)
 			}
 		})
@@ -192,14 +193,14 @@ var _ = Describe("The automatic compaction trigger", func() {
 		})
 		It("holds a compaction that stays above the 1 token line to the ceiling and writes nothing", func() {
 			history := []provider.Message{}
-			if berr := meter.before(context.Background(), &cfg, leaseToken(cfg), nil, &history); berr != nil {
+			if berr := meter.before(context.Background(), &cfg, nil, &history); berr != nil {
 				panic(berr)
 			}
 			Expect(countOf(cfg, TypeContextCompacted)).To(BeZero())
 		})
 		It("makes the summary call when the context is over the line", func() {
 			history := []provider.Message{}
-			if berr := meter.before(context.Background(), &cfg, leaseToken(cfg), nil, &history); berr != nil {
+			if berr := meter.before(context.Background(), &cfg, nil, &history); berr != nil {
 				panic(berr)
 			}
 			Expect(summaryCalls(streamer.reqs)).To(Equal(1))
@@ -207,7 +208,7 @@ var _ = Describe("The automatic compaction trigger", func() {
 		It("makes no summary call when the context is at the line", func() {
 			meter.base = 1
 			history := []provider.Message{}
-			if berr := meter.before(context.Background(), &cfg, leaseToken(cfg), nil, &history); berr != nil {
+			if berr := meter.before(context.Background(), &cfg, nil, &history); berr != nil {
 				panic(berr)
 			}
 			Expect(summaryCalls(streamer.reqs)).To(BeZero())
@@ -238,17 +239,7 @@ var _ = Describe("The automatic compaction trigger", func() {
 					return
 				}
 				stolen = true
-				ctx := context.Background()
-				token, terr := cfg.Store.LeaseToken(ctx, cfg.LeaseItem)
-				if terr != nil {
-					panic(terr)
-				}
-				if rerr := cfg.Store.ReleaseLease(ctx, cfg.LeaseItem, cfg.LeaseAgent, token); rerr != nil {
-					panic(rerr)
-				}
-				if _, aerr := cfg.Store.AcquireLease(ctx, cfg.LeaseItem, "thief"); aerr != nil {
-					panic(aerr)
-				}
+				stealTestLease(cfg, "thief")
 			}
 			cfg.Streamer = hooked
 			run()
@@ -363,7 +354,7 @@ var _ = Describe("The automatic compaction trigger", func() {
 			cfg.Streamer = &execLoopStreamer{turns: [][]provider.StreamEvent{summaryTurn("s")}}
 			meter := &compactRun{hasBase: true, base: 950}
 			history := []provider.Message{}
-			if berr := meter.before(context.Background(), &cfg, leaseToken(cfg), nil, &history); berr != nil {
+			if berr := meter.before(context.Background(), &cfg, nil, &history); berr != nil {
 				panic(berr)
 			}
 			events := eventsOf(cfg)
@@ -385,15 +376,6 @@ func seededTwoTurns() ExecLoopConfig {
 	return cfg
 }
 
-// leaseToken takes the exec lease of the loop's session for the spec, as the loop does.
-func leaseToken(cfg ExecLoopConfig) int64 {
-	token, err := cfg.Store.AcquireLease(context.Background(), cfg.LeaseItem, cfg.LeaseAgent)
-	if err != nil {
-		panic(err)
-	}
-	return token
-}
-
 func provFinishOnly() []provider.StreamEvent { return []provider.StreamEvent{provFinish()} }
 
 var _ = Describe("Compact with a ceiling on tokens_after", func() {
@@ -401,7 +383,7 @@ var _ = Describe("Compact with a ceiling on tokens_after", func() {
 		cfg := seededTwoTurns()
 		_, cerr := Compact(context.Background(), cfg.Store, cfg.Session.ID, CompactOptions{
 			Streamer: &execLoopStreamer{turns: [][]provider.StreamEvent{summaryTurn("s")}}, Model: "m", KeepRecent: 1,
-			MaxTokensAfter: 1, Lease: CompactLease{Item: cfg.LeaseItem, Agent: cfg.LeaseAgent, Token: leaseToken(cfg)}})
+			MaxTokensAfter: 1, Lease: execCompactLease(&cfg)})
 		Expect(failureReason(cerr)).To(Equal(CompactReasonContextTooLarge))
 	})
 })
@@ -497,7 +479,7 @@ var _ = Describe("The trigger's bounds and failure modes", func() {
 			cfg.Streamer = streamer
 			history := []provider.Message{}
 			meter := &compactRun{hasBase: true, base: 950}
-			if berr := meter.before(context.Background(), &cfg, leaseToken(cfg), nil, &history); berr != nil {
+			if berr := meter.before(context.Background(), &cfg, nil, &history); berr != nil {
 				panic(berr)
 			}
 		})
@@ -505,6 +487,90 @@ var _ = Describe("The trigger's bounds and failure modes", func() {
 		It("reports no usable line", func() {
 			_, ok := compactLimit(&cfg)
 			Expect(ok).To(BeFalse())
+		})
+	})
+
+	Context("when a known model leaves max_tokens unset", func() {
+		BeforeEach(func() {
+			cfg = seededTwoTurns()
+			cfg.Session.Provider, cfg.Session.ModelID = "z.ai", "glm-5.3"
+			cfg.Compaction.ContextWindow = intPtr(200000)
+		})
+		It("places the line a default output cap below the window", func() {
+			limit, _ := compactLimit(&cfg)
+			Expect(limit).To(Equal(200000 - 32768))
+		})
+	})
+
+	Context("when a known model leaves max_tokens unset in a small window", func() {
+		BeforeEach(func() {
+			cfg = seededTwoTurns()
+			cfg.Session.Provider, cfg.Session.ModelID = "z.ai", "glm-5.3"
+			cfg.Compaction.ContextWindow, cfg.Compaction.Reserve = intPtr(4000), intPtr(1)
+		})
+		It("limits the defaulted output to a quarter of the window", func() {
+			limit, _ := compactLimit(&cfg)
+			Expect(limit).To(Equal(3000))
+		})
+	})
+
+	DescribeTable("places the defaulted line at the window minus the larger of reserve and output",
+		func(window, want int) {
+			cfg = seededTwoTurns()
+			cfg.Session.Provider, cfg.Session.ModelID = "z.ai", "glm-5.3"
+			cfg.Compaction.ContextWindow, cfg.Compaction.Reserve = intPtr(window), nil
+			limit, _ := compactLimit(&cfg)
+			Expect(limit).To(Equal(want))
+		},
+		Entry("32000 keeps the reserve", 32000, 15616),
+		Entry("128000 leaves room for the defaulted output", 128000, 96000),
+	)
+
+	Context("when a delegate child is configured under a parent with an explicit cap", func() {
+		It("sends no cap of its own, so the child's model default applies", func() {
+			req := &DelegateRequest{}
+			run := &delegateRun{child: &store.Session{}, grant: 1}
+			cfg, err := delegateLoopConfig(context.Background(), req, run, nil)
+			if err != nil {
+				panic(err)
+			}
+			Expect(cfg.MaxTokens).To(BeZero())
+		})
+	})
+
+	Context("when a known model sets an explicit max_tokens", func() {
+		BeforeEach(func() {
+			cfg = seededTwoTurns()
+			cfg.Session.Provider, cfg.Session.ModelID, cfg.MaxTokens = "z.ai", "glm-5.3", 60000
+			cfg.Compaction.ContextWindow = intPtr(200000)
+		})
+		It("places the line the explicit value below the window, unlimited", func() {
+			limit, _ := compactLimit(&cfg)
+			Expect(limit).To(Equal(140000))
+		})
+	})
+
+	Context("when a known model sets a negative max_tokens", func() {
+		BeforeEach(func() {
+			cfg = seededTwoTurns()
+			cfg.Session.Provider, cfg.Session.ModelID, cfg.MaxTokens = "z.ai", "glm-5.3", -5
+			cfg.Compaction.ContextWindow = intPtr(200000)
+		})
+		It("treats it as unset", func() {
+			limit, _ := compactLimit(&cfg)
+			Expect(limit).To(Equal(200000 - 32768))
+		})
+	})
+
+	Context("when an unknown model leaves max_tokens unset with a small reserve", func() {
+		BeforeEach(func() {
+			cfg = seededTwoTurns()
+			cfg.Session.Provider, cfg.Session.ModelID = "scripted", "scripted-model"
+			cfg.Compaction.ContextWindow, cfg.Compaction.Reserve = intPtr(20000), intPtr(100)
+		})
+		It("uses the reserve alone", func() {
+			limit, _ := compactLimit(&cfg)
+			Expect(limit).To(Equal(19900))
 		})
 	})
 
