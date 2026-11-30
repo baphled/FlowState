@@ -2,6 +2,24 @@
 
 All notable changes to the FlowState project will be documented in this file.
 
+## [1.10.0](https://github.com/baphled/FlowState/compare/v1.9.1...v1.10.0) (2026-11-30)
+
+### Features
+
+* **app:** add agent profiles and the agents commands ([#432](https://github.com/baphled/FlowState/issues/432)) ([1411a51](https://github.com/baphled/FlowState/commit/1411a510a6271854b05b7d46c94abf2b6a28541b))
+* **provider:** send structured tools on the anthropic api key route ([#430](https://github.com/baphled/FlowState/issues/430)) ([c26a0e7](https://github.com/baphled/FlowState/commit/c26a0e77d1d5fda3c049d4dc4672bdb4acfd3e55))
+* **store:** add store info for the driver and database identity ([#428](https://github.com/baphled/FlowState/issues/428)) ([b0864bf](https://github.com/baphled/FlowState/commit/b0864bf76ca3a1927f40ecd07f586f6611821be4))
+
+### Bug Fixes
+
+* **app:** make agent profiles strict and refuse shadowing ([#433](https://github.com/baphled/FlowState/issues/433)) ([4453e51](https://github.com/baphled/FlowState/commit/4453e5183ace7d4d33de01f14069a9f942cef408))
+* **session:** keep the configured allowlist when only a workdir is given ([#422](https://github.com/baphled/FlowState/issues/422)) ([e8871de](https://github.com/baphled/FlowState/commit/e8871de52b8bd258e5545538dfb230fa40ef0603))
+* **session:** write terminal-safe json from the command line ([#435](https://github.com/baphled/FlowState/issues/435)) ([06daa54](https://github.com/baphled/FlowState/commit/06daa548cfd1c60a4a24045b65ba53abe1bf95c9))
+* **store:** add the foreign keys to existing databases ([#426](https://github.com/baphled/FlowState/issues/426)) ([5dd420d](https://github.com/baphled/FlowState/commit/5dd420dedfef7d73782d67fc0cb2f0ebb174d0bd))
+* **store:** declare the store's references as foreign keys ([#421](https://github.com/baphled/FlowState/issues/421)) ([eb88ecc](https://github.com/baphled/FlowState/commit/eb88ecc3002f6b39ae2f2febd5929894f3184531))
+* **store:** finish the foreign key upgrade follow-ups ([#427](https://github.com/baphled/FlowState/issues/427)) ([cd64783](https://github.com/baphled/FlowState/commit/cd6478335bcc3e20d2582794d7dce8efebd93271))
+* **store:** refuse to open a database holding orphan rows ([#425](https://github.com/baphled/FlowState/issues/425)) ([fe7b1b8](https://github.com/baphled/FlowState/commit/fe7b1b85489672b40b604a888189a3134ff47eec))
+
 ## [1.9.1](https://github.com/baphled/FlowState/compare/v1.9.0...v1.9.1) (2026-11-22)
 
 ### Bug Fixes
