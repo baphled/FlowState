@@ -29,6 +29,15 @@ reconcile: ## Run the reconciliation gate for one admitted packet (CHECKPOINT=<n
 check-reconciliation: ## Run the reconciliation gate test suites
 	python3 -B -m unittest discover -s scripts/tests -p 'test_reconcile_*.py' -v
 
+release: ## Cut a release from the integration tip ([BOUNDARY=<sha>] [DRY_RUN=1])
+	python3 -B -m scripts.release_cli $(if $(BOUNDARY),--boundary $(BOUNDARY),) $(if $(DRY_RUN),--dry-run,)
+
+release-restore: ## Restore main protection from a release record (RECORD=<dir>)
+	python3 -B -m scripts.release_cli --restore "$(RECORD)"
+
+check-release: ## Run the release automation test suites
+	python3 -B -m unittest discover -s scripts/tests -p 'test_release_*.py' -v
+
 merge-pr: ## Squash-merge an admitted PR carrying exactly one Project-Metadata trailer (PR=N [BASE=next] [DRY_RUN=1])
 	bash scripts/merge_pr.sh --pr "$(PR)" --base "$(BASE)" $(if $(DRY_RUN),--dry-run)
 
