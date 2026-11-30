@@ -2,8 +2,10 @@ package app
 
 import (
 	"context"
+	"sync"
 
 	"github.com/baphled/flowstate/internal/provider"
+	"github.com/baphled/flowstate/internal/skill"
 	"github.com/baphled/flowstate/internal/store"
 	"github.com/baphled/flowstate/internal/tool"
 )
@@ -42,8 +44,8 @@ type ExecLoopConfig struct {
 	// the model-table default (ResolveMaxOutput).
 	MaxTokens int64
 	// SystemPrompt, when non-empty, is sent as a message of role system first
-	// in every provider request of the loop. It is not persisted as an event
-	// and is not part of replayed history.
+	// in every provider request of the loop, followed by the listing block of Offer when it has one
+	// (systemPrompt). It is not persisted as an event and is not part of replayed history.
 	SystemPrompt string
 	// Compaction is the config's compaction object; its zero value means the ADR-010
 	// defaults. It decides the automatic compaction before each provider request.
@@ -54,6 +56,14 @@ type ExecLoopConfig struct {
 	// Hooks is the loaded root hook set (ADR-012 D22); nil is the empty set. The loop fires its tool.before
 	// hooks as a gate before every allowed call.
 	Hooks HookSet
+	// Offer is the session's skills offer, re-read before each provider request (ADR-013 D17): one snapshot of
+	// the run's skills roots serves that turn's listing block, which is built at request time after SystemPrompt,
+	// and the gate. Nil when the session is offered no skills and requires none.
+	Offer *skillOffer
+	// Skills is the requirement of a session whose profile lists requires_skills (ADR-013 D10, D17): nil when
+	// nothing is required, which is every root. The loop seeds it from the session's log, refreshes the required
+	// files before each provider request and hands it to the gate of every tool call, after the allowlist.
+	Skills *sessionSkills
 	// Workdir, Agent (the profile of a child or the coordinator, empty for a root) and Depth (0 for a root
 	// and the coordinator) are what a hook's stdin document tells it about the run.
 	Workdir, Agent string
@@ -78,6 +88,43 @@ type compactRun struct {
 type execOverflow struct {
 	// cause is the provider's own error; it wraps provider.ErrContextOverflow.
 	cause error
+}
+
+// skillSet is the run's skills as the run read them when it started: the roots, kept so a session re-reads them
+// before each provider request (ADR-013 D17), and what they held then, which start validation holds profiles to.
+type skillSet struct {
+	roots  []skill.Root
+	loaded []skill.Skill
+}
+
+// skillOffer is a session's offer of the run's skills (ADR-013 D6, D7, D17): the offer list, the profile's body, the
+// required names and a snapshot of the roots, re-read before each provider request through a cache keyed by (path,
+// mtime, size). The snapshot, one per turn, serves the listing block, skill.load's catalog and the gate. The
+// mutex orders the turn's refresh against the tool calls of the turn before.
+type skillOffer struct {
+	roots    []skill.Root
+	entries  []string // the offer list: skills_default (byName) or the profile's skills
+	byName   bool
+	required []string
+	empty    bool // nothing was offered at the start: the definition of skill.load says so
+	cache    *skill.Cache
+	mu       sync.RWMutex
+	loaded   []skill.Skill
+	offered  []SkillEntry
+	dirs     map[string]string // the skills root holding each offered skill
+}
+
+// sessionSkills is what the loop needs to hold a session to its profile's requires_skills (ADR-013 D10, D17):
+// the required names in the profile's order, the run's loaded skills (the files to re-read), the hashes the
+// session's own log records as loaded (seeded when the loop starts, then kept by the one writer of skill.loaded)
+// and the required skills as they are at the current turn: read again through the cache before each provider
+// request, uncached while its hash is apart from the log's, so a skill changed mid-run is unmet until re-loaded.
+type sessionSkills struct {
+	required []string
+	log      map[string]skill.Skill // the SKILL.md loads the session's log holds, by name, as loaded
+	current  map[string]skill.Skill // the required skills as they are now, by name; a missing or invalid one is absent
+	reminded bool                   // a skill.reminder follows the log's most recent turn.start (seeded from the log, then kept)
+	awaiting bool                   // the reminder turn has not ended yet: set with the reminder, cleared at the end of the next turn (one-shot)
 }
 
 // retryAfter says what the overflow retry follows: a provider error (cause) or, with no cause, a
@@ -144,6 +191,19 @@ type SessionExecLoopRequest struct {
 	// It is carried but not yet acted on: the loader wiring is the follow-up, which
 	// finds the project file under HooksProjectRoot(req), never under Workdir.
 	HooksScope HookScope
+	// SkillsScope is the already-parsed --skills scope (ADR-013). As for hooks,
+	// the zero value means not set and must never load the user skills directory:
+	// the CLI applies its default, user, itself. The run resolves its roots with
+	// SkillsRoots, whose project directory lies under ProjectRoot, never under
+	// Workdir, and reads them once (loadRunSkills) for every session it starts.
+	SkillsScope SkillsScope
+	// SkillsPaths are the explicit skills directories, absolute, and
+	// SkillsDefault the root session's offered skill names or `*`-suffixed
+	// prefixes: the flags, else the config keys. They decide what the run loads
+	// and what the root is offered; a profile's own skills select what its
+	// sessions are offered from the same loaded set.
+	SkillsPaths   []string
+	SkillsDefault []string
 	// Budget is the total loop budget pool; <= 0 means unlimited turns.
 	Budget int64
 	// MaxTokens caps each provider response; <= 0 uses the model-table default (ResolveMaxOutput).
@@ -160,6 +220,16 @@ type SessionExecLoopRequest struct {
 	// Hooks is the root hook set of the run (ADR-012 D22), set on the root's loop and on the
 	// root's own delegate tool so every child inherits it; nil is the empty set.
 	Hooks HookSet
+}
+
+// SkillEntry is one offered skill as a session's system prompt names it (ADR-013 D7): its name and its description,
+// in listing order. It carries no path: the model loads by name, and a path would put the home directory into every
+// request.
+type SkillEntry struct {
+	// Name is the skill name.
+	Name string
+	// Description is the skill's description, as loaded.
+	Description string
 }
 
 // UsageTotals sums the provider usage of the turns that reported it. A turn

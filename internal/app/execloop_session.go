@@ -47,7 +47,7 @@ func RunSessionExecLoop(ctx context.Context, st *store.Store, dbPath string, ses
 	if workdir == "" {
 		workdir = sessionWorkdir(dbPath, sess.ID)
 	}
-	profiles, err := runProfiles(req.Agents, projectRoot(req), allowlist)
+	profiles, skills, err := runProfilesAndSkills(req, allowlist)
 	if err != nil {
 		return nil, err
 	}
@@ -58,26 +58,28 @@ func RunSessionExecLoop(ctx context.Context, st *store.Store, dbPath string, ses
 	if err := ensureDefaultWorkdir(req, workdir); err != nil {
 		return nil, err
 	}
-	hooks, err := bindRunHooks(ctx, st, sess.ID, req)
-	if err != nil {
-		return nil, err
-	}
 	// The protected trees are computed once per run from the inputs the hook loader reads (the project
 	// root, never Workdir), and handed to the root's registry and to its delegate tool, so every child's file
 	// tools refuse the same hook directories (ADR-012 D20).
 	protected := ProtectedHookDirs(HooksProjectRoot(req))
-	registry, err := NewSessionToolRegistry(workdir, tool.WithProtectedDirs(protected...))
+	registry, offer, err := rootRegistry(workdir, req, protected, skills)
+	if err != nil {
+		return nil, err
+	}
+	hooks, err := bindRunHooks(ctx, st, sess.ID, req)
 	if err != nil {
 		return nil, err
 	}
 	cfg := ExecLoopConfig{
-		Store:      st,
-		Session:    sess,
-		Streamer:   streamer,
-		Registry:   registry,
-		Allowlist:  allowlist,
-		MaxTurns:   sessionMaxTurns(req),
-		MaxTokens:  req.MaxTokens,
+		Store:     st,
+		Session:   sess,
+		Streamer:  streamer,
+		Registry:  registry,
+		Allowlist: allowlist,
+		MaxTurns:  sessionMaxTurns(req),
+		MaxTokens: req.MaxTokens,
+		// The root has no profile body: its system message is the listing block, if any, built each turn (ADR-013 D7).
+		Offer:      offer,
 		Compaction: req.Compaction,
 		Lease:      req.Lease,
 		Hooks:      hooks,
@@ -86,7 +88,7 @@ func RunSessionExecLoop(ctx context.Context, st *store.Store, dbPath string, ses
 	if err := bindRunBudget(ctx, st, sess, req.Budget, &cfg); err != nil {
 		return nil, err
 	}
-	if err := registerSessionDelegate(st, sess, streamer, &cfg, workdir, profiles, req, protected); err != nil {
+	if err := registerSessionDelegate(st, sess, streamer, &cfg, workdir, profiles, req, protected, skills); err != nil {
 		return nil, err
 	}
 	res, err := RunExecLoop(ctx, cfg)
@@ -99,16 +101,41 @@ func RunSessionExecLoop(ctx context.Context, st *store.Store, dbPath string, ses
 	return res, nil
 }
 
-// registerSessionDelegate gives a run that offers agents its delegate tool, which hands the run's hook set and
-// its protected hook directories to every child.
+// runProfilesAndSkills is what a run starts from besides its allowlist: its loaded profiles (runProfiles) and the
+// run's skills, read once with every profile's offer held to them, before anything is written (ADR-013 D6).
+func runProfilesAndSkills(req SessionExecLoopRequest, allowlist []string) ([]agent.Profile, skillSet, error) {
+	profiles, err := runProfiles(req.Agents, projectRoot(req), allowlist)
+	if err != nil {
+		return nil, skillSet{}, err
+	}
+	skills, err := runSkills(req, profiles)
+	return profiles, skills, err
+}
+
+// rootRegistry is the root's registry, with the protected hook directories and the skills the request offers, so a
+// run with none never has skill.load: offered nothing, the root registers no tool and a loop allowlisting it fails
+// with the cause named (a profile's sessions are offered theirs apart, from the same loaded set: childRegistry). It
+// also returns the root's offer, in byte order of name, for the root's listing, re-read each turn.
+func rootRegistry(workdir string, req SessionExecLoopRequest, protected []string, skills skillSet) (*tool.Registry, *skillOffer, error) {
+	offer := newSkillOffer(skills, req.SkillsDefault, nil, true)
+	opts := []tool.FSOption{tool.WithProtectedDirs(protected...)}
+	if offer != nil && !offer.empty {
+		opts = append(opts, tool.WithOfferedSkills(offer.catalog()))
+	}
+	registry, err := NewSessionToolRegistry(workdir, opts...)
+	return registry, offer, err
+}
+
+// registerSessionDelegate gives a run that offers agents its delegate tool, which hands the run's hook set, its
+// protected hook directories and its loaded skills to every child.
 func registerSessionDelegate(st *store.Store, sess *store.Session, streamer provider.Streamer, cfg *ExecLoopConfig,
-	workdir string, profiles []agent.Profile, req SessionExecLoopRequest, protected []string) error {
+	workdir string, profiles []agent.Profile, req SessionExecLoopRequest, protected []string, skills skillSet) error {
 	if req.Agents == "" {
 		return nil
 	}
 	return cfg.Registry.Register(NewDelegateTool(DelegateToolConfig{
 		Store: st, Parent: sess, Streamer: streamer, Pool: cfg.Pool, Workdir: workdir, Profiles: profiles,
-		Compaction: req.Compaction, Hooks: cfg.Hooks, ProtectedDirs: protected,
+		Compaction: req.Compaction, Hooks: cfg.Hooks, ProtectedDirs: protected, LoadedSkills: skills.loaded, SkillRoots: skills.roots,
 	}))
 }
 

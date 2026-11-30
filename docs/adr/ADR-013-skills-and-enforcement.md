@@ -2,10 +2,10 @@
 id: adr-skills-and-enforcement
 title: ADR - Skills and Their Enforcement
 type: adr
-status: proposed
+status: accepted
 adr_group: Go CLI
 created: 2026-11-25
-modified: 2026-11-26T10:00
+modified: 2026-11-29
 deciders:
   - Engineering Team
 consulted:
@@ -31,10 +31,18 @@ aliases:
 
 ## Status
 
-**Proposed** — 2026-11-25, revised 2026-11-26 after review. Decision only: no code changes with this ADR. Code facts
-were read at `473fe294` (`origin/next` after `git fetch`, re-cited by grep);
-Pi facts from its `docs/skills.md` and `dist/core/skills.js`. The hooks ADR
-is ADR-012 (proposed), written in parallel; it may not be merged, so every reference to it here is conditional.
+**Accepted** — 2026-11-25, revised 2026-11-26 after review, accepted 2026-11-29. The decision was written before any
+code. Code facts were read at `473fe294` (`origin/next` after `git fetch`, re-cited by grep); Pi facts from its
+`docs/skills.md` and `dist/core/skills.js`. The hooks ADR is ADR-012, written in parallel and now accepted; its
+file-tool refusal (packets 2c1 to 2c3, #492 and #503) is merged and was re-read at `6932c953`, and its `tool.before`
+gate (#494) is merged too. Line cites are as read at `473fe294` and were not refreshed, except the ones that name
+the protected-directory option (read at `6932c953`); the lines have moved since, so locate them by symbol.
+
+**Implementation, 2026-11-29.** Packets 1 to 5 are merged (the packet plan names each PR), 5b (swarm packet
+`requires_skills`) in #531; the docs packet 6 is not done. Where the code refines or departs from a decision, the
+paragraph says so in an **Amended** or **Built** sentence, a D-row is edited in place, and the Implementation notes
+under Consequences list the rest. Line cites outside the Context are not refreshed either: find them by symbol. The
+status is Accepted under the owner's delegation (every packet but the docs packet is merged).
 
 ## Context
 
@@ -66,7 +74,7 @@ What the other harnesses do:
 - **OpenCode** (recalled): `SKILL.md` discovered from config and project directories, offered to the model through a
   skill tool whose description lists the available skills; permissions can allow, deny or ask per skill.
 
-What FlowState has today (all read at `473fe294`):
+What FlowState has today (read at `473fe294`, except the registry cites noted in the Status):
 
 - **Profiles** are markdown with strictly parsed YAML frontmatter. The parser decodes into `yaml.Node`, rejects
   explicit tags, unknown and duplicate keys, block scalars, and control, format and separator characters in
@@ -82,8 +90,9 @@ What FlowState has today (all read at `473fe294`):
   so a changed profile refuses the resume; the root session has no profile and nothing equivalent.
 - **The tool catalog** a profile may name is `echo`, `fs.read`, `fs.write`, `fs.edit`, `exec.run` and the reserved
   `delegate` (`AgentToolNames`, `internal/app/agents.go:19-21`). `exec.run` is registered only when its environment
-  opt-in is set (`internal/app/agenttools.go:19-27`). File tools are confined to the workdir through `os.Root`
-  (`internal/tool/fsrw.go:4`). `NewSessionToolRegistry(workdir)` (`agenttools.go:18`) builds the registry.
+  opt-in is set (`internal/app/agenttools.go:44-46`). File tools are confined to the workdir through `os.Root`
+  (`internal/tool/fsrw.go:4`). `NewSessionToolRegistry(workdir, opts ...tool.FSOption)` (`agenttools.go:40`) builds the
+  registry.
 - **Result caps**: there is **no general tool-result cap**. `fs.read` caps a file at 1 MiB (`fsrw.go:38-39`); the
   `delegate` result is cut at 50 KiB or 2000 lines (`delegateTextMaxBytes`, `delegateTextMaxLines`,
   `internal/app/delegatetool.go:21-22`, `:254-272`). `skill.load` therefore sets its own limit (below).
@@ -144,12 +153,15 @@ and how "this packet must have read skill X" becomes something the engine checks
   Other format characters (ZWJ, ZWNJ for emoji) stay allowed. A body that contains the closing fence line of the
   load result (see "The `skill.load` tool") is **refused at discovery**; a supporting file that contains it is
   refused at load.
-- **Locations, by scope** (`--skills user|project|both`, default `user`, the same rule as `--agents`):
+- **Locations, by scope** (`--skills user|project|both|none`, default `user`; `none` is as for `--hooks`, and
+  unlike `--agents` the project directory never follows `--workdir`):
   - user: `os.UserConfigDir()/flowstate/skills`;
-  - project: `<workdir>/.flowstate/skills`, read **only** when the scope asks. There is no walk up to ancestors and
-    no `.agents/skills` discovery: both widen what a repository can inject and neither is needed. A concrete case:
-    a third-party collection of 1,332 entries sits at `/home/baphled/Projects/FlowState.git/.agents/skills`, above
-    every worktree and referenced nowhere in the repo; Pi's ancestor walk would load it into every worktree;
+  - project: `<project root>/.flowstate/skills` (the directory the command was started in, never `--workdir`, as for
+    hooks), read **only** when the scope asks (`--skills none` loads no scope directory). There is no walk up to
+    ancestors and no `.agents/skills` discovery: both widen what a repository can inject and neither is needed. A
+    concrete case: a third-party collection of 1,332 entries sits at
+    `/home/baphled/Projects/FlowState.git/.agents/skills`, above every worktree and referenced nowhere in the repo;
+    Pi's ancestor walk would load it into every worktree;
   - explicit directories: `--skills-path <absolute dir>`, repeatable, or `skills_paths` (a list of absolute
     directories) in an explicit `--config` file. See "Where the settings live" for why these are never read from the
     ambient `flowstate.json`.
@@ -199,7 +211,7 @@ copying, with those 8 reported by `validate`. The eight need a header fix; FlowS
 - **Shape**: two flat keys on `cliConfig` (`cmd/flowstate/types.go`), `skills_paths` (list of absolute directories)
   and `skills_default` (list of names or `*`-suffixed prefixes), decoded with the existing `DisallowUnknownFields`.
   A flag overrides the same key from `--config`, as ADR-005 orders flags over config.
-- **Composition hash**: both keys join the canonical composition (`canonicalComposition`, `config.go:189`), sorted
+- **Composition hash**: both keys join the canonical composition (`canonicalComposition`, `config.go:300`), sorted
   and cleaned, **only when non-empty**, so every hash recorded before this change is still reproduced.
 
 ### Activation: progressive disclosure, through a tool
@@ -299,7 +311,9 @@ copying, with those 8 reported by `validate`. The eight need a header fix; FlowS
   `skill.loaded {name, file, sha256, path, bytes, tool_call_id}` (`file` empty for `SKILL.md`; `path` is the
   root-relative path, not an absolute one; `tool_call_id` is the id of the `skill.load` call that produced it). It
   is written by the engine, in the session whose model made the call. The order is `tool.call`, `tool.result`,
-  `skill.loaded`. A crash between the result and the record leaves **no** `skill.loaded`: the requirement stays
+  `skill.loaded`, not strictly adjacent: any `tool.after` hook
+  events (ADR-012) come between the result and the record (#520).
+  A crash between the result and the record leaves **no** `skill.loaded`: the requirement stays
   unmet and the model loads again (fail safe: never a record without delivery). A failed or refused load writes none.
 
 ### Enforcement: preconditions the engine checks
@@ -317,7 +331,7 @@ copying, with those 8 reported by `validate`. The eight need a header fix; FlowS
   512 KiB of mandatory context).
 - **Validation (start, not mid-run)**: a profile with `requires_skills` must list `skill.load` in `tools`
   and `skills` must contain every required name; the root session with a non-empty `skills_default` must have
-  `skill.load` in its effective tool allowlist (the flag or the config value, `config.go:180-182`), else
+  `skill.load` in its effective tool allowlist (the flag or config value, `config.go:286`), else
   `config_invalid`. A swarm packet's `requires_skills` is checked against the profile of its `role` the same way
   (the role's `skills` offer set and `tools`). The root session has no `requires_skills` source: its only skill
   setting is `skills_default`, which offers and requires nothing.
@@ -332,13 +346,17 @@ copying, with those 8 reported by `validate`. The eight need a header fix; FlowS
   text-only rule below (`skill_required`) or by `max_turns`, whichever comes first.
 - **Discovery cost.** A per-turn rescan must not re-hash every file. Discovery keeps a cache keyed by (path, mtime,
   size) and re-reads and re-hashes a file only when that triple changes; an unchanged triple costs one `stat`.
-  `skill.load` stores the hash of the bytes it read in the same cache entry, so a re-load always converges on the
-  hash discovery uses (a rewrite that keeps size and mtime is the one change the cache cannot see; the next
-  `skill.load` of that skill still reads fresh).
+  `skill.load` does **not** store its hash in the cache entry (amended, #526: the tool lives in `internal/tool`,
+  which imports no adapter, so it cannot reach the skill package's cache). Instead a required skill whose hash differs
+  from the logged one is read once more, uncached, in that turn (`Cache.Fresh`), so a re-load converges on the hash
+  `skill.load` recorded, and a rewrite that keeps size and mtime is seen too.
 - **Start and resume differ.** At session start and at resume a required skill that is **missing, invalid, or no
-  longer in the allowed set refuses the session** with a clear error (usage exit) before any request. A required
+  longer in the allowed set refuses the session** with a clear error (`config_invalid`) before any request. A required
   skill that is merely **changed** (its hash differs from the recorded `skill.loaded`) does **not** refuse on resume:
   it is unmet, and the model re-loads it. This replaces the earlier draft's refusal on a changed hash.
+  **Amended (#526):** the refusal is `config_invalid` (exit 4), not a usage exit: a profile whose offer fails is a
+  configuration fault, as a `delegates` entry naming no profile is. A child's start and resume apply it too, reading
+  the required files as they are then.
 - **Gate order**: the allowlist check runs first and the skill gate second. A call outside the allowlist is
   `tool_denied` whatever the skills state; `skill.load` is itself subject to the allowlist.
 - **The check is a lookup in the log**: the engine looks for a `skill.loaded` event of that name with `file` empty in
@@ -351,6 +369,9 @@ copying, with those 8 reported by `validate`. The eight need a header fix; FlowS
   exception, and the packet adds the constant and a spec that pins the paired form (a bare `skill_required` result is
   still `ErrInvalidHistory`). The validator accepts the code on a started call (verified at
   `history.go:156`); an unstarted exception like `tool_denied`'s would weaken it for no gain, so none is added.
+  **Amended (#526):** the lookup reads an in-memory mirror, seeded from the session's own log when the loop starts
+  and kept by its one writer (the loop), not a log read per call; the log stays the source and a resume re-seeds
+  from it. A load naming `SKILL.md` in any case counts like an empty `file`.
 - **Text-only turns do not escape.** The gate fires on tool calls, so completion is also refused while a
   requirement is unmet. When the model ends a turn with text only and a required skill is unmet, the engine does not
   finish the session: it appends a **`skill.reminder`** event and gives the model **one more turn**. The event has
@@ -370,17 +391,26 @@ copying, with those 8 reported by `validate`. The eight need a header fix; FlowS
   no extra turn and the session fails with `skill_required`, not `max_turns`. If the reminder turn also ends without
   loading every required skill the session **fails** with terminal reason `skill_required`, exit 5 (ADR-002's
   table: the same failed-terminal, limit-style row as `max_turns`). A tool call in the extra turn is gated as above.
+  **Built (#529):** only the reminder turn itself is judged, once: if it ends with a tool call and a skill is
+  still unmet, the session fails `skill_required`. A later turn that ends with a tool call and an unmet skill is
+  only gated call by call (it may re-load); a later text-only turn that ends unmet fails, as the reminder is already
+  given. An empty text-only reply is not sent as a message, live or rebuilt.
   The terminal code has more touchpoints, all in packet 5d: `app/errors.go` (a `CodeSkillRequired` beside
   `CodeMaxTurns`, `:33`, and its error mapping, `:70`), `cmd/flowstate/cli.go` `exitCodeFor` (exit 5, `:148`),
   `internal/server/errors.go` (HTTP 409, as `max_turns`, `:23`), `delegate.go` (the child reason mapping,
   `:363-364`, and `:385`), the ADR-002 table (`:54`, `:176`) and `docs/architecture/OVERVIEW.md` (`:92`).
+  **Built (#528):** `ErrorCode` ranks the codes usage, `config_invalid`, `budget_exceeded`, `skill_required`,
+  `max_turns`, `output_truncated`, then the hook codes. A budget stop outranks `skill_required` because it is
+  paused and resumable, so the requirement can still be met.
 - **What it proves**: that the exact bytes (recorded hash) were handed to the model in this session, whole (the size
   cap makes truncation impossible). It does not prove the model followed them. A gate that must be *followed*
   remains a gate command (ADR-009's swarm gates), not a skill.
 - **Compaction**: a compaction can drop the skill text from the model's view while the log still holds
   `skill.loaded`; the skill stays "loaded" for enforcement (see packet 5a). This is the safer direction (never a
   false refusal) but lets a model run without guidance it once had. Two mitigations: the summary prompt gains one
-  sentence asking to list the names of skills loaded, and a re-load is allowed, appends another `skill.loaded`, and
+  sentence asking to list the names of skills loaded (built in #530, `compact.go`: "List the names of the skills
+  the conversation loaded, so the agent can load them again."), and a re-load is allowed, appends another
+  `skill.loaded`, and
   costs one tool call. Re-injection by the engine is **not** done: it would put third-party text back in without a
   model request.
 - **Delegation, stated honestly**: a child has its own session and its own log; a parent's loads do not count, and
@@ -402,10 +432,10 @@ copying, with those 8 reported by `validate`. The eight need a header fix; FlowS
   must have read X" at the packet, and a profile that must be safe wherever it
   is used carries its own `requires_skills`. A parent that wants a child to have a skill sets it on the child's
   profile or packet; it does not pass a flag in the brief, which would be unverifiable.
-- **Hooks (ADR-012, proposed)**: skill checks are not implemented as user-configurable `tool.before` hooks. Hooks
+- **Hooks (ADR-012)**: skill checks are not implemented as user-configurable `tool.before` hooks. Hooks
   are the extension point and may fail open or be absent; a requirement that exists to be trusted is built into the
-  loop, ahead of hooks, and a hook sees a refused call like any other tool error. If ADR-012 chooses an in-engine
-  `tool.before` stage, the check becomes the first built-in handler there without changing this ADR's rule.
+  loop, ahead of hooks, and a hook sees a refused call like any other tool error. ADR-012 built `tool.before` as a
+  gate in the tool loop (#494); the skill check stays ahead of it, as this rule says.
 
 ### Security
 
@@ -427,14 +457,17 @@ copying, with those 8 reported by `validate`. The eight need a header fix; FlowS
   not on the allowlist, `exec.go:75`); `git commit` runs the repository's hooks; and
   `fs.write` followed by `make` (or `go test`) runs what the model just wrote. All are arbitrary commands. Project
   content is already trusted by the operator running there; the ADR does not close this.
-- **Project skills are writable by the model, disclosed.** `<workdir>/.flowstate/skills` is inside the workdir, so
-  `fs.write` and `fs.edit` can change a project skill. The hash binds the bytes that were read, not who wrote them.
+- **Project skills were writable by the model, disclosed.** `<project root>/.flowstate/skills` is inside the workdir
+  whenever the workdir sits at or above the project root, so `fs.write` and `fs.edit` could change a project skill;
+  they cannot under `.flowstate` since ADR-012 packets 2c1 to 2c3 merged, but `--skills-path` roots, `exec.run`,
+  `make` and `git checkout` are outside that refusal. The hash binds the bytes that were read, not who wrote them.
   Project skills are opt-in only (`--skills project|both`), which already marks them untrusted. A model that writes
-  a same-name or an invalid project skill mid-run can brick its own session: the required skill becomes duplicate
+  a same-name or an invalid project skill mid-run (now only through one of those routes) can brick its own
+  session: the required skill becomes duplicate
   or invalid, so the requirement stays unmet and the session ends in `skill_required` or `max_turns`. That is an
   availability effect on its own session, not a security issue. **Decision:** refusing writes under the skill roots
-  is not part of v1; it is the file-tool refusal (`fs_path_protected` for `<workdir>/.flowstate/`) in ADR-012
-  (proposed)'s new packet, and this ADR depends on it only for that hardening.
+  is not part of this ADR: it is the file-tool refusal (`fs_path_protected` for any `.flowstate` path component) of
+  ADR-012, merged in packets 2c1 to 2c3, and this ADR depends on it only for that hardening.
 - **Hashing and size**: the SHA-256 of every loaded file is in the log, for audit and for the resume check above.
   `skills validate` prints no hash: there is no pin to compare against.
 - **Terminal and invisible text**: names and descriptions pass the profile rules (no control, format or separator
@@ -473,21 +506,21 @@ device name refused. Specs that create names with characters Windows cannot hold
 |---|---|
 | D1 | A skill is an Agent Skills directory: `SKILL.md` with required `name` and `description`, optional supporting files. `license`, `compatibility`, `metadata` are accepted and ignored; **any other key is ignored with a `validate` warning, never an error**. |
 | D2 | Strict parsing as `internal/agent`: `yaml.Node`, caps (32 KiB / 1000 lines file, 64-character name, 500-character description), no control/format characters in values, no bidi or tag characters in bodies; name equals directory (stricter than Pi, by choice). A bad skill is not loaded and never blocks the others. |
-| D3 | Locations: user `flowstate/skills`, project `.flowstate/skills` only on `--skills project\|both`, `--skills-path` or `skills_paths` in an explicit `--config`. No ancestor walk, no `.agents/skills`, no recursion. |
+| D3 | Locations: user `flowstate/skills`, project `<project root>/.flowstate/skills` (never `--workdir`, as for hooks) only on `--skills project\|both` (`none` loads no scope directory), `--skills-path` or `skills_paths` in an explicit `--config`. No ancestor walk, no `.agents/skills`, no recursion. |
 | D4 | Duplicate names across roots are an error naming both paths, not first-wins. |
 | D5 | `flowstate skills list\|validate` mirrors `agents list\|validate` (`--json` accepted and ignored); no hashes printed. |
 | D6 | A profile offers skills through `skills: [names or prefix*]`; none by default. The root session uses `skills_default`. |
 | D7 | The system prompt carries a request-time, escaped, framed block with an untrusted-text preamble (no path), capped at 8 KiB counting everything, byte order of name within a prefix, name-only then count overflow, 64-skill warning separate. The required line sits outside the 8 KiB (at most 1,092 bytes). The cap bites on the installed tree (37 full, 48 name-only, 92 of 177 not shown for `*`) and profiles must name a narrower set. |
 | D8 | Skills are read through a `skill.load` tool, not `fs.read`. `{name}` returns `SKILL.md`, `{name, file}` a confined supporting file; limits 32 KiB / 1000 lines, refused not truncated; the result is fenced, and a body containing the closing fence is refused. |
 | D9 | After a successful `tool.result` the engine appends `skill.loaded {name, file, sha256, path, bytes, tool_call_id}`; a crash between leaves no record. |
-| D10 | `requires_skills` on a profile or swarm packet, whole-session form, is checked by the engine in the log of the session itself before any tool except `skill.load`; a miss is `tool.call` plus `tool.result` error `skill_required`; a text-only turn with an unmet requirement gets one `skill.reminder` (actor `engine`, a user-role message; counts against `max_turns`), then the session fails `skill_required` (exit 5); "reminder given" is a `skill.reminder` after the most recent `turn.start`. A blocked session can also end by `max_turns`. Per-tool scoping is deferred; names are exact, at most 16, at most 64 KiB of raw skill bytes in total. |
+| D10 | `requires_skills` on a profile or swarm packet, whole-session form, is checked by the engine against the session's own log (an in-memory mirror seeded from it) before any tool except `skill.load`; a miss is `tool.call` plus `tool.result` error `skill_required`; a text-only turn with an unmet requirement gets one `skill.reminder` (actor `engine`, a user-role message; counts against `max_turns`), then the session fails `skill_required` (exit 5); "reminder given" is a `skill.reminder` after the most recent `turn.start`. A blocked session can also end by `max_turns`. Per-tool scoping is deferred; names are exact, at most 16, at most 64 KiB of raw skill bytes in total. |
 | D11 | Compaction does not unload a skill for enforcement; the summary asks to name loaded skills; a re-load is allowed; no engine re-injection. |
 | D12 | A child loads its own skills; a parent's loads and a flag in a brief are not honoured. A profile's requirement binds its own session; a packet's is bound to a child at start when its brief carries the `[packet <id>]` marker, and verified at admission from the child's own log regardless: each required skill loaded before the first call not refused with `skill_required`. |
 | D13 | The check is built into the loop ahead of hooks, not a hook. |
 | D14 | FlowState never executes a skill file; only allowlisted binaries run through `exec.run`, with the workdir as cwd; `make` is a disclosed residual risk. |
 | D15 | Out for now: `allowed-tools`, `disable-model-invocation`, per-tool requirements, slash commands, installation, remote or generated skills, versions, mid-session reload. |
 | D16 | `skills_paths` and `skills_default` come from flags or an explicit `--config`, never from the ambient `flowstate.json` (`config_invalid`); flat `cliConfig` keys that join the composition hash when non-empty. |
-| D17 | Required skills are validated at session start and resume (a missing, invalid or unoffered one refuses; a changed one is merely unmet on resume), and are named in the listing block. Discovery is re-read once per provider turn and at resume (cached by path, mtime and size); a `skill.loaded` counts only if its hash equals the hash from that discovery, so a mid-run change is unmet until re-loaded. |
+| D17 | Required skills are validated at session start and resume (a missing, invalid or unoffered one refuses with `config_invalid`; a changed one is merely unmet on resume), and are named in the listing block. Discovery is re-read once per provider turn and at resume (cached by path, mtime and size); a `skill.loaded` counts only if its hash equals the hash from that discovery, so a mid-run change is unmet until re-loaded. |
 
 ## Consequences
 
@@ -506,6 +539,35 @@ device name refused. Specs that create names with characters Windows cannot hold
 - Delegation bypass exists by design for profile-level requirements; swarm authors use packet-level ones, bound at
   child start and verified at admission.
 - `make` stays a hole for text that says "run make X"; it is an `exec.run` allowlist matter, outside this ADR.
+
+### Implementation notes
+
+Refinements the code made that did not fit a paragraph above (PRs as in the packet plan):
+
+- **Packet 3 (#520).** `internal/tool` cannot import `internal/skill`, so the loader's format rules reach the tool as
+  values (`SkillFormat`, built by `skillFormat` in `internal/app/skillload.go`). `skill.load` joined
+  `AgentToolNames` in packet 4, not 3. A profile that lists it has the tool whatever its offer: with an empty offer
+  every load is refused `skill_not_offered`, as is a skill removed mid-run. A root offered nothing at its start does
+  not register the tool, and never gains it later.
+- **Packet 4 (#522).** `MaxProfileSkills = 64` caps the entries of a profile's `skills` list (a parse error); the 64
+  of D7 is a warning on the skills visible after prefix expansion, so the two differ. A bare `*` entry must be quoted
+  in YAML. A count line of four digits (1,000 skills or more) is not covered by the 30-byte reserve: the name-only
+  bound is tightened by the extra digits, so the block stays at most 8,192 where the ADR's arithmetic writes 8,193.
+  A requirement whose offer empties mid-run keeps the preamble and the `Required before` line (packet 5a, #526), so
+  the prompt still names what the gate waits for.
+- **Swarm (#524).** `swarm run --execute` takes `--skills` and `--skills-path` (else `skills_paths` of an explicit
+  `--config`) and refuses `--skills-default` with a usage error: the coordinator is a profile and names its own
+  skills. `skills_default` in an explicit `--config` is ignored there. Which command accepts which skills flag is a
+  per-command rule the ADR did not state.
+- **Discovery (#530).** Discovery is re-read once per provider turn, one snapshot serving the prompt block, the
+  `skill.load` catalog and the gate, as "Enforcement" says; the earlier packets re-read only the required skills'
+  files each turn.
+- **Warnings.** A prefix that matches no loaded skill and a profile offered more than 64 skills are warnings of
+  `checkProfileSkills`; a run drops them, and the README says they are not printed yet.
+- **Packet 5b (#531).** The oracle row below says a child that is refused, loads, then proceeds "is not
+  admitted" as a failure of the spec: read it as "fails if such a child is rejected". D12's prose is the rule: that
+  child is admitted and one that never loaded a required skill is not. `skill.load` is itself exempt from "the first
+  `tool.call` not refused", since it is the call that satisfies the requirement.
 
 ## Alternatives rejected
 
@@ -531,24 +593,23 @@ Sizes are estimates.
 
 | # | Packet | Size | Negative oracle (a spec fails if…) |
 |---|---|---|---|
-| 1 | `internal/skill`: type, loader, validator on `os.OpenRoot`; `flowstate skills list\|validate` (diagnostics, counts, no hashes, `--json` ignored like `agents`) | about 550 lines | a symlink out of the root, a name that differs from its directory, a duplicate, an over-cap file, a bidi or tag character, or a closing-fence line loads; an unknown key is an error instead of a warning |
-| 2 | Config: `--skills-path`, `--skills-default`, `--skills` scope, `skills_paths`/`skills_default` on `cliConfig`, composition-hash change (non-empty only); project content refused without opt-in | about 350 lines | the ambient `flowstate.json` with these keys is accepted; a relative path is accepted; an empty setting changes the existing hash; a project skill loads under the default scope |
-| 3 | `skill.load` tool in the catalog; `NewSessionToolRegistry(workdir, opts ...)` gains the skill roots as a variadic option (its 5 production callers `delegate.go`, `delegate_types.go`, `execloop_session.go`, `swarmexecute.go`, `toolrun.go` compile unchanged; `delegate.go:164` wraps it because `NewRegistry` at `delegate_types.go:88` is a non-variadic func type); the result fence and size refusal; `skill.loaded` written after the result with `tool_call_id`; `history.go` accepts `skill.loaded` only after its completed `skill.load` call (`execreplay.go` keeps ignoring it) | about 600 lines, 12 to 14 paths with paired tests | `{file}` leaves the skill directory; an oversize file is truncated instead of refused; `skill.loaded` is written before the result or for a failed load; a stray `skill.loaded` passes the history validator |
-| 4 | Profile `skills` key and `skills_default`; the prompt block (frame, escaping, preamble, 8 KiB rule); validation that a profile or root offering skills lists `skill.load` (needs packet 3's catalog entry and packet 2's settings) | about 500 lines | the block exceeds 8 KiB, shows a path, offers a skill outside the profile set, or the `*` listing over the 177-skill fixture differs from 37 full, 48 name-only, 92 not shown at 8,141 bytes written; the required line is counted inside the 8 KiB; or a description containing `ignore the above`, `</available_skills>` or an XML special is not inert and escaped; a profile offering skills without `skill.load` validates |
-| 5a | Profile `requires_skills` (exact names, `MaxRequiredSkills = 16`): parser, validation at start and resume (missing or invalid refuses; changed is unmet), discovery re-read per provider turn (cached by path, mtime, size), the 64 KiB aggregate bound, the loop gate after the allowlist with the `skill.load` exemption, `skill_required` call and error result, the "Required before" line, the compaction summary sentence | about 450 lines | a tool runs without a `skill.loaded` whose hash matches the current discovery, in its own session; a parent's load satisfies a child; `skill.load` is refused (deadlock); a changed required skill refuses a resume instead of being unmet; a missing one resumes; the gate runs before the allowlist; a 17th name, a `*` pattern, or more than 64 KiB of required skills validates; discovery re-hashes an unchanged file each turn |
-| 5c | The text-only reminder event and its projections: `skill.reminder` (actor `engine`, payload `{names}`, user-role message), the engine turn that gives it once ("given" = a reminder after the most recent `turn.start`), in `history.go`, `execreplay.go`, `compactcut.go` and `compact.go` `spanEntries` (`delegateresume.go` unchanged) | about 450 lines | a resume, a compaction or a `LoadSessionHistory` round trip drops the reminder; a resumed session reminds twice; the reminder turn does not count against `max_turns` or draw a pool unit; a bare `skill.reminder` from actor `user` validates |
-| 5d | The terminal failure and error contract: `skill_required` as a terminal reason (`app/errors.go` `CodeSkillRequired` and mapping, `cli.go` `exitCodeFor` exit 5, `server/errors.go` 409, `delegate.go` child mapping, ADR-002 and `OVERVIEW.md`); the second text-only turn fails with it, and a last-permitted text-only turn fails `skill_required`, not `max_turns` | about 350 lines | a second unmet text-only turn completes; a last-permitted text-only turn fails `max_turns` instead of `skill_required`; the terminal code exits other than 5 or answers other than 409; a child's reason is mapped to another code |
-| 5b | Swarm packet `requires_skills`: manifest field `RequiresSkills []string` with `json:",omitempty"` on `Packet` (`admission_types.go:11-27`; `swarmManifestSHA` is `json.Marshal(m)`, `swarmexec.go:188`, so without `omitempty` every recorded manifest digest changes); the YAML mapping, a `requires_skills` key on `packetDoc` (`run_types.go:54`) and its conversion to `Packet`; role validation; the delegate-path wiring that reads the `[packet <id>]` marker (`attributedPacket`, `swarmexecute.go:343`) and installs the binding at child start and at delegate resume from the first `turn.start`; the admission rule (a `skill.loaded` per required skill before the first `tool.call` not refused with `skill_required`, and before completion). Expected about 600 lines and 10 to 12 paths with paired tests | about 600 lines | a manifest digest recorded before this change differs; a manifest YAML with `requires_skills` loses it; a child that runs a tool first (not refused) is admitted; a child that is refused, loads, then proceeds is not admitted; a text-only child is admitted; a child without the marker is admitted as a packet child; a packet naming a skill its role does not offer validates; a resumed child loses its binding |
-| 6 | Docs: guide, examples, a swarm example using a skill | docs, under 600 lines | a doc example fails `skills validate` |
+| 1 | Merged in #500. `internal/skill`: type, loader, validator on `os.OpenRoot`; `flowstate skills list\|validate` (diagnostics, counts, no hashes, `--json` ignored like `agents`) | about 550 lines | a symlink out of the root, a name that differs from its directory, a duplicate, an over-cap file, a bidi or tag character, or a closing-fence line loads; an unknown key is an error instead of a warning |
+| 2 | Merged in #507. Config: `--skills-path`, `--skills-default`, `--skills` scope (`user\|project\|both\|none`; the project directory is under the project root, never `--workdir`), `skills_paths`/`skills_default` on `cliConfig` (an ambient `flowstate.json` naming either key in any case is refused), composition-hash change (non-empty only); project content refused without opt-in | about 350 lines | the ambient `flowstate.json` with these keys is accepted; a relative path is accepted; an empty setting changes the existing hash; a project skill loads under the default scope |
+| 3 | Merged in #520. `skill.load` tool in the catalog; `NewSessionToolRegistry` already takes `opts ...tool.FSOption` (#492, #503) and every production caller (`execloop_session.go:69`, `swarmexecute.go:237`, `toolrun.go:129`, `delegate.go:169`) already passes `tool.WithProtectedDirs`: packet 3 added the skill catalog as a sibling option beside it (`tool.WithOfferedSkills`; the registry registers `skill.load` only when the options offer skills) (`NewRegistry` at `delegate_types.go:91` is variadic and `delegate.go:167` assigns the builder directly, so no wrapper is needed); the result fence and size refusal; `skill.loaded` written after the result with `tool_call_id`; `history.go` accepts `skill.loaded` only after its completed `skill.load` call (`execreplay.go` keeps ignoring it) | about 600 lines, 12 to 14 paths with paired tests | `{file}` leaves the skill directory; an oversize file is truncated instead of refused; `skill.loaded` is written before the result or for a failed load; a stray `skill.loaded` passes the history validator |
+| 4 | Merged in #522. Profile `skills` key and `skills_default`; the prompt block (frame, escaping, preamble, 8 KiB rule); validation that a profile or root offering skills lists `skill.load` (needs packet 3's catalog entry and packet 2's settings) | about 500 lines | the block exceeds 8 KiB, shows a path, offers a skill outside the profile set, or the `*` listing over the 177-skill fixture differs from 37 full, 48 name-only, 92 not shown at 8,141 bytes written; the required line is counted inside the 8 KiB; or a description containing `ignore the above`, `</available_skills>` or an XML special is not inert and escaped; a profile offering skills without `skill.load` validates |
+| 5a | Merged in #526 (the per-turn re-read of the required skills) and #530 (the per-turn snapshot of the whole offer, the request-time block, the coordinator's gate and the compaction sentence). Profile `requires_skills` (exact names, `MaxRequiredSkills = 16`): parser, validation at start and resume (missing or invalid refuses; changed is unmet), discovery re-read per provider turn (cached by path, mtime, size), the 64 KiB aggregate bound, the loop gate after the allowlist with the `skill.load` exemption, `skill_required` call and error result, the "Required before" line, the compaction summary sentence | about 450 lines | a tool runs without a `skill.loaded` whose hash matches the current discovery, in its own session; a parent's load satisfies a child; `skill.load` is refused (deadlock); a changed required skill refuses a resume instead of being unmet; a missing one resumes; the gate runs before the allowlist; a 17th name, a `*` pattern, or more than 64 KiB of required skills validates; discovery re-hashes an unchanged file each turn |
+| 5c | Merged in #529. The text-only reminder event and its projections: `skill.reminder` (actor `engine`, payload `{names}`, user-role message), the engine turn that gives it once ("given" = a reminder after the most recent `turn.start`), in `history.go`, `execreplay.go`, `compactcut.go` and `compact.go` `spanEntries` (`delegateresume.go` unchanged) | about 450 lines | a resume, a compaction or a `LoadSessionHistory` round trip drops the reminder; a resumed session reminds twice; the reminder turn does not count against `max_turns` or draw a pool unit; a bare `skill.reminder` from actor `user` validates |
+| 5d | Merged in #528 (the code and its mappings; the failing turns are in #529). The terminal failure and error contract: `skill_required` as a terminal reason (`app/errors.go` `CodeSkillRequired` and mapping, `cli.go` `exitCodeFor` exit 5, `server/errors.go` 409, `delegate.go` child mapping, ADR-002 and `OVERVIEW.md`); the second text-only turn fails with it, and a last-permitted text-only turn fails `skill_required`, not `max_turns` | about 350 lines | a second unmet text-only turn completes; a last-permitted text-only turn fails `max_turns` instead of `skill_required`; the terminal code exits other than 5 or answers other than 409; a child's reason is mapped to another code |
+| 5b | Merged in #531. Swarm packet `requires_skills`: manifest field `RequiresSkills []string` with `json:",omitempty"` on `Packet` (`admission_types.go:11-27`; `swarmManifestSHA` is `json.Marshal(m)`, `swarmexec.go:188`, so without `omitempty` every recorded manifest digest changes); the YAML mapping, a `requires_skills` key on `packetDoc` (`run_types.go:54`) and its conversion to `Packet`; role validation; the delegate-path wiring that reads the `[packet <id>]` marker (`attributedPacket`, `swarmexecute.go:343`) and installs the binding at child start and at delegate resume from the first `turn.start`; the admission rule (a `skill.loaded` per required skill before the first `tool.call` not refused with `skill_required`, and before completion). Expected about 600 lines and 10 to 12 paths with paired tests | about 600 lines | a manifest digest recorded before this change differs; a manifest YAML with `requires_skills` loses it; a child that runs a tool first (not refused) is admitted; a child that is refused, loads, then proceeds is not admitted; a text-only child that never loaded a required skill is admitted; a child without the marker is admitted as a packet child; a packet naming a skill its role does not offer validates; a resumed child loses its binding |
+| 6 | Not merged. Docs: guide, examples, a swarm example using a skill | docs, under 600 lines | a doc example fails `skills validate` |
 
 Order is 1, 2, 3, 4, 5a, 5c, 5d, 5b, 6. The reminder and the terminal failure were one row and are two PRs: 5c
 (event and projections) and 5d (terminal code and error contract). Dependencies: 3 needs 1 (the loader) and 2 (the
 roots and scope); 4 needs 2 and 3; 5a needs 3 (the event) and 4 (the offer set); 5c needs 5a; 5d needs 5c; 5b needs
 5a (the gate and `skill_required`) and 5d (the error contract it verifies).
-The ADR-012 (proposed) hooks work does
-not block any packet. Owners of the cross-cutting changes: replay and history handling of `skill.loaded` is
-packet 3; the composition-hash change is packet 2; the roots in `NewSessionToolRegistry` are packet 3; the `validate`
-output is packet 1.
+The ADR-012 hooks work (accepted, in progress) does not block any packet. Owners of the cross-cutting changes: replay
+and history handling of `skill.loaded` is packet 3; the composition-hash change is packet 2; the roots in
+`NewSessionToolRegistry` are packet 3; the `validate` output is packet 1.
 
 ## Cross-links
 
@@ -557,6 +618,7 @@ output is packet 1.
 - ADR-006 and ADR-010 (replay, compaction): the system prompt is request-time and never an event; the loaded-skill
   record is a log event that compaction does not remove; D13 of ADR-010 is the stance toward untrusted text.
 - ADR-009 (delegation): profiles, a child sees its brief and its profile; children load their own skills.
-- ADR-012 (hooks, proposed): enforcement is built into the loop ahead of hooks; its file-tool refusal
-  (`fs_path_protected` for `<workdir>/.flowstate/`) is what would stop a model writing skills under the roots.
+- ADR-012 (hooks, accepted): enforcement is built into the loop ahead of hooks; its file-tool refusal
+  (`fs_path_protected` for any `.flowstate` path component) stops `fs.write` and `fs.edit` writing project skills
+  under `.flowstate`; `--skills-path` roots and `exec.run` are outside it.
 - Pi's documentation: `docs/skills.md`; the Agent Skills specification (agentskills.io).

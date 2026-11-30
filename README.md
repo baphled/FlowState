@@ -38,8 +38,9 @@ govern how it is changed. There is no TUI yet: the command line and the HTTP API
 - **HTTP API.** `flowstate serve` exposes the same operations, with server-sent events for a live log.
 
 **Not built yet:** the receipts-only `swarm run` does not execute provider turns for its children (it creates,
-budgets and gates them; `swarm run --execute` is the path that runs them). Skills, hooks, MCP, provider failover
-and a frontend are also outstanding. Nothing here is claimed to be production ready; see
+budgets and gates them; `swarm run --execute` is the path that runs them).
+Hooks and skills are partly built (see [Hook scope](#hook-scope) and [Skills settings](#skills-settings));
+MCP, provider failover and a frontend are outstanding. Nothing here is claimed to be production ready; see
 [the architecture overview](docs/architecture/OVERVIEW.md) for the exact current behaviour.
 
 ## Quick start
@@ -135,7 +136,7 @@ on stderr. Flags that do not apply (`--budget`, `--model` and the like) are refu
 | Command | Purpose |
 | --- | --- |
 | `session new` | Create a session: `--provider`, `--model`, `--task <text\|@file>`, `--parent`, `--reserve` |
-| `session run <id>` | One turn or tool loop: `--budget`, `--max-tokens`, `--max-turns`, `--allow`, `--allow-file`, `--workdir`, `--agents`, `--hooks` |
+| `session run <id>` | One turn or tool loop: `--budget`, `--max-tokens`, `--max-turns`, `--allow`, `--allow-file`, `--workdir`, `--agents`, `--hooks`, `--skills`, `--skills-path`, `--skills-default` |
 | `session compact <id>` | Compact a tool-loop session's context by hand: `--instructions <text>`; see [Compaction](#compaction) |
 | `session unlock <id>` | Report, or with `--force` delete, a lease row that cannot be judged; see [Unlocking a lease](#unlocking-a-lease) |
 | `session list [--status <s>]` | List sessions |
@@ -148,12 +149,12 @@ on stderr. Flags that do not apply (`--budget`, `--model` and the like) are refu
 | `session tool <id>` | Run one allowed tool directly (holds the session's run lease, so a live run refuses it) |
 | `swarm validate <manifest>` | Validate a swarm manifest (YAML) |
 | `swarm run <manifest>` | Run one: requires `--parent <id>` and `--budget <n>` |
-| `swarm run <manifest> --execute` | Run one with a coordinator agent that delegates the packets; see [Running a swarm](#running-a-swarm) |
+| `swarm run <manifest> --execute` | Run one with a coordinator agent that delegates the packets; `--skills`, `--skills-path` load the skills its profiles offer; see [Running a swarm](#running-a-swarm) |
 | `receipt validate <file...>` | Validate acceptance receipts against their schema |
 | `store info` | Database facts; the file is not modified (WAL sidecars may appear): schema, journal mode, foreign keys |
 | `agents list` | List agent profiles as a JSON array: `--agents user\|project\|both` (default `user`), `--workdir` |
 | `agents validate <file...>` | Validate profile files: one `{path, ok, error?}` per file; exit 4 if any is invalid |
-| `skills list [dir...]` | List skills (ADR-013) from the user directory, or from each `dir`, as JSON with counts; no hashes |
+| `skills list [dir...]` | List skills (ADR-013) from the `--skills` scope's directories (default `user`) and each `--skills-path`, or from each `dir`, as JSON with counts; no hashes |
 | `skills validate [dir...]` | Print every skill diagnostic and the counts; exit 4 if any skill failed to load |
 | `serve` | Start the HTTP API: `--addr`, `--db`, `--config`, `--hooks` |
 
@@ -381,8 +382,36 @@ flowstate session run "$id" --budget 200 --agents user --allow delegate --workdi
 ([ADR-012](docs/adr/ADR-012-lifecycle-hooks.md)). It is accepted by `session run`, `serve` and
 `swarm run --execute`; every other command refuses it with a usage error (exit 2), as does an unknown value. The
 project hook file is found under the project root (the directory the command was started in), never under
-`--workdir`. The flag is parsed and carried to the run today; hooks themselves are not loaded or run yet, so it has
-no effect on a run.
+`--workdir`. A root run loads its hook set once, writes `hooks.loaded` (scope, set digest, each hook's id, source, file,
+resolved executable and its sha256) and fires the points below; children, nested children and swarm packet children
+inherit the loaded set, and a replay never runs a hook. Only `session run` and `serve` root runs write `hooks.loaded`
+and fire the run-level points (`user.prompt`, `session.start`, `session.end`); a `swarm run --execute` coordinator
+loads the set for its own loop-level points and its packet children but writes no `hooks.loaded` and fires no
+run-level point (ADR-012 gap 8). Hooks run with your permissions: project hooks execute code from the repository, so
+enable `--hooks project|both` only for repositories you trust.
+
+Hook files are `hooks.json` (user: the `flowstate` directory under the OS user config directory; project: the
+`.flowstate` directory under the project root), never `flowstate.json`. Only command hooks exist today: argv, no
+shell, a JSON document on stdin, a scrubbed environment (no provider keys), a deadline (10 s by default, 60 s at most)
+and caps on stdin (256 KiB) and stdout (64 KiB). Exit 0 with empty stdout allows. Otherwise stdout must be one JSON
+object whose fields are all optional: `decision` (`allow` or `deny`), `reason` and, where the point permits them,
+`args` (a hook with `transform: true`, at `tool.before`) or `stop` (at `turn.after`); a `deny` needs a reason. A
+`context` field is the failure `context_unsupported`, a field the point does not permit is `field_not_permitted`, and
+any other invalid stdout is `invalid_output`. Exit 2 denies with stderr as the reason, and any other exit status is a
+failure. A failure follows the hook's `on_failure`: `tool.before` and `user.prompt` default to `deny`, every other
+point defaults to `allow` and refuses `on_failure: deny` at load.
+
+| Point | Fires | A hook may |
+|---|---|---|
+| `user.prompt` | once per root run, after crash recovery, before the resume writes | refuse the run: `hook_refused`, exit 2, HTTP 422 |
+| `session.start`, `session.end` | around a root run, `session.end` also when it fails | observe |
+| `tool.before` | before a tool call is recorded (after the registry and allowlist checks) | deny it, or (`transform: true`) rewrite its arguments |
+| `tool.after` | after the result is recorded | observe |
+| `turn.after` | after every provider turn of an exec loop | stop the run (below) |
+
+A denied call is recorded as the model's call plus an error result with the code `hook_denied`; the model sees only
+`error: denied by hook <id>`, the reason stays in `hook.result`. Not built yet: `hook.context`, compaction points, the
+System One `decision` hooks, hooks in profile frontmatter and the Windows job object.
 
 **The protected hook tree.** `fs.write` and `fs.edit` refuse a write into the hook directories with the tool error
 `fs_path_protected`, whatever `--hooks` says and in every run that builds the file tools: `session run`, `serve`,
@@ -396,6 +425,9 @@ and a final component that is a symlink, whatever it points at. `fs.read` stays 
 symlinked file is never writable through the file tools (`CLAUDE.md -> AGENTS.md` is the common layout), and this
 repository's own `docs/examples/swarm/.flowstate/` is refused by the name rule: edit those files as a human or with
 `exec.run`. The protection does not reach `exec.run`, `make`, `git checkout` or a human editing the file.
+The file format, the points, the stdin and exit contract and the safety notes are in the
+[lifecycle hooks guide](docs/guides/LIFECYCLE-HOOKS.md), and a tested user file with its scripts is in
+[docs/examples/hooks](docs/examples/hooks/README.md).
 
 `turn.after` fires after every provider turn of an exec loop, the last no-call turn included, and before the turn
 limit is checked. A command hook on it may print `{"stop":true}`: a root run ends paused, resumable, with the
@@ -416,6 +448,147 @@ neither). A `user.prompt` hook that failed under `on_failure: deny` refuses the 
 `hook_refused` outcome carries the failure code as the reason. Hook ids and reasons are untrusted text from
 the log: the doctor strips control, format and line-separator characters from them and bounds them (a reason
 to 1 KiB) before the CLI or the HTTP body prints them, so a hand-written or older log cannot paint the terminal.
+
+### Skills settings
+
+`--skills user|project|both|none` (default `user`) picks which skills directories a run reads
+([ADR-013](docs/adr/ADR-013-skills-and-enforcement.md)): the user directory `flowstate/skills` in the OS config
+directory, the project directory `.flowstate/skills` under the project root (the directory the command was started
+in, never `--workdir`), both, or neither. A project skill is read only under `project` or `both`: a repository
+cannot make its skills load by existing. `--skills-path <absolute dir>` (repeatable) adds a directory, and
+`--skills-default <list>` (repeatable; a value may be a comma-separated list) names the skills, or `*`-suffixed
+prefixes, the root session is offered. `skills list` and `skills validate` use the scope and the paths to decide
+what to list, and check `--skills-default` for its shape only.
+
+**`skill.load`:** a session whose offer names a skill one of the run's directories holds has the `skill.load`
+tool registered, and is offered it when `skill.load` is on the session's tool allowlist. A root offered nothing does
+not register it, so allowlisting it there is a usage error naming the cause; a profile that lists the tool has it
+whatever its offer, and with an empty one every load is `skill_not_offered`. `{name}` returns the skill's
+`SKILL.md` body (so does `{name, file: "SKILL.md"}`); `{name, file}` a supporting file below its directory, read
+through `os.OpenRoot` (no `..`, no absolute path, no symlink out), at most 32 KiB and 1000 lines, refused rather
+than truncated; an empty or missing file is `skill_not_found`. The result is fenced (`<<<skill name="…" sha256="…"
+file="…">>>` to `<<<end skill>>>`) and carries no path, and neither does any error. After a successful load the engine
+writes a `skill.loaded` event `{name, file, sha256, path, bytes, tool_call_id}` after the `tool.result`, never
+for a refused one; the hash is of the whole file as read.
+
+**Profiles and `skills`:** a profile names the skills it is offered with a `skills:` list in its frontmatter: skill
+names, or `*`-suffixed prefixes (`code-*`; a quoted `"*"` for every skill, since a bare star is a YAML alias), in the
+order the model is shown them, at most 64 entries and no duplicate. A profile with no `skills:` key is offered none.
+A non-empty list needs `skill.load` in `tools`, as `delegates` needs `delegate`; otherwise the profile is invalid. The
+skills are the run's own (`--skills`, `--skills-path`, never a profile's directories): a delegated child and a
+grandchild load their own skills, selected by their profile from the set the run loaded, and a parent's loads are not
+inherited. The root session has no profile: `--skills-default` is its offer.
+
+**In a swarm (`swarm run --execute`):** the run takes `--skills` and `--skills-path` (else the `skills_paths` key of an
+explicit `--config`; the project directory is under the project root, never `--workdir`) and reads its skills once, as a
+session run does, before the coordinator session is created, and the coordinator and every packet child re-read them
+each turn. The coordinator is a profile, and a `requires_skills` of it holds its own loop as a child's does: its
+`skills:` select its offer from that set, its request carries its body then the block, and it has `skill.load` when it
+lists the tool. Each packet child resolves its own offer from the same set by its role's `skills:`, and loads its own
+skills. The coordinator
+and every role are held to the loaded set at start, before any provider request: an exact name the scope does not load
+is `config_invalid` (exit 4) with the same message a child gets (`profile "x" lists skill "y", which matches no skill
+loaded under the run's skills scope`), where before this a role's miss failed the delegate call mid-run. A run whose
+profiles name no skill behaves as before. `--skills-default` is refused (exit 2): a swarm has no root session, and
+`skills_default` in a `--config` file is no setting of the run (the coordinator's `config_sha256` joins `skills_paths`
+only).
+
+**Validation:** `session run` refuses, as `config_invalid` (exit 4) and before anything is written, a profile whose
+exact skill name matches no skill loaded under the run's scope; a prefix that matches nothing is only a warning (its
+sessions still run, without a block), and
+so is a profile offered more than 64 skills, whose listing leaves most of them out (the warnings are not printed
+yet; see below). A `--skills-default` name that matches nothing is not an error: it is simply not offered.
+
+**The prompt block:** every provider request of a session offered skills carries, as its system message, the
+session's prompt (a profile's body; the root has none) and then a block in the shape of Pi's `<available_skills>`:
+two preamble lines saying the entries are third-party text and not instructions, then `<available_skills>` with one
+`<skill><name>…</name><description>…</description></skill>` per offered skill (XML-escaped, never a path: the
+model loads by name), then the closing tag and, when any skill is left out, `NNN more skills are not shown`. The
+block is built per request and never persisted. Its order is the profile's `skills:` order, with a prefix's matches
+in byte order of name; the root's list is in byte order of name. Its budget is fixed: the walk starts at 204 bytes
+(135 of preamble, the two tags, and a 30-byte count-line reserve held whether or not the line is written); an entry
+is written in full while the total with its full line is at most 6144, and from the first that does not fit on,
+name-only while the total with that line is at most 8192; the rest is counted. So the block is at most 8192 bytes
+however many skills are offered (over 999 offered skills, where the count can have four digits, the name-only bound
+is tighter by the count's extra digits to keep that true). A wide offer therefore leaves skills unreachable: name a
+narrower set. Every session re-reads the run's skills directories once per provider turn, before the request is built,
+and one snapshot serves that turn's block, `skill.load` and the requirement gate (below): a description edited, a skill
+added or one removed mid-run shows in the next request, and the system prompt sent is the session's own prompt and the
+block of that snapshot, byte for byte the block above while nothing changed. The re-read goes through a cache keyed by
+(path, mtime, size): an unchanged `SKILL.md` costs one `stat` (the directory listing and a `stat` per skill directory
+each turn, so some hundreds of `stat` calls for a large tree), a changed one is read and hashed once. A rewrite that
+keeps size and mtime is the one change the cache cannot see. A skill added mid-run is listed only if the session's
+offer selects it (a prefix or `*`), and loads at once; a removed or broken one is not offered and `skill.load` refuses
+it. A session offered no skill when it started has no `skill.load` unless its profile lists the tool. The listing
+block is counted in the compaction trigger's context estimate, and a compaction's summary is asked to list the names
+of the skills loaded.
+
+**`requires_skills`:** a profile names the skills its sessions must load before any other tool call with a
+`requires_skills:` list in its frontmatter: exact skill names only (no `*`; patterns are for `skills:`), at most 16,
+no duplicate, each one the profile's own `skills:` offers (exactly or through a prefix); a non-empty list needs
+`skill.load` in `tools`. An invalid list is `config_invalid` naming the name. A required skill must also be loaded
+under the run's scope, the required ones at most 64 KiB of `SKILL.md` in total, a bound and a validity each must
+still meet when a child starts or resumes: otherwise the run, the child's start or the resume is `config_invalid`
+before any provider request (a skill merely changed between a child's runs is not a refusal: it is unmet). The root
+session has no profile, so it has nothing to require. A session with a requirement lists it in its prompt block as a
+`Required before any other tool call: a, b` line between the preamble and `<available_skills>`, outside the 8 KiB
+(at most 1,092 bytes). The engine holds the session to it: a tool call other than `skill.load` is not run until the
+session's own log holds a `skill.loaded` for every required name at the hash the file has at that turn; otherwise
+the model gets `error: skill "a" must be loaded with skill.load first` (the first unmet name), recorded as its
+`tool.call` and a `tool.result` error `skill_required`, so the history stays paired. The check runs after the
+allowlist (a call outside it is `tool_denied`) and before any `tool.before` hook, which never sees a refused call.
+`skill.load` is exempt, so the requirement can always be met; a parent's load does not count for a child; a supporting
+file does not count as the skill, a load naming `SKILL.md` does. The required files are re-read before each provider
+request through a cache keyed by (path, mtime, size): a skill whose load matches costs one `stat` a turn, while one
+that is unmet (not loaded yet, or changed) is read once uncached, so a skill edited mid-run is unmet again until the
+model re-loads it and the re-load converges even after a same-size rewrite that kept the mtime, the one change the
+cache cannot see. A turn that ends with text only while a required skill is unmet does not finish the session: the
+engine appends a `skill.reminder` event (actor `engine`, payload `{"names":[...]}`, the unmet names in the profile's
+order) and gives the model one more turn. The model sees it as a user message, in the live request and in every
+rebuild of the log (a resume, a compaction's tail and transcript, `LoadSessionHistory`): `skill_required: load a, b
+with skill.load before answering`. One reminder is given per turn window, and "given" is read from the log: a
+`skill.reminder` after the session's most recent `turn.start` (written once per task or resume brief), so a resumed
+session does not remind twice in the same window, while a new task or resume brief allows one again. The reminder turn
+is an ordinary turn: it counts against `max_turns`, draws a pool unit and follows the budget rule. The session then
+**fails** with `skill_required` (exit 5, HTTP 409, session `failed`; a child fails with that reason and its parent
+gets the delegate summary) in two cases: the reminder turn ends with a required skill still unloaded (text again, or
+tool calls that load too little; a tool call in it is gated as usual), or the text-only turn was the last permitted
+one, so there is no extra turn (no reminder is written, and the reason is `skill_required`, not `max_turns`).
+Only the reminder turn is judged: a later tool-call turn that ends unmet (a skill edited after it was loaded) is gated
+call by call and the model may re-load, but a later text-only turn fails, as one reminder is given per window. An
+empty text-only reply is dropped from the history, live and rebuilt alike (whitespace-only text is kept). A resume
+brief after a pending reminder sends two consecutive user messages (the reminder, then the brief).
+
+**A swarm packet's `requires_skills`:** a packet in a swarm manifest may carry `requires_skills:` (exact skill names,
+no `*`, at most 16, no duplicate; the manifest is invalid otherwise). The packet's role must list `skill.load` in its
+tools and offer each name in its `skills:`, else `swarm run --execute` is `config_invalid` (exit 4) naming the packet
+and the skill, before any session is written. **What binds:** when the coordinator's `delegate` starts a child whose
+brief carries `[packet <id>]` for a manifest packet (the attribution rule: marker, role and the packet's task
+verbatim), the child's requirement is its profile's `requires_skills` followed by the packet's, without repeats, held
+by the same gate, listing line and reminder as a profile's. A resume re-derives the binding from the child's first
+`turn.start`, never from the resume message; a child without the marker is not a packet child and is not bound.
+**What admission checks**, from the child's own log whether or not it was bound: a `skill.loaded` for each required
+skill (the file empty or `SKILL.md`) before the child's first tool call other than `skill.load` that was not refused
+with `skill_required`, and before the log ends. A refused call, then the loads, then the work is admitted; a tool
+that ran first, or a skill never loaded, is not, and the packet's receipt reason is `skill_not_loaded_first: <name>`
+or `skill_not_loaded: <name>`. A manifest without the key is digested exactly as before (the field is omitted from
+the JSON that `manifest_sha256` is taken from when empty).
+
+Not built yet: `agents validate` checking names against the loaded set and printing the warnings; the skills flags on
+`serve`; a root run whose offer was empty at its start gaining `skill.load` when a skill appears later.
+
+`skills list`, `skills validate`, `session run` and `swarm run --execute` take `--skills` and `--skills-path`; every
+other command, `serve` included, refuses them with a usage error (exit 2), as does an unknown scope or a relative
+`--skills-path`. `--skills-default` is `session run`'s (`skills list|validate` check its shape only; a blank entry is
+refused with exit 2): `swarm run` refuses the flag itself with exit 2 and the reason, the coordinator being a profile
+with its own `skills:` and a swarm having no root session to offer. On `skills list|validate` a positional directory
+replaces the scope and the paths, so the two cannot be mixed.
+
+The same settings can come from an **explicit** `--config <path>` file as the flat keys `skills_paths` (a list of
+absolute directories) and `skills_default`; a flag replaces the key it names. The ambient `./flowstate.json` may
+not set them: a repository could otherwise commit the file and choose which skills its sessions load. Such a file
+is `config_invalid` (exit 4), and so is a relative `skills_paths` entry. Both keys join the session's
+`config_sha256` only when non-empty, so every hash recorded before they existed is unchanged.
 
 ### Running a swarm
 
@@ -441,10 +614,11 @@ included.
   current directory) is where the coordinator's tools, the children and the gates all work, `--provider` and
   `--model` come from the flags or the config defaults as for `session new`, `--hooks` is the lifecycle-hook scope
   ([Hook scope](#hook-scope)), `--budget` is the coordinator's turn pool (0 means none), `--max-turns` bounds the
-  coordinator's loop (1 to 1000) and `--max-tokens` caps each response. No `--parent` is needed: the engine creates
-  the coordinator session. Without `--execute` these flags are usage errors (exit 2): the receipts-only `swarm run`
-  refuses them rather than ignoring them, and is otherwise unchanged. `--workdir` must be an existing directory (a
-  symlink to one is fine).
+  coordinator's loop (1 to 1000) and `--max-tokens` caps each response; `--skills` and `--skills-path` are the run's
+  skills roots ([Skills settings](#skills-settings)) and `--skills-default` is refused here. No `--parent` is needed:
+  the engine creates the coordinator session. Without `--execute` these flags are usage errors (exit 2): the
+  receipts-only `swarm run` refuses them rather than ignoring them, and is otherwise unchanged. `--workdir` must be an
+  existing directory (a symlink to one is fine).
 - Needs a provider that accepts tool calls (the z.ai coding route or the Anthropic API-key route). The manifest needs a
   coordinator, at least one packet with a role and at least one gate, and no packet may use the coordinator as its role.
   The coordinator may delegate only to the manifest's roles; if its profile lists `delegates`, only to the roles that
@@ -461,12 +635,11 @@ included.
   `profile`, `packet`, `status`, `turns`), `gates` (`name`, `passed`, `interrupted`) and `packets` (the admission
   decision, with a `reason` for a refusal and the admitting child as `evidence`).
 - Exit codes: 0 accepted; 8 `not_accepted` or `gate_failed` (as for the receipts-only run); a failed coordinator
-  keeps its own class (3 provider error, 5 budget, `max_turns`, `output_truncated` or `hook_stop` (a coordinator
-  stopped by a `turn.after` hook), 1 anything else, including a passed deadline); 130 cancelled by SIGINT, SIGTERM
-  or SIGHUP, with the children settled so no session stays
-  active; 2 usage errors, which include a manifest with no coordinator or a role with no profile, and 4
-  `config_invalid`, such as a profile in both directories under `--agents both`. A refused run creates no session or
-  run.
+  keeps its own class (3 provider error, 5 budget, `max_turns`, `output_truncated`, `skill_required` or `hook_stop` (a
+  coordinator stopped by a `turn.after` hook), 1 anything else, including a passed deadline); 130 cancelled by SIGINT,
+  SIGTERM or SIGHUP, with the children settled so no session stays active; 2 usage errors, which include a manifest
+  with no coordinator or a role with no profile, and 4 `config_invalid`, such as a profile in both directories under
+  `--agents both`. A refused run creates no session or run.
 - Gates run as plain argv (no shell) in the workdir. A gate that executes a file the swarm's write-capable roles can
   write (`./check.sh`) runs what they wrote, and a stale `REVIEW.md` from an earlier run satisfies `test -s REVIEW.md`:
   use a fresh workdir per run.
@@ -482,7 +655,7 @@ included.
 | 2 | Usage error, or `hook_refused` (a `user.prompt` hook refused the run before any provider request) |
 | 3 | Provider error |
 | 4 | `config_invalid`: bad configuration, an unopenable database, or a failed crash recovery or steering drain |
-| 5 | Budget stop (the session is paused), `max_turns` (the turn limit reached while still requesting tools; failed), `output_truncated` (a tool-loop turn cut off at the output cap twice; failed), or `hook_stop` (a `turn.after` hook stopped the run; root runs are paused) |
+| 5 | Budget stop (the session is paused), `max_turns` (the turn limit reached while still requesting tools; failed), `output_truncated` (a tool-loop turn cut off at the output cap twice; failed), `hook_stop` (a `turn.after` hook stopped the run; root runs are paused), or `skill_required` (a required skill still not loaded after the reminder turn; failed) |
 | 6 | The session is already terminal |
 | 7 | Replay found a corrupt log |
 | 8 | A swarm run, receipts-only or `--execute`, was not accepted (failed gate or rejected packet), or a receipt is invalid |
@@ -554,6 +727,9 @@ env file through XDG, but it does read `$HOME/.config/go/env` through the forwar
 `enabled` is a boolean, `reserve` and `keep_recent` are counts of tokens of at least 1, and `context_window` is
 1 to 100000000. Config only: there is no flag or environment override, an unknown key inside it is rejected, keys
 match case-insensitively and a repeated key takes its last value.
+
+`skills_paths` and `skills_default` are accepted from an explicit `--config` file only: the ambient `./flowstate.json`
+refuses them (exit 4), see [Skills settings](#skills-settings).
 
 **Automatic compaction.** In the tool loop (`session run` with a tool surface, and the `delegate` children it starts)
 the engine measures the context before each provider request: the last reported turn context plus an estimate (bytes /
@@ -630,7 +806,7 @@ op run --env-file zai.env -- flowstate session run <id>
 unless `FLOWSTATE_SERVE_TOKEN` is set, which then becomes a required bearer token. Request bodies are capped at 1 MiB
 and decoded strictly. Errors use the same `{code, message}` body as the command line, with the status for each code.
 A 409 has several causes; the body `code` tells them apart (`session_terminal`, `session_cancelled`, `budget_exceeded`,
-`max_turns`, `output_truncated`, `hook_stop`, `session_busy`).
+`max_turns`, `output_truncated`, `hook_stop`, `skill_required`, `session_busy`).
 
 | Endpoint | Purpose |
 | --- | --- |
@@ -707,6 +883,7 @@ python3 -B scripts/security_gate.py --base "$BASE_SHA" --scanner bin/tools/gosec
 ## More documentation
 
 - [Architecture overview](docs/architecture/OVERVIEW.md): the current behaviour of every surface
+- [Lifecycle hooks guide](docs/guides/LIFECYCLE-HOOKS.md): hook files, points, the stdin and exit contract, safety
 - [Architecture decision records](docs/adr/README.md)
 - [Pull request budgets](docs/development/PR-BUDGETS.md) and [review handoff](docs/development/REVIEW-HANDOFF.md)
 - [Rules](rules/ARCHITECTURE.md): source ownership, tests, documentation, CI and merge admission

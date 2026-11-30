@@ -596,6 +596,33 @@ var _ = Describe("RunDelegatedChild", func() {
 		})
 	})
 
+	// ADR-013 packet 5d: nothing produces ErrSkillRequired until packet 5c, the reminder turn, so the spec hands
+	// the sentinel to the finisher RunDelegatedChild settles a child with, as a loop that ended that way would.
+	Describe("a child that ended skill_required (ADR-013 packet 5d)", func() {
+		var (
+			f    *delegateFixture
+			res  DelegateResult
+			rerr error
+		)
+		BeforeEach(func() {
+			f = newDelegateFixture()
+			req := f.request()
+			run := &delegateRun{child: f.seedChild(f.parent, 2), grant: int64(f.profile.MaxTurns)}
+			res, rerr = finishDelegatedChild(context.Background(), &req, run, &ExecLoopResult{Turns: 1},
+				fmt.Errorf("%w: tdd was not loaded after the reminder", ErrSkillRequired))
+		})
+		It("ends the child failed", func() { Expect(res.Status).To(Equal(DelegateStatusFailed)) })
+		It("gives skill_required as the reason", func() { Expect(res.Reason).To(Equal(CodeSkillRequired)) })
+		It("marks the child session failed", func() { Expect(f.status(res.ChildID)).To(Equal("failed")) })
+		It("is the child's own failure: the caller gets no error", func() { Expect(rerr).To(Succeed()) })
+		It("records skill_required in the receipt", func() {
+			Expect(f.receiptPayload()).To(HaveKeyWithValue("reason", "skill_required"))
+		})
+		It("gives skill_required, not max_turns, when the last permitted turn was text-only", func() {
+			Expect(delegateFailureReason(fmt.Errorf("%w: %w", ErrMaxTurns, ErrSkillRequired))).To(Equal(CodeSkillRequired))
+		})
+	})
+
 	Describe("a panicking provider", func() {
 		var f *delegateFixture
 		var recovered any

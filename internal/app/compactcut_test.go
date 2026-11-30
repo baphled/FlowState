@@ -144,3 +144,26 @@ var _ = Describe("ChooseCut", func() {
 		Expect(strings.Contains(clip("abc", 5), "truncated")).To(BeFalse())
 	})
 })
+
+var _ = Describe("a skill.reminder in the compaction readers (ADR-013 packet 5c)", func() {
+	var (
+		reminder store.RecordedEvent
+		facts    replayFacts
+	)
+	BeforeEach(func() {
+		reminder, facts = logEvent(TypeSkillReminder, map[string]any{"names": []string{"tdd"}}), replayFacts{}
+	})
+
+	It("is replayed", func() { Expect(replayedType(reminder, facts)).To(BeTrue()) })
+	It("is not a cut point", func() { Expect(cutEligible(reminder)).To(BeFalse()) })
+	It("counts the bytes of the message the rebuild sends", func() {
+		Expect(replayedBytes(reminder, facts)).To(Equal(len(rebuildHistory([]store.RecordedEvent{reminder})[0].Content)))
+	})
+	It("is not replayed with no names", func() {
+		Expect(replayedType(logEvent(TypeSkillReminder, map[string]any{"names": []string{}}), facts)).To(BeFalse())
+	})
+	It("is not chosen as the cut: the cut falls on the assistant message before it", func() {
+		events := cutLog(cutTurn("c1"), cutOne(saidEvent("text")), cutOne(reminder), cutOne(saidEvent("ok")))
+		Expect(ChooseCut(events, 5)).To(Equal(events[4].Seq))
+	})
+})

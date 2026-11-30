@@ -31,6 +31,11 @@ const (
 	CodeReceiptInvalid = "receipt_invalid"
 	// CodeMaxTurns marks a run that used all its turns while still asking for tools.
 	CodeMaxTurns = "max_turns"
+	// CodeSkillRequired marks a run that ended with a required skill still not loaded: a text-only turn
+	// after the one reminder ADR-013 D10 gives, or a text-only last permitted turn (skill_required, not
+	// max_turns). A failed-terminal limit code like max_turns: exit 5, HTTP 409. The
+	// reminder turn (skillload.go) is its only producer.
+	CodeSkillRequired = "skill_required"
 	// CodeOutputTruncated marks a run whose model finished `length` with no complete tool call,
 	// again after one retry with a doubled output cap (a limit failure, like max_turns).
 	CodeOutputTruncated = "output_truncated"
@@ -77,24 +82,27 @@ var ErrHookRefused = errors.New("hook_refused")
 // is paused with reason hook_stop, a child failed, a swarm coordinator's swarm failed (fireTurnAfter).
 var ErrHookStop = errors.New("hook_stop")
 
+// ErrSkillRequired reports a run that ended with a required skill still not loaded after the reminder turn
+// ADR-013 D10 gives (code skill_required, exit 5, HTTP 409): the session fails, a child fails with the
+// reason skill_required, and a text-only last permitted turn fails this way rather than max_turns.
+// The reminder turn (skillload.go) is its only producer.
+var ErrSkillRequired = errors.New("skill_required")
+
 // ErrorCode maps any error onto the closed error-code set of the
 // CLI-and-API contract so the thin cmd adapter needs no direct
 // session or store knowledge.
 func ErrorCode(err error) string {
+	// Precedence: usage and config_invalid, then the limit codes (limitCode), then the hook codes. Packets 4a
+	// and 4a2 must not wrap a hook error with ErrProvider or ErrSessionCancelled: finishRun checks cancel, budget,
+	// usage and provider before exitCodeFor, so such a wrap exits 3 or 130, not 2 or 5.
+	limit := limitCode(err)
 	switch {
 	case errors.Is(err, session.ErrUsage):
 		return CodeUsage
 	case errors.Is(err, ErrConfigInvalid):
 		return CodeConfigInvalid
-	case errors.Is(err, ErrBudgetExceeded):
-		return CodeBudgetExceeded
-	case errors.Is(err, ErrMaxTurns):
-		return CodeMaxTurns
-	case errors.Is(err, ErrOutputTruncated):
-		return CodeOutputTruncated
-	// Precedence: usage, budget, max_turns and output_truncated outrank the hook codes. Packets 4a and 4a2
-	// must not wrap a hook error with ErrProvider or ErrSessionCancelled: finishRun checks cancel, budget,
-	// usage and provider before exitCodeFor, so such a wrap exits 3 or 130, not 2 or 5.
+	case limit != "":
+		return limit
 	case errors.Is(err, ErrHookRefused):
 		return CodeHookRefused
 	case errors.Is(err, ErrHookStop):
@@ -116,6 +124,25 @@ func ErrorCode(err error) string {
 	default:
 		return CodeInternal
 	}
+}
+
+// limitCode reports the code of a limit failure in their order of precedence: budget_exceeded,
+// skill_required, max_turns, output_truncated; empty when err is none of them. skill_required outranks
+// max_turns: a text-only last permitted turn fails skill_required, not max_turns (ADR-013 D10), whichever
+// order packet 5c joins the two in. A budget stop outranks skill_required: that stop is paused and
+// resumable, so the requirement can yet be met.
+func limitCode(err error) string {
+	switch {
+	case errors.Is(err, ErrBudgetExceeded):
+		return CodeBudgetExceeded
+	case errors.Is(err, ErrSkillRequired):
+		return CodeSkillRequired
+	case errors.Is(err, ErrMaxTurns):
+		return CodeMaxTurns
+	case errors.Is(err, ErrOutputTruncated):
+		return CodeOutputTruncated
+	}
+	return ""
 }
 
 // isLeaseRefusal reports a lease refused at acquire, or an unlock refused because the holder is

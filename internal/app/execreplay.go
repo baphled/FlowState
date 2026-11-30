@@ -23,6 +23,7 @@ import (
 // An assistant message a non-terminal output_truncated provider.error marker followed (the turn the
 // output cap cut off, which the loop retried) is dropped wherever it sits, so a later rebuild never
 // sends the truncated text back; replayFacts makes the compaction readers agree.
+// A skill.reminder is replayed as the user message the live loop sent (skillReminderText).
 // session.steered events are not replayed because the live loop never injects
 // them into its history. A history that would end on an assistant message
 // without calls (a crash after its text, or a dangling call skipped) drops every
@@ -44,15 +45,20 @@ func rebuildHistory(events []store.RecordedEvent) []provider.Message {
 	}
 	kept := r.messages[:0:0]
 	for _, m := range r.messages {
-		if m.Role == "assistant" && m.Content == "" && len(m.ToolCalls) == 0 {
-			continue
+		if sendable(m) {
+			kept = append(kept, m)
 		}
-		kept = append(kept, m)
 	}
 	for n := len(kept); n > 0 && kept[n-1].Role == "assistant" && len(kept[n-1].ToolCalls) == 0; n = len(kept) {
 		kept = kept[:n-1] // the live loop never sends a history ending on an assistant message
 	}
 	return kept
+}
+
+// sendable is the one predicate of the live loop and rebuildHistory: an assistant message with empty content and no
+// tool calls is not sent (a provider may reject it). Whitespace-only content is kept, as it agrees live and replayed.
+func sendable(m provider.Message) bool {
+	return m.Role != "assistant" || m.Content != "" || len(m.ToolCalls) > 0
 }
 
 func (r *historyRebuild) accept(e store.RecordedEvent) {
@@ -71,6 +77,11 @@ func (r *historyRebuild) accept(e store.RecordedEvent) {
 		}
 		r.turn = -1
 		r.messages = append(r.messages, provider.Message{Role: "user", Content: content})
+	case TypeSkillReminder:
+		if m, ok := reminderMessage(e); ok { // the engine's user-role message, as the live loop sent it
+			r.turn = -1
+			r.messages = append(r.messages, m)
+		}
 	case TypeAssistantMessage:
 		r.turn, r.bare = len(r.messages), false
 		r.messages = append(r.messages, provider.Message{Role: "assistant", Content: payloadFieldText(e.PayloadJSON, "content")})

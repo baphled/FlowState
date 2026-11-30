@@ -200,7 +200,8 @@ log and the gate runner in the workdir; the profile scope, provider and model re
 `session new`). A worked example is in `docs/examples/swarm`. A result prints as one JSON object
 (`swarm-run-execute`), and the existing exit codes carry the status: accepted 0, `not_accepted` and `gate_failed` 8, a
 failed coordinator by its own cause (provider 3, budget, `max_turns` or `output_truncated` 5, and a hook stop is 5 too
-(ADR-012 D7), otherwise 1), cancelled 130. `ExecuteSwarmResult.Cause` carries that cause as an error. It checks every
+(ADR-012 D7), as is `skill_required` (added by ADR-013),
+otherwise 1), cancelled 130. `ExecuteSwarmResult.Cause` carries that cause as an error. It checks every
 precondition before it creates a session or run (the manifest, a loaded coordinator and role profiles, a role on every
 packet, `delegate` in the coordinator's tools, a database outside the workdir) and gives the coordinator a delegate
 tool restricted, through the allowlist above, to the manifest's roles; a coordinator profile that lists `delegates`

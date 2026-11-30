@@ -51,7 +51,7 @@ A session in the Go CLI transitions through exactly one status at a time:
 | `paused` | Budget exhausted, or a `turn.after` hook stopped the run (`hook_stop`, ADR-012), awaiting explicit resume | Budget stop during `session run` (exit 5); a hook stop (exit 5, code `hook_stop`, HTTP 409) |
 | `cancelled` | a signal, run-route disconnect or shutdown, `session cancel` | Signal handler, run route, `session cancel` |
 | `completed` | Turn finished without error | Turn loop completion |
-| `failed` | Provider error with terminal=true, the turn limit reached while still requesting tools (`max_turns`), or a loop turn cut off at the output cap twice (`output_truncated`) | Provider stream failure; `ErrMaxTurns`; `ErrOutputTruncated` |
+| `failed` | Provider error with terminal=true, the turn limit reached while still requesting tools (`max_turns`), or a loop turn cut off at the output cap twice (`output_truncated`) or a required skill still not loaded after the reminder turn (`skill_required`, ADR-013 D10) | Provider stream failure; `ErrMaxTurns`; `ErrOutputTruncated`; `ErrSkillRequired` |
 
 A run cancelled mid-turn appends `session.cancelled` with `{"status":"cancelled","reason":R}`, where R says what
 happened: `sigint`, `sigterm` or `sighup` for the command-line signal (carried as the root context's cancellation
@@ -179,6 +179,7 @@ The turn outcome maps to the exit-code contract:
 | provider error | 3 | yes (failed) |
 | turn limit reached while still requesting tools (`max_turns`) | 5 | yes (failed) |
 | tool-loop turn cut off at the output cap twice (`output_truncated`, ADR-010 amendment 2026-11-25) | 5 | yes (failed) |
+| a required skill still not loaded after the one reminder turn (`skill_required`, ADR-013 D10) | 5 | yes (failed) |
 | SIGINT, SIGTERM, SIGHUP (SIGHUP unless ignored at start) | 130 | yes (cancelled) |
 | unknown tool | 2 | no (pre-flight) |
 | config invalid | 4 | no (pre-flight) |
@@ -195,7 +196,8 @@ same number as an unknown session; the stderr `code` tells them apart. Exit 1 is
 one. A `length` finish (answer truncated) on the single-turn path does not change the exit: `session run` exits 0 and,
 when the provider reports a finish reason, writes one warning line to stderr naming `session doctor <id>` and
 `--max-tokens`; stdout stays the event stream. A
-tool-loop turn cut off twice is `output_truncated`, exit 5, instead (ADR-010 amendment note).
+tool-loop turn cut off twice is `output_truncated`, exit 5, instead (ADR-010 amendment note). A text-only turn that
+was the last permitted one fails `skill_required`, exit 5, not `max_turns` (ADR-013 D10).
 
 ### Invariants
 

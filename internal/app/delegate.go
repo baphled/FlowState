@@ -37,7 +37,7 @@ import (
 // The child runs under ctx: a cancelled ctx cancels it with ctx's reason, and
 // the settlement runs on a detached context.
 func RunDelegatedChild(ctx context.Context, req DelegateRequest) (DelegateResult, error) {
-	plan, err := planDelegation(ctx, &req)
+	plan, offered, err := planDelegation(ctx, &req)
 	if err != nil {
 		return DelegateResult{}, err
 	}
@@ -67,7 +67,7 @@ func RunDelegatedChild(ctx context.Context, req DelegateRequest) (DelegateResult
 		unwindDelegateBudget(ctx, &req, childID, grant)
 		return DelegateResult{}, fmt.Errorf("app: delegate: create child: %w", err)
 	}
-	run := &delegateRun{owner: owner, child: child, grant: grant, workdir: plan.workdir, slot: slot}
+	run := &delegateRun{owner: owner, child: child, grant: grant, workdir: plan.workdir, slot: slot, offered: offered}
 	return runAndSettleDelegated(ctx, &req, run, plan.registry)
 }
 
@@ -130,51 +130,70 @@ func settleDelegatedPanic(ctx context.Context, req *DelegateRequest, run *delega
 }
 
 // planDelegation validates the request without writing anything and returns the
-// child's registry, model and working directory.
-func planDelegation(ctx context.Context, req *DelegateRequest) (*delegatePlan, error) {
+// child's registry, model and working directory, beside the skills its profile
+// offers the child, for its listing.
+func planDelegation(ctx context.Context, req *DelegateRequest) (*delegatePlan, *skillOffer, error) {
 	if err := validateDelegateRequest(req); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	modelID := req.Parent.ModelID
 	if m := req.Profile.Model; m != "" && m != agent.InheritModel {
 		modelID = m // sent as ChatRequest.Model, which every provider passes through
 	}
+	req.bindPacket(req.Task)
 	if err := checkChildCreation(ctx, req.Store, req.Parent.ID, req.Parent.Provider, modelID, req.Task); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if err := checkNestDepth(ctx, req.Store, req.Parent.ID, req.Profile); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	registry, workdir, err := childRegistry(req)
+	registry, offered, workdir, err := childRegistry(req)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return &delegatePlan{registry: registry, modelID: modelID, workdir: workdir}, nil
+	return &delegatePlan{registry: registry, modelID: modelID, workdir: workdir}, offered, nil
 }
 
 // childRegistry builds the child's registry in its confined working directory, with the root run's protected
-// hook directories (ADR-012 D20), and checks that the profile's tools exist in it, apart from `delegate`, which
-// the run binds to the child once it exists. The protection travels as the options handed to the builder, so a
-// custom NewRegistry receives it too and must pass it on to the file tools it registers. It returns the
-// resolved directory.
-func childRegistry(req *DelegateRequest) (*tool.Registry, string, error) {
+// hook directories (ADR-012 D20) and the skills its profile offers over the run's loaded set (ADR-013 D6, D12),
+// and checks that the profile's tools exist in it, apart from `delegate`, which
+// the run binds to the child once it exists. A profile that lists skill.load has the tool whatever its offer: one
+// whose prefixes all match nothing, a warning rather than an error, still runs, and every load there is
+// skill_not_offered. The protection and the offer travel as the options handed to the
+// builder, so a custom NewRegistry receives them too and must pass them on. It returns the
+// registry, the offer (the child's listing, delegateLoopConfig) and the resolved directory.
+func childRegistry(req *DelegateRequest) (*tool.Registry, *skillOffer, string, error) {
 	workdir, err := confineChildWorkdir(req.ParentWorkdir, req.Workdir)
 	if err != nil {
-		return nil, "", err
+		return nil, nil, "", err
+	}
+	// The offer is the profile's skills over the run's loaded skills, in the profile's order; an exact name that
+	// matches none refuses the child as it refuses the run, and so does a required skill the run does not hold,
+	// or one whose file is gone or broken now (ADR-013 D10, D17).
+	if _, err := checkProfileSkills([]agent.Profile{req.Profile}, req.LoadedSkills); err != nil {
+		return nil, nil, "", err
+	}
+	if err := checkRequiredFresh(req.Profile, req.LoadedSkills); err != nil {
+		return nil, nil, "", err
+	}
+	offer := newSkillOffer(skillSet{roots: req.SkillRoots, loaded: req.LoadedSkills}, req.Profile.Skills, req.Profile.RequiresSkills, false)
+	opts := []tool.FSOption{tool.WithProtectedDirs(req.ProtectedDirs...)}
+	if slices.Contains(req.Profile.Tools, agent.SkillLoadTool) {
+		opts = append(opts, tool.WithOfferedSkills(offer.catalog()))
 	}
 	build := req.NewRegistry
 	if build == nil {
 		build = NewSessionToolRegistry
 	}
-	registry, err := build(workdir, tool.WithProtectedDirs(req.ProtectedDirs...))
+	registry, err := build(workdir, opts...)
 	if err != nil {
-		return nil, "", fmt.Errorf("app: delegate: child registry: %w", err)
+		return nil, nil, "", fmt.Errorf("app: delegate: child registry: %w", err)
 	}
 	tools := slices.DeleteFunc(slices.Clone(req.Profile.Tools), func(n string) bool { return n == agent.DelegateTool })
 	if _, derr := SessionToolDefinitions(registry, tools); derr != nil {
-		return nil, "", fmt.Errorf("%w: profile %s tools: %v", ErrUsage, req.Profile.Name, derr)
+		return nil, nil, "", fmt.Errorf("%w: profile %s tools: %v", ErrUsage, req.Profile.Name, derr)
 	}
-	return registry, workdir, nil
+	return registry, offer, workdir, nil
 }
 
 // validateDelegateRequest rejects missing collaborators and a terminal parent.
@@ -309,6 +328,7 @@ func newDelegateOwner() (string, error) {
 // tools, prompt and turn cap, drawing one unit per turn from its grant. It runs under
 // the run's judged handle (run.lease), which the loop fences and never releases.
 // A profile that lists `delegate` gets its own tool, drawing from the same pool.
+// A profile with requires_skills gets the gate that holds the child to them, and its listing names them (ADR-013 D10).
 func delegateLoopConfig(ctx context.Context, req *DelegateRequest, run *delegateRun,
 	registry *tool.Registry) (ExecLoopConfig, error) {
 	child, grant := run.child, run.grant
@@ -318,9 +338,12 @@ func delegateLoopConfig(ctx context.Context, req *DelegateRequest, run *delegate
 	cfg := ExecLoopConfig{
 		Store: req.Store, Session: child, Streamer: req.Streamer, Registry: registry,
 		Allowlist: req.Profile.Tools,
-		MaxTurns:  grant, SystemPrompt: req.Profile.Body,
+		// The listing follows the profile's body, in the profile's own order (ADR-013 D7), naming what it requires;
+		// it is built at request time from the turn's snapshot (Offer).
+		MaxTurns: grant, SystemPrompt: req.Profile.Body, Offer: run.offered,
 		Compaction: req.Compaction, ProfileWindow: req.Profile.ContextWindow,
 		Hooks: emptyHookSet(req.Hooks), Workdir: run.workdir, Agent: req.Profile.Name, Depth: max(len(chain), 1),
+		Skills: newSessionSkills(req.Profile.RequiresSkills),
 	}
 	if run.lease != nil {
 		cfg.Lease = run.lease
@@ -381,8 +404,11 @@ func finishDelegatedChild(ctx context.Context, req *DelegateRequest, run *delega
 }
 
 // delegateFailureReason is the reason a failed child reports: the code of a limit or stop, else the error text.
+// skill_required outranks max_turns (a text-only last permitted turn fails the former); budget_exceeded has no arm here.
 func delegateFailureReason(err error) string {
 	switch {
+	case errors.Is(err, ErrSkillRequired):
+		return CodeSkillRequired
 	case errors.Is(err, ErrMaxTurns):
 		return CodeMaxTurns
 	case errors.Is(err, ErrOutputTruncated):
@@ -394,13 +420,15 @@ func delegateFailureReason(err error) string {
 }
 
 // delegateFailureIsChild reports whether a loop error is the child's own failure
-// (a provider failure, an exhausted budget, the turn limit, a turn.after hook stop or an expired deadline), which the
+// (a provider failure, an exhausted budget, the turn limit, a turn.after hook stop, a required skill left
+// unloaded or an expired deadline), which the
 // model sees, rather than an infrastructure failure, which the caller sees. A
 // deadline can expire inside a store read before the provider is reached, so an
 // expired ctx counts even when the error does not wrap the deadline.
 func delegateFailureIsChild(ctx context.Context, err error) bool {
 	return errors.Is(err, ErrProvider) || errors.Is(err, ErrExecLoopBudget) || errors.Is(err, ErrMaxTurns) ||
-		errors.Is(err, ErrOutputTruncated) || errors.Is(err, ErrHookStop) || errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded)
+		errors.Is(err, ErrOutputTruncated) || errors.Is(err, ErrHookStop) || errors.Is(err, ErrSkillRequired) ||
+		errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded)
 }
 
 // chargeDelegation records the turns the child spent against its reservation.

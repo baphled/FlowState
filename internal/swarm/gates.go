@@ -38,6 +38,9 @@ func ValidateManifest(m Manifest) error {
 		if err := validatePacketRole(p); err != nil {
 			return err
 		}
+		if err := validateRequiredSkills(p); err != nil {
+			return err
+		}
 		if !scopeWithin(p.Scope, m.Scope) {
 			return fmt.Errorf("packet %s scope %q escapes manifest scope %q", p.ID, p.Scope, m.Scope)
 		}

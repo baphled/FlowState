@@ -167,7 +167,7 @@ func recoveryFailure(err error) error {
 // provider error; 4 config_invalid (live gates closed in task mode,
 // or the database, crash recovery or the steering drain failed); 5
 // budget stop, max_turns (the turn limit reached while still
-// requesting tools, which fails the run), output_truncated or hook_stop (a turn.after hook stopped
+// requesting tools, which fails the run), output_truncated, skill_required or hook_stop (a turn.after hook stopped
 // the run, ADR-012 D7); 6 already terminal; 7
 // replay_mismatch (corrupt replay found during the turn); 9 session_busy
 // (the lease was refused at acquire); 130 cancelled
@@ -357,7 +357,7 @@ func providerFailure(err error) error {
 }
 
 // finishRun maps the turn outcome onto its exit code: SIGINT, SIGTERM
-// or SIGHUP cancellation exits 130, budget stops, max_turns, output_truncated and hook_stop 5,
+// or SIGHUP cancellation exits 130, budget stops, max_turns, output_truncated, skill_required and hook_stop 5,
 // tool-surface usage failures and hook_refused 2, and only errors that satisfy errors.Is(err,
 // app.ErrProvider) exit 3. Any other error (a storage failure while
 // recording the turn, a lease fence) keeps its own classification
@@ -424,6 +424,7 @@ func noteTruncation(res *app.TurnResult, stderr *os.File) {
 // running with no tools.
 func runTurnOrLoop(ctx context.Context, st *app.Store, sess *app.Session, s app.Streamer, fl *flags, lease app.ExecLease, hk *app.RootRunHooks) (*app.TurnResult, error) {
 	allow := effectiveAllowlist(fl)
+	sk := effectiveSkills(fl)
 	if !hasToolSurface(fl) {
 		return app.TurnWithOptions(ctx, st, sess, s, app.TurnOptions{
 			Budget:    fl.budget,
@@ -438,6 +439,9 @@ func runTurnOrLoop(ctx context.Context, st *app.Store, sess *app.Session, s app.
 		Agents:           fl.agents,
 		HooksScope:       hooksScope(fl),
 		Hooks:            hk.Set(),
+		SkillsScope:      skillsScope(fl),
+		SkillsPaths:      sk.Paths,
+		SkillsDefault:    sk.Default,
 		Budget:           fl.budget,
 		MaxTokens:        fl.maxTokens,
 		MaxTurns:         fl.maxTurns,
