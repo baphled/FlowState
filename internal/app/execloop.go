@@ -61,7 +61,7 @@ func runExecTurns(ctx context.Context, cfg *ExecLoopConfig, token int64) (*ExecL
 		// request or budget spend (CLI-AND-API-CONTRACT §§1–2).
 		return nil, fmt.Errorf("%w: %v", ErrUsage, err)
 	}
-	res, history := &ExecLoopResult{}, []provider.Message{}
+	res, history, meter := &ExecLoopResult{}, []provider.Message{}, &compactRun{}
 	if err := replayInto(ctx, cfg.Store, cfg.Session.ID, &history); err != nil {
 		return nil, err
 	}
@@ -69,22 +69,13 @@ func runExecTurns(ctx context.Context, cfg *ExecLoopConfig, token int64) (*ExecL
 		if ctx.Err() != nil {
 			return res, ctx.Err()
 		}
-		stop, serr := reserveExecBudget(ctx, cfg)
-		if serr != nil {
-			return res, serr
+		if err := meter.before(ctx, cfg, token, definitions, &history); err != nil {
+			return res, err
 		}
-		if stop {
-			res.BudgetExhausted = true
-			return res, ErrExecLoopBudget
+		if err := beginExecRequest(ctx, cfg, token, res); err != nil {
+			return res, err
 		}
-		if err := cfg.Store.FenceLease(ctx, cfg.LeaseItem, cfg.LeaseAgent, token); err != nil {
-			return res, fmt.Errorf("%w: %v", ErrExecLoopFenced, err)
-		}
-		turn, terr := runExecTurn(ctx, *cfg, definitions, history)
-		res.Turns++
-		res.FinalContent = turn.Content
-		res.FinishReason = turn.FinishReason
-		res.recordUsage(turn.Usage)
+		turn, terr := meter.request(ctx, cfg, token, definitions, &history, res)
 		if terr != nil {
 			return res, terr
 		}
@@ -98,6 +89,7 @@ func runExecTurns(ctx context.Context, cfg *ExecLoopConfig, token int64) (*ExecL
 			return res, rerr
 		}
 		history = append(history, results...)
+		meter.afterResults(results)
 		if res.Turns >= cfg.MaxTurns {
 			// The model still wants to continue and the limit is reached. A
 			// cancel during this turn's calls is a cancellation, not a
@@ -110,6 +102,15 @@ func runExecTurns(ctx context.Context, cfg *ExecLoopConfig, token int64) (*ExecL
 		}
 	}
 	return res, nil
+}
+
+// recordTurn folds a finished provider turn into the run's result: the turn count, the final
+// text and finish reason, and the usage.
+func (r *ExecLoopResult) recordTurn(turn execTurn) {
+	r.Turns++
+	r.FinalContent = turn.Content
+	r.FinishReason = turn.FinishReason
+	r.recordUsage(turn.Usage)
 }
 
 // failExecMaxTurns records the terminal max_turns failure: the provider.error
@@ -137,6 +138,24 @@ func failExecLimit(ctx context.Context, cfg *ExecLoopConfig, turns int64) error 
 	defer func() { _ = w.Close() }()
 	return failExecMaxTurns(ctx, w, cfg.Store, cfg.Session.ID, turns)
 }
+
+// beginExecRequest reserves the pool unit of one provider request and checks the lease is still held. A
+// pool that cannot cover it ends the run budget_exhausted.
+func beginExecRequest(ctx context.Context, cfg *ExecLoopConfig, token int64, res *ExecLoopResult) error {
+	stop, serr := reserveExecBudget(ctx, cfg)
+	if serr != nil {
+		return serr
+	}
+	if stop {
+		res.BudgetExhausted = true
+		return ErrExecLoopBudget
+	}
+	if err := cfg.Store.FenceLease(ctx, cfg.LeaseItem, cfg.LeaseAgent, token); err != nil {
+		return fmt.Errorf("%w: %v", ErrExecLoopFenced, err)
+	}
+	return nil
+}
+
 func reserveExecBudget(ctx context.Context, cfg *ExecLoopConfig) (stop bool, err error) {
 	if cfg.Pool == nil || cfg.TurnBudget <= 0 || cfg.Pool.Reserve(cfg.TurnBudget) == cfg.TurnBudget {
 		return false, nil
@@ -160,7 +179,12 @@ func failExecTurn(ctx context.Context, w EventWriter, st SessionRepo, sessionID 
 	return fmt.Errorf("%w: %w", ErrProvider, cause)
 }
 
-func runExecTurn(ctx context.Context, cfg ExecLoopConfig, definitions []provider.ToolDefinition, history []provider.Message) (execTurn, error) {
+// runExecTurn runs one provider request and records its events. With recoverable set, a context
+// overflow is not a failure yet: it writes the non-terminal provider.error marker (ADR-010 D10)
+// and returns an *execOverflow for the loop to compact and retry; otherwise it is a terminal
+// provider failure like any other.
+func runExecTurn(ctx context.Context, cfg ExecLoopConfig, definitions []provider.ToolDefinition, history []provider.Message,
+	recoverable bool) (execTurn, error) {
 	w, err := cfg.Store.NewEventWriter(ctx, cfg.Session.ID)
 	if err != nil {
 		return execTurn{}, err
@@ -170,6 +194,8 @@ func runExecTurn(ctx context.Context, cfg ExecLoopConfig, definitions []provider
 	req := &provider.ChatRequest{Tools: definitions, Messages: withSystemPrompt(cfg.SystemPrompt, history), Model: cfg.Session.ModelID, MaxTokens: cfg.MaxTokens}
 	for ev := range cfg.Streamer.Stream(ctx, req) {
 		switch {
+		case ev.Err != nil && recoverable && errors.Is(ev.Err, provider.ErrContextOverflow):
+			return execTurn{}, markExecOverflow(ctx, w, ev.Err)
 		case ev.Err != nil:
 			return execTurn{}, failExecTurn(ctx, w, cfg.Store, cfg.Session.ID, ev.Err)
 		case ev.Kind == provider.StreamEventToolCall && ev.ToolCall != nil:
@@ -269,7 +295,11 @@ func replayInto(ctx context.Context, st *store.Store, sessionID string, history 
 	if rerr != nil {
 		return rerr
 	}
-	*history = append(*history, rebuildHistory(events)...)
+	rebuilt, berr := rebuildCompacted(events)
+	if berr != nil {
+		return berr
+	}
+	*history = append(*history, rebuilt...)
 	return nil
 }
 

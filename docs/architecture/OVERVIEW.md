@@ -37,7 +37,8 @@ settling the session's budget reservation fails, the answer is still 500 but wit
 from "nothing happened"; the CLI prints the cancelled state before the error, whose code stays `internal` and
 whose exit stays 1),
 and `GET /sessions/{id}/doctor` reusing the CLI `session-doctor` output shape (which includes the provider token
-usage the loop recorded on each `assistant.message`, `null` when no turn reported it),
+usage the loop recorded on each `assistant.message`, `null` when no turn reported it, plus `compactions`,
+`context_window` and `warnings`, resolved from the config `flowstate serve` loaded),
 wired through narrow `server.Ports`; no store
 type crosses into transport and `cmd` only builds the closures and listener.
 S3 adds the budget and steering resources: `GET /sessions/{id}/budget`
@@ -232,6 +233,37 @@ With the Go toolchain and module dependencies installed, run from repository roo
 go run github.com/onsi/ginkgo/v2/ginkgo --procs=2 --randomize-all --randomize-suites --race --fail-on-pending --fail-on-empty --timeout=3m ./internal/app
 ```
 
+## Context compaction event
+
+`context.compacted` (ADR-010) is an engine event that replaces the conversation before its
+`first_kept_seq` with a summary; the log is never rewritten. Its payload is `summary`,
+`first_kept_seq`, `tokens_before`, `tokens_after`, `reason` (`auto`, `manual` or `overflow`), `model`
+and the summarising call's optional `usage`. A resumed run rebuilds its history from the last
+such event: one user message holding the original task (when it falls before the cut) and then
+the summary between fixed `--- summary ---` and `--- end of summary ---` lines, as untrusted text (a
+summary holding the closing line is refused), then the events from `first_kept_seq` on. `first_kept_seq` is
+at least 1, as the first `turn.start` is at seq 0, and never below the previous compaction's. A malformed
+event is a corrupt log: the exec-loop `session run` exits 7 (`replay_mismatch`); the plain text turn never
+replays the log and is unaffected. `session doctor` and `GET /sessions/{id}/doctor` report a `compactions`
+object (count, `invalid`, last `tokens_after`, summary token totals, separate from turn usage); a nonzero
+`invalid` means `session run` will refuse the session with `replay_mismatch`, though the doctor still exits 0.
+`session compact` (`CompactSession`) appends the event: it picks the cut (`ChooseCut`: a `turn.start` or an
+`assistant.message`, never inside a call and its result, never inside a pending `delegate` call, strictly after the
+previous cut), asks the session's own provider for the summary with no tools, validates it, fences the exec lease and
+appends once. It takes that lease under a unique owner, so a `cli` or `run:` exec lease row (a live or a crashed
+`session run`) refuses it. The row of a crashed compaction is cleared by the next `session run` or `session compact`;
+this is safe for the log because the append fences the lease first, so a compaction whose row was cleared fails fenced
+and writes nothing, and a `session run` or second compaction started during a compaction takes its lease. A failed
+compaction writes no compaction event (crash recovery may add its interruption marker first).
+The tool loop also appends it, with reason `auto`: before each provider request it compares the context (the last
+reported turn context plus an estimate of the tool results since, or the estimate of the whole rebuilt history) with
+`window - reserve`, draws one pool unit, summarises, appends and continues from the rebuilt history; a failed automatic
+compaction writes nothing, is not retried in the run and the run continues. In `swarm run --execute` the coordinator
+and its children compact by the config's `compaction` settings (including `enabled: false`), the coordinator by its
+profile's `context_window`. A provider context-overflow error (or a `length` finish with no calls over the line)
+compacts with reason `overflow` and retries the request once, after a non-terminal `provider.error` (`terminal` false,
+`reason` `context_overflow`) that leaves the session `active`; every other `provider.error` is terminal.
+
 ## Verified conversation history
 
 `LoadSessionHistory(ctx, store, sessionID, HistoryLimits)` calls the existing
@@ -241,7 +273,8 @@ tool outcomes in journal order. Only explicit `tool_denied` outcomes may omit an
 execution start. Orphan, duplicate, mismatched, incomplete or ambiguous batches
 return `ErrInvalidHistory` and no partial conversation. Bootstrap metadata and
 manual tool rows outside pending batches create no synthetic messages; unfinished
-assistant deltas reject continuation projection. Unknown event types fail closed.
+assistant deltas reject continuation projection. Unknown event types fail closed,
+so a log holding a `context.compacted` event returns `ErrInvalidHistory`.
 Assistant messages and deltas require the engine actor or a nonempty `provider:`
 actor.
 

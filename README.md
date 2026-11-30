@@ -31,13 +31,15 @@ govern how it is changed. There is no TUI yet: the command line and the HTTP API
   truncated and the provider token usage the loop recorded (`usage`: input, output and cache tokens, `turns_reported`
   against `turns_total`, and the context size of the last reporting turn; the totals are `null` when no turn
   reported usage, as for the subscription route and for older logs; the totals are a lower bound on spend, a child's
-  usage is not in its parent's, and the context figure can be stale); `session replay` re-verifies the log.
+  usage is not in its parent's, and the context figure can be stale), the `context_window` (tokens and source,
+  `null` and `unknown` when none is known), `warnings` and `compactions` (the valid and the invalid count of
+  `context.compacted` events); `session replay` re-verifies the log.
 - **HTTP API.** `flowstate serve` exposes the same operations, with server-sent events for a live log.
 
 **Not built yet:** the receipts-only `swarm run` does not execute provider turns for its children (it creates,
-budgets and gates them; `swarm run --execute` is the path that runs them). Skills, hooks, MCP, context compaction,
-provider failover and a frontend are also outstanding. Nothing here is claimed to be production ready;
-see [the architecture overview](docs/architecture/OVERVIEW.md) for the exact current behaviour.
+budgets and gates them; `swarm run --execute` is the path that runs them). Skills, hooks, MCP, provider failover
+and a frontend are also outstanding. Nothing here is claimed to be production ready; see
+[the architecture overview](docs/architecture/OVERVIEW.md) for the exact current behaviour.
 
 ## Quick start
 
@@ -70,12 +72,43 @@ signed-in `claude` binary and never reads or forwards a Claude credential.
 flowstate session new --provider anthropic --model haiku --task "Say hello"
 ```
 
+## Compaction
+
+`session compact <id> [--instructions <text>]` summarises the old part of a long session with the session's own
+provider and model (no tools, at most 8192 tokens) and appends one `context.compacted` event; the log is never
+rewritten, and `session replay` still shows everything. The newest turns (about 20000 estimated tokens) stay verbatim.
+It takes the session's exec lease under its own unique owner, so a session that holds a `cli` or `run:` exec lease
+(running, or crashed and not yet resumed with `session run`) cannot be compacted: run `session run` first to recover
+it. The lease row of a compaction that crashed is cleared by the next `session run` or `session compact`. So a
+`session run` or a second compaction started during a compaction takes its lease, and the one in flight fails fenced
+and writes nothing. It is refused unless the session is `active` or `paused`; it recovers a crashed turn whose lease
+is gone first; a paused session stays paused. It never releases a lease it did not take. It has no loop, so no budget
+pool applies: every flag that does not apply (`--budget`, `--max-tokens`, `--max-turns`, `--allow`, `--workdir`,
+`--provider`, `--model` and the like) is refused with exit 2 naming it. `--instructions` is one line of at most 1000
+bytes with no control characters (a tab counts), appended as a focus for the summary. It prints one JSON object:
+`session`, `event_seq`, `first_kept_seq`, `tokens_before`, `tokens_after`, `reason`, `model` and `usage`. The
+summariser's input is capped at 400 KiB: of a very long span only the newest part is summarised, though the events
+before the cut still leave the rebuilt history.
+
+Exit codes: 0 done; 2 usage, including `no_cut` (nothing new to compact, or the history is too short, so nothing is
+written); 3 the provider failed, or the summary was empty, cut off at the token cap or invalid (code
+`provider_error`); 4 the database or crash recovery failed (`config_invalid`); 6 a finished session; 7 a corrupt log;
+130 cancelled by a signal (no compaction event was written); 1 an unknown session, a held lease, or a log that
+changed during the summary (code `internal`: run again). A failed compaction writes no compaction event (crash
+recovery may add its interruption marker first).
+
+What exists today: a tool-loop session (`session run` with `--allow` or the other tool-loop flags) honours a
+compaction on its next run, compacts itself automatically near the window (see Configuration), and `session doctor`
+counts the compactions. The plain text-turn path never rebuilds history from the log, so a compaction does not
+change what it sends; for the retry after a provider overflow see [Overflow retry](#compaction).
+
 ## Commands
 
 | Command | Purpose |
 | --- | --- |
 | `session new` | Create a session: `--provider`, `--model`, `--task <text\|@file>`, `--parent`, `--reserve` |
 | `session run <id>` | One turn or tool loop: `--budget`, `--max-tokens`, `--max-turns`, `--allow`, `--allow-file`, `--workdir`, `--agents` |
+| `session compact <id>` | Compact a tool-loop session's context by hand: `--instructions <text>`; see [Compaction](#compaction) |
 | `session list [--status <s>]` | List sessions |
 | `session events <id> [--follow]` | Print or follow the event log |
 | `session replay <id>` | Replay and verify the log |
@@ -122,6 +155,8 @@ You review. You do not edit. Begin your final message with VERDICT: pass or VERD
 - `name` (`^[a-z][a-z0-9-]{0,63}$`) and `description` are required. `tools` is the allowlist; omitted means no tools.
   Names must be registered (`echo`, `fs.read`, `fs.write`, `fs.edit`, `exec.run`) or the reserved `delegate`, and may
   not repeat. `model` is a model name or `inherit` (the default). `max_turns` is 1 to 100 and defaults to 25.
+  `context_window` is optional: a plain integer of 1 to 100000000 tokens, the model's context window for a session
+  running under this profile (shown by `agents list`; 0 there means unset).
 - `delegates` is a list of profile names (each `^[a-z][a-z0-9-]{0,63}$`, at most 32, no duplicate, never the profile
   itself): the only profiles this profile's `delegate` tool may spawn. It needs `delegate` in `tools`, otherwise the
   load fails with "delegates needs delegate in tools". `delegate` in `tools` without `delegates` loads, with
@@ -389,9 +424,59 @@ subscription. Only `FLOWSTATE_ANTHROPIC_AUTH=api_key` does.
   "default_model": "glm-4.5-flash",
   "default_budget": 20000,
   "storage_path": "./flowstate.db",
-  "tool_allowlist": ["fs.read"]
+  "tool_allowlist": ["fs.read"],
+  "compaction": { "enabled": true, "reserve": 16384, "keep_recent": 20000, "context_window": 200000 }
 }
 ```
+
+`compaction` is optional, and so is each of its keys (the values above, except `context_window`, are the defaults):
+`enabled` is a boolean, `reserve` and `keep_recent` are counts of tokens of at least 1, and `context_window` is
+1 to 100000000. Config only: there is no flag or environment override, an unknown key inside it is rejected, keys
+match case-insensitively and a repeated key takes its last value.
+
+**Automatic compaction.** In the tool loop (`session run` with a tool surface, and the `delegate` children it starts)
+the engine measures the context before each provider request: the last reported turn context plus an estimate (bytes /
+4) of the tool results appended since, or, when no turn has reported usage or the session was just resumed, an
+estimate of the whole rebuilt history with the system prompt and tool definitions. Above `window - reserve` (`reserve`
+raised to the run's `--max-tokens` when larger) it summarises the older turns with the session's own model, appends
+one `context.compacted` event (reason `auto`) and continues from the rebuilt history, keeping about `keep_recent`
+tokens verbatim. `enabled`, `reserve`, `keep_recent` and `context_window` take effect there. The summary draws one
+unit from the budget pool before the turn's own reservation, so it can spend a pool's last unit; a compaction is not a
+turn and does not count against `max_turns`. A compaction that fails (no eligible cut, an empty or truncated summary,
+a failed summary call, a pool that cannot cover it, or a `tokens_after` still above the line) writes nothing, is not
+retried in that run (so a `no_cut` on the first over-the-line turn turns compaction off for the rest of the run), and
+the run continues; a `no_cut` gives its pool unit back. A window not larger than the reserve (or `--max-tokens`) never
+compacts: raise the window or lower the reserve or `max_tokens`. In `swarm run --execute` the coordinator and its
+children, nested ones included, compact by the same `compaction` settings, including `enabled: false`; the coordinator's
+window is its profile's `context_window` when set, and each compaction draws from the swarm pool. `session compact`
+summarises by hand.
+
+**Overflow retry.** The tool loop also has a reactive net: when the provider says a request does not fit the window
+(`provider.ErrContextOverflow`), or answers with a `length` finish and no tool calls on a request whose context was
+already over `window - reserve`, the engine compacts (reason `overflow`) and retries that request once; it needs a
+known window and `compaction.enabled`, as the automatic trigger does. The first overflow writes a `provider.error`
+event with `reason` `context_overflow` and `terminal` false, which leaves the session `active`; the retry draws a
+second pool unit and counts as a second turn in the run result, but the log counts only the answered requests, so a
+retry costs one `max_turns` turn and an overflow can fail a run that had a turn left. A second overflow after the
+retry, an overflow compaction that fails, a pool too short for the compaction, or an unknown window ends the run as an
+ordinary provider failure (exit 3, a terminal `provider.error`, `failed`, not `budget_exhausted`). After a `length`
+finish whose compaction fails, the truncated answer stands. The adapters classify overflow only on a pinned signature,
+never a substring: HTTP 413 on any HTTP route; the Anthropic Messages API (the API-key route and the z.ai
+Anthropic-compatible route) answering 400 `invalid_request_error` with a message starting `prompt is too long`; and
+z.ai answering 400 with the string code `1261`. The 400 signatures are recalled, unverified against the live APIs: a
+miss only means the net does not fire. A numeric code `1261` is not classified (z.ai bodies use a string code), and
+neither is a streamed SSE `error` event: a mid-stream overflow error is an ordinary provider failure (Anthropic
+reports a too-long prompt as HTTP 400 before streaming starts). The subscription route (the `claude` binary) does not
+classify overflow, as it reports only result text. A window comes from the profile's `context_window` for a delegated
+child, else from `compaction.context_window`, else from a built-in table of `anthropic` and `z.ai` models matched by
+exact, case-sensitive id (it follows Pi's registry); there is no default, and an unknown window never compacts
+automatically. `session doctor` resolves the window from `compaction.context_window` and the table only: it does not
+read a profile's `context_window`, because a root session has no profile and the doctor does not know the profile of a
+child. It warns for a model outside the table, for example the subscription aliases `haiku`, `sonnet` and `opus`, z.ai
+`glm-4.5-flash` and every free or local model (a local model's window is whatever you loaded it with); set
+`compaction.context_window` to silence it.
+`GET /sessions/{id}/doctor` reports the same `compactions`, `context_window` and `warnings` for the same log,
+resolved from the server's loaded config (like the command, it ignores a profile's `context_window`).
 
 Explicit flags override the file. `--allow` and `--allow-file` replace `tool_allowlist`; `--workdir` only says where the
 tools operate. A file holding anything that looks like a secret is rejected.
@@ -423,7 +508,7 @@ and decoded strictly. Errors use the same `{code, message}` body as the command 
 | `GET /sessions/{id}/events/stream?after=N` | Follow the log as server-sent events |
 | `POST /sessions/{id}/run` | Run one synchronous turn |
 | `POST /sessions/{id}/cancel`, `.../close` | End a session |
-| `GET /sessions/{id}/doctor` | Diagnosis |
+| `GET /sessions/{id}/doctor` | Diagnosis (as `session doctor`) |
 | `GET`/`POST /sessions/{id}/budget`, `POST .../message` | Shared budget and steering |
 | `POST /swarm/validate`, `POST /swarm/run`, `POST /receipt/validate` | Manifests and receipts |
 
