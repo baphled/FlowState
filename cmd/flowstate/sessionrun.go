@@ -18,6 +18,10 @@ var selfTestRun bool
 // for an httptest-backed adapter, production uses the registry.
 var providerResolver app.ProviderResolver = app.ResolveProvider
 
+// execLoopRunner is the CLI's seam for the bounded execution loop; specs swap it
+// to observe the request, production runs app.RunSessionExecLoop.
+var execLoopRunner = app.RunSessionExecLoop
+
 // exitProviderError is the stable provider-failure exit code.
 const exitProviderError = 3
 
@@ -155,13 +159,16 @@ func recoveryFailure(err error) error {
 // bounded provider turn, explicitly
 // resuming a paused session first, projects the persisted events as
 // JSONL on stdout and ends with a terminal event envelope. Exit 0
-// completed (a truncated answer, finish reason length, is still 0 and
-// adds one stderr warning line); 1 unknown session or any other
-// unclassified failure, which reports code `internal`; 2 usage; 3
+// completed (a single-turn truncated answer, finish reason length, is
+// still 0 and adds one stderr warning line when the provider reports a
+// finish reason; a tool-loop turn cut off twice is output_truncated, 5); 1 unknown session or any other
+// unclassified failure, which reports code `internal`; 2 usage or hook_refused (a user.prompt hook
+// refused the run); 3
 // provider error; 4 config_invalid (live gates closed in task mode,
 // or the database, crash recovery or the steering drain failed); 5
-// budget stop, or max_turns (the turn limit reached while still
-// requesting tools, which fails the run); 6 already terminal; 7
+// budget stop, max_turns (the turn limit reached while still
+// requesting tools, which fails the run), output_truncated or hook_stop (a turn.after hook stopped
+// the run, ADR-012 D7); 6 already terminal; 7
 // replay_mismatch (corrupt replay found during the turn); 9 session_busy
 // (the lease was refused at acquire); 130 cancelled
 // by SIGINT, SIGTERM or SIGHUP (reason sigint, sigterm or sighup). Exit
@@ -204,6 +211,13 @@ func cmdRun(ctx context.Context, st *app.Store, id string, fl *flags, stdout, st
 		writeError(stderr, cerr)
 		return exitCodeFor(cerr)
 	}
+	// Run-level hooks (ADR-012): hooks.loaded and user.prompt after recovery and before any resume write, so a
+	// refusal leaves a paused session paused.
+	hk, herr := app.BeginRootRunHooks(ctx, st, sess, rootHooksRequest(fl, lease))
+	if herr != nil {
+		writeError(stderr, herr)
+		return exitCodeFor(herr)
+	}
 	if code, done := resumePausedRun(ctx, st, sess, stderr); done {
 		return code
 	}
@@ -223,7 +237,7 @@ func cmdRun(ctx context.Context, st *app.Store, id string, fl *flags, stdout, st
 		return exitCodeFor(berr)
 	}
 	fl.budget = budget
-	return runSessionTurn(ctx, st, sess, lease, fl, stdout, stderr)
+	return runSessionTurn(ctx, st, sess, lease, hk, fl, stdout, stderr)
 }
 
 // applyRunDefaults resolves config-supplied run defaults for flags
@@ -287,7 +301,7 @@ func loadRunnableSession(ctx context.Context, st *app.Store, id string) (*app.Se
 // caller-held run lease (the loop fences it, the caller releases it), fires
 // the receipt hook for live self-tests, projects the persisted events
 // and maps the outcome onto its exit code.
-func runSessionTurn(ctx context.Context, st *app.Store, sess *app.Session, lease app.ExecLease, fl *flags, stdout, stderr *os.File) int {
+func runSessionTurn(ctx context.Context, st *app.Store, sess *app.Session, lease app.ExecLease, hk *app.RootRunHooks, fl *flags, stdout, stderr *os.File) int {
 	id := sess.ID
 	p, perr := providerResolver(sess.Provider)
 	if perr != nil {
@@ -302,7 +316,7 @@ func runSessionTurn(ctx context.Context, st *app.Store, sess *app.Session, lease
 		writeError(stderr, providerFailure(fmt.Errorf("provider %s does not support streaming turns", sess.Provider)))
 		return exitProviderError
 	}
-	res, terr := runTurnOrLoop(ctx, st, sess, s, fl, lease)
+	res, terr := hk.Around(ctx, func() (*app.TurnResult, error) { return runTurnOrLoop(ctx, st, sess, s, fl, lease, hk) })
 	// Receipt hook: live self-test runs emit their attempt record as
 	// a post-turn side-effect of the same run path.
 	if selfTestRun {
@@ -343,8 +357,8 @@ func providerFailure(err error) error {
 }
 
 // finishRun maps the turn outcome onto its exit code: SIGINT, SIGTERM
-// or SIGHUP cancellation exits 130, budget stops and max_turns 5, tool-surface
-// usage failures 2, and only errors that satisfy errors.Is(err,
+// or SIGHUP cancellation exits 130, budget stops, max_turns, output_truncated and hook_stop 5,
+// tool-surface usage failures and hook_refused 2, and only errors that satisfy errors.Is(err,
 // app.ErrProvider) exit 3. Any other error (a storage failure while
 // recording the turn, a lease fence) keeps its own classification
 // through exitCodeFor, so an unclassified one is `internal`. The
@@ -408,7 +422,7 @@ func noteTruncation(res *app.TurnResult, stderr *os.File) {
 // single-turn path, which runs under the same held lease. The loop
 // refuses an empty effective allowlist with a usage error instead of
 // running with no tools.
-func runTurnOrLoop(ctx context.Context, st *app.Store, sess *app.Session, s app.Streamer, fl *flags, lease app.ExecLease) (*app.TurnResult, error) {
+func runTurnOrLoop(ctx context.Context, st *app.Store, sess *app.Session, s app.Streamer, fl *flags, lease app.ExecLease, hk *app.RootRunHooks) (*app.TurnResult, error) {
 	allow := effectiveAllowlist(fl)
 	if !hasToolSurface(fl) {
 		return app.TurnWithOptions(ctx, st, sess, s, app.TurnOptions{
@@ -417,11 +431,13 @@ func runTurnOrLoop(ctx context.Context, st *app.Store, sess *app.Session, s app.
 			ModelID:   fl.model,
 		})
 	}
-	loopRes, err := app.RunSessionExecLoop(ctx, st, fl.db, sess, s, app.SessionExecLoopRequest{
+	loopRes, err := execLoopRunner(ctx, st, fl.db, sess, s, app.SessionExecLoopRequest{
 		Allow:            allow,
 		AllowFile:        fl.allowFile,
 		Workdir:          fl.workdir,
 		Agents:           fl.agents,
+		HooksScope:       hooksScope(fl),
+		Hooks:            hk.Set(),
 		Budget:           fl.budget,
 		MaxTokens:        fl.maxTokens,
 		MaxTurns:         fl.maxTurns,
@@ -430,6 +446,12 @@ func runTurnOrLoop(ctx context.Context, st *app.Store, sess *app.Session, s app.
 		Lease:            lease,
 	})
 	return toTurnResult(sess, loopRes), err
+}
+
+// rootHooksRequest is how the run-level hooks of a root run resolve: the invocation's --hooks scope, with the
+// text-only path flagged when the invocation has no tool surface.
+func rootHooksRequest(fl *flags, lease app.ExecLease) app.RootRunHooksRequest {
+	return app.RootRunHooksRequest{Scope: hooksScope(fl), Workdir: fl.workdir, Lease: lease, TextOnly: !hasToolSurface(fl)}
 }
 
 // allowlistFlagged reports whether the invocation supplied an explicit

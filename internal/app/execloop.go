@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 
 	"github.com/baphled/flowstate/internal/provider"
 	"github.com/baphled/flowstate/internal/session"
@@ -28,11 +29,35 @@ var ErrMaxTurns = errors.New("max_turns")
 
 const execTurnBudgetFloor int64 = 1 // minimum sane reservation unit per turn
 
+// emptyHookSet turns a typed-nil pointer held in a HookSet back into the untyped nil, the empty
+// set; any other value is returned unchanged.
+func emptyHookSet(h HookSet) HookSet {
+	if h == nil {
+		return nil
+	}
+	if v := reflect.ValueOf(h); v.Kind() == reflect.Ptr && v.IsNil() {
+		return nil
+	}
+	return h
+}
+
+// observeExecLoop is a test seam: nil in production, and when non-nil RunExecLoop calls it once,
+// first, with the config it was given (its Hooks already normalised), so a spec can see what a loop in a delegation tree was
+// run with (its session and its Hooks). It observes only on entry, so it cannot see a set dropped
+// inside the turns: the packet that first fires a hook must add a spec at the firing site. It is read without synchronisation, so a spec sets it
+// before the run starts, restores it with DeferCleanup, and no specs that set it run in
+// parallel; the observer itself is called from every loop goroutine and must be race-safe.
+var observeExecLoop func(ExecLoopConfig)
+
 // RunExecLoop runs the bounded provider-driven loop to a budget/fence/provider stop under the lease
 // handle cfg.Lease, which the caller holds: the loop only fences it and never acquires or releases a
 // lease; the caller releases it once the post-loop state writers have returned. A config with no handle
 // is refused with ErrExecLoopConfig before anything is read, written or leased.
 func RunExecLoop(ctx context.Context, cfg ExecLoopConfig) (*ExecLoopResult, error) {
+	cfg.Hooks = emptyHookSet(cfg.Hooks)
+	if observe := observeExecLoop; observe != nil {
+		observe(cfg)
+	}
 	if err := validateExecLoopConfig(&cfg); err != nil {
 		return nil, err
 	}
@@ -83,7 +108,7 @@ func runExecTurns(ctx context.Context, cfg *ExecLoopConfig) (*ExecLoopResult, er
 		}
 		history = append(history, provider.Message{Role: "assistant", Content: turn.Content, ToolCalls: turn.Calls})
 		if len(turn.Calls) == 0 {
-			return res, nil
+			return res, fireTurnAfter(ctx, cfg, res, 0)
 		}
 		results, rerr := executeCalls(ctx, *cfg, turn.Calls)
 		res.ToolCalls += int64(len(turn.Calls))
@@ -92,6 +117,10 @@ func runExecTurns(ctx context.Context, cfg *ExecLoopConfig) (*ExecLoopResult, er
 		}
 		history = append(history, results...)
 		meter.afterResults(results)
+		// turn.after sits before the turn-limit check: a stop on the last allowed turn wins (ADR-012 D19).
+		if herr := fireTurnAfter(ctx, cfg, res, len(turn.Calls)); herr != nil {
+			return res, herr
+		}
 		if res.Turns >= cfg.MaxTurns {
 			// The model still wants to continue and the limit is reached. A
 			// cancel during this turn's calls is a cancellation, not a
@@ -271,6 +300,10 @@ func appendResult(ctx context.Context, loop *tool.Loop, call provider.ToolCall, 
 		if errors.Is(ierr, tool.ErrEventAppend) || errors.Is(ierr, ErrCallEventSticky) {
 			return results, ierr // infrastructure failure: terminate the run
 		}
+		var denied *tool.HookDeniedError
+		if errors.As(ierr, &denied) {
+			return failed(liveDenialText(denied)), nil
+		}
 		return failed(fmt.Sprintf("error: %s", ierr)), nil
 	}
 	encoded, merr := json.Marshal(outcome)
@@ -278,6 +311,18 @@ func appendResult(ctx context.Context, loop *tool.Loop, call provider.ToolCall, 
 		return failed("error: unserialisable result"), nil
 	}
 	return failed(string(encoded)), nil
+}
+
+// liveDenialText is the tool message of a hook denial: the recorded tool.result payload rendered by the one
+// function the rebuild uses, so the live and the rebuilt message cannot differ (ADR-012 D10).
+func liveDenialText(denied *tool.HookDeniedError) string {
+	payload, err := json.Marshal(map[string]any{"ok": false,
+		"error": map[string]any{"code": tool.HookDeniedCode, "message": denied.Error()}})
+	if err != nil { // unreachable: strings only
+		panic(err)
+	}
+	text, _ := hookDenialText(string(payload))
+	return text
 }
 
 func answeredResultIDs(events []store.RecordedEvent) map[string]bool { // ids with a persisted correlated tool.result
@@ -363,7 +408,11 @@ func runCall(ctx context.Context, cfg ExecLoopConfig, w tool.EventSink, call pro
 		if serr != nil {
 			return nil, serr
 		}
-		return tool.NewLoop(cfg.Registry, sink, cfg.Allowlist)
+		gated, gerr := tool.NewLoop(cfg.Registry, sink, cfg.Allowlist)
+		if gerr != nil {
+			return nil, gerr
+		}
+		return gated.WithGate(newHookGate(cfg, call, w)), nil
 	}()
 	if lerr != nil {
 		return nil, lerr

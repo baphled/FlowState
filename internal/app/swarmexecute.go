@@ -14,6 +14,7 @@ import (
 	"github.com/baphled/flowstate/internal/session"
 	"github.com/baphled/flowstate/internal/store"
 	"github.com/baphled/flowstate/internal/swarm"
+	"github.com/baphled/flowstate/internal/tool"
 )
 
 // ExecuteSwarm runs one configured swarm with a coordinator agent: the
@@ -62,6 +63,7 @@ import (
 // settled and leaves the coordinator session active with no swarm run row,
 // as `session run` does.
 func ExecuteSwarm(ctx context.Context, st *Store, cfg ExecuteSwarmConfig) (ExecuteSwarmResult, error) {
+	cfg.Hooks = emptyHookSet(cfg.Hooks)
 	coord, err := checkExecuteSwarm(st, cfg)
 	if err != nil {
 		return ExecuteSwarmResult{}, err
@@ -97,12 +99,19 @@ func ExecuteSwarm(ctx context.Context, st *Store, cfg ExecuteSwarmConfig) (Execu
 // error), packets are admitted by the hash-checking swarm.AdmissionLog, and the
 // gates run in cfg.Workdir through swarm.NewGateRunnerIn. cfg.Manifest,
 // cfg.Admitter and cfg.Gates are ignored. It is the seam cmd uses, as cmd does
-// not import the swarm package.
+// not import the swarm package. It also loads the hook set of cfg.HooksScope under cfg.ProjectRoot, unless
+// cfg already carries one, before anything is written: a hook file that does not load fails the run as
+// config_invalid. A swarm run writes no hooks.loaded (ADR-012, known gap 8).
 func ExecuteSwarmFile(ctx context.Context, st *Store, manifestPath string, cfg ExecuteSwarmConfig) (ExecuteSwarmResult, error) {
 	m, err := swarm.LoadManifest(manifestPath)
 	if err != nil {
 		return ExecuteSwarmResult{}, fmt.Errorf("%w: %v", ErrUsage, err)
 	}
+	hooks, _, err := loadRunHooks(cfg.Hooks, cfg.HooksScope, cfg.ProjectRoot)
+	if err != nil {
+		return ExecuteSwarmResult{}, err
+	}
+	cfg.Hooks = hooks
 	cfg.Manifest, cfg.Admitter, cfg.Gates = m, swarm.NewAdmissionLog(), swarm.NewGateRunnerIn(cfg.Workdir)
 	return ExecuteSwarm(ctx, st, cfg)
 }
@@ -190,6 +199,29 @@ func manifestRoles(m swarm.Manifest) []string {
 	return roles
 }
 
+// coordinatorLoopConfig is the coordinator's loop: the profile's tools as the allowlist, its body as
+// the system prompt, and the run's root hook set (ADR-012 D22).
+func coordinatorLoopConfig(st *Store, sess *store.Session, coord agent.Profile, cfg ExecuteSwarmConfig,
+	registry *tool.Registry, maxTurns int64) ExecLoopConfig {
+	return ExecLoopConfig{
+		Store: st, Session: sess, Streamer: cfg.Streamer, Registry: registry, Allowlist: coord.Tools,
+		MaxTurns: maxTurns, MaxTokens: cfg.MaxTokens,
+		SystemPrompt: coord.Body, Compaction: cfg.Compaction, ProfileWindow: coord.ContextWindow,
+		Hooks: emptyHookSet(cfg.Hooks), Workdir: cfg.Workdir, Agent: coord.Name,
+	}
+}
+
+// coordinatorToolConfig is the coordinator's delegate tool; it hands the run's root hook set and its
+// protected hook directories to every packet child (ADR-012 D20, D22).
+func coordinatorToolConfig(st *Store, sess *store.Session, coord agent.Profile, cfg ExecuteSwarmConfig,
+	pool *BudgetPool, protected []string) DelegateToolConfig {
+	return DelegateToolConfig{
+		Store: st, Parent: sess, Streamer: cfg.Streamer, Pool: pool, Workdir: cfg.Workdir, Profiles: cfg.Profiles,
+		DelegatorProfile: coord.Name, AllowedProfiles: swarmAllowlist(cfg.Manifest, coord), Compaction: cfg.Compaction,
+		Hooks: emptyHookSet(cfg.Hooks), ProtectedDirs: protected,
+	}
+}
+
 // runSwarmCoordinator composes the coordinator's loop as RunSessionExecLoop does
 // (the profile's tools as the allowlist, its body as the system prompt) and runs
 // it. Its delegate tool is bound to the coordinator profile and restricted to the
@@ -198,7 +230,11 @@ func manifestRoles(m swarm.Manifest) []string {
 // loop (cause). The error is persistence only.
 func runSwarmCoordinator(ctx context.Context, st *Store, sess *store.Session, coord agent.Profile,
 	cfg ExecuteSwarmConfig) (status, reason string, cause, err error) {
-	registry, err := NewSessionToolRegistry(cfg.Workdir)
+	// The protected trees are computed once per run from the inputs the hook loader reads (the project root,
+	// never Workdir), and handed to the coordinator's registry and to its delegate tool, so every packet child's
+	// file tools refuse the same hook directories (ADR-012 D20).
+	protected := ProtectedHookDirs(cfg.ProjectRoot)
+	registry, err := NewSessionToolRegistry(cfg.Workdir, tool.WithProtectedDirs(protected...))
 	if err != nil {
 		return "", "", nil, err
 	}
@@ -206,18 +242,11 @@ func runSwarmCoordinator(ctx context.Context, st *Store, sess *store.Session, co
 	if maxTurns <= 0 {
 		maxTurns = int64(coord.MaxTurns)
 	}
-	loop := ExecLoopConfig{
-		Store: st, Session: sess, Streamer: cfg.Streamer, Registry: registry, Allowlist: coord.Tools,
-		MaxTurns: maxTurns, MaxTokens: cfg.MaxTokens,
-		SystemPrompt: coord.Body, Compaction: cfg.Compaction, ProfileWindow: coord.ContextWindow,
-	}
+	loop := coordinatorLoopConfig(st, sess, coord, cfg, registry, maxTurns)
 	if err := bindRunBudget(ctx, st, sess, cfg.Budget, &loop); err != nil {
 		return "", "", nil, err
 	}
-	err = registry.Register(NewDelegateTool(DelegateToolConfig{
-		Store: st, Parent: sess, Streamer: cfg.Streamer, Pool: loop.Pool, Workdir: cfg.Workdir, Profiles: cfg.Profiles,
-		DelegatorProfile: coord.Name, AllowedProfiles: swarmAllowlist(cfg.Manifest, coord), Compaction: cfg.Compaction,
-	}))
+	err = registry.Register(NewDelegateTool(coordinatorToolConfig(st, sess, coord, cfg, loop.Pool, protected)))
 	if err != nil {
 		return "", "", nil, err
 	}
@@ -262,6 +291,10 @@ func classifyCoordinatorStop(ctx context.Context, err error) (status, reason str
 		return SwarmExecFailed, "budget_exhausted", nil
 	case errors.Is(err, ErrMaxTurns):
 		return SwarmExecFailed, CodeMaxTurns, nil
+	case errors.Is(err, ErrOutputTruncated):
+		return SwarmExecFailed, CodeOutputTruncated, nil
+	case errors.Is(err, ErrHookStop):
+		return SwarmExecFailed, CodeHookStop, nil
 	}
 	return SwarmExecFailed, clipRunes(err.Error(), swarmReasonMaxChars), nil
 }
@@ -326,6 +359,7 @@ func describeSwarmChild(ctx context.Context, st *Store, id, profile string, m sw
 	}
 	child := ExecutedChild{ID: id, Profile: profile, Status: cur.Status}
 	child.Turns, _ = countTurns(events)
+	child.Reason = terminalErrorReason(events)
 	for _, e := range events {
 		if e.Type != session.TypeTurnStart {
 			continue
@@ -334,6 +368,17 @@ func describeSwarmChild(ctx context.Context, st *Store, id, profile string, m sw
 		break
 	}
 	return child, nil
+}
+
+// terminalErrorReason is the reason of the last terminal provider.error of a log, or "".
+func terminalErrorReason(events []store.RecordedEvent) string {
+	reason := ""
+	for _, e := range events {
+		if e.Type == TypeProviderError && payloadFieldRaw(e.PayloadJSON, "terminal") == "true" {
+			reason = payloadFieldText(e.PayloadJSON, "reason")
+		}
+	}
+	return reason
 }
 
 // attributedPacket is the engine's one attribution rule, applied to a child's
@@ -449,6 +494,8 @@ func (a *packetAdmitter) decide(p swarm.Packet, body []byte) error {
 	case !ran:
 		return fmt.Errorf("not run: no delegated child carried the marker [packet %s] and the task text under role %s",
 			p.ID, p.Role)
+	case child.Status != "completed" && child.Reason != "":
+		return fmt.Errorf("child %s is %s, not completed (reason: %s)", child.ID, child.Status, child.Reason)
 	case child.Status != "completed":
 		return fmt.Errorf("child %s is %s, not completed", child.ID, child.Status)
 	}

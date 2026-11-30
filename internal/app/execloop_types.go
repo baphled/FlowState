@@ -51,6 +51,13 @@ type ExecLoopConfig struct {
 	// ProfileWindow is the context_window of the profile the session runs under (a
 	// delegated child, the swarm coordinator); 0 for a plain root session.
 	ProfileWindow int
+	// Hooks is the loaded root hook set (ADR-012 D22); nil is the empty set. The loop fires its tool.before
+	// hooks as a gate before every allowed call.
+	Hooks HookSet
+	// Workdir, Agent (the profile of a child or the coordinator, empty for a root) and Depth (0 for a root
+	// and the coordinator) are what a hook's stdin document tells it about the run.
+	Workdir, Agent string
+	Depth          int
 }
 
 // compactRun is the run-scoped state of the automatic trigger (ADR-010 "When"): the baseline
@@ -73,11 +80,10 @@ type execOverflow struct {
 	cause error
 }
 
-// retryAfter says what the overflow retry follows: a provider error (cause) or a length finish
-// (truncated, the turn whose answer was cut off).
+// retryAfter says what the overflow retry follows: a provider error (cause) or, with no cause, a
+// length finish.
 type retryAfter struct {
-	cause     error
-	truncated execTurn
+	cause error
 }
 
 // ExecLoopResult reports one completed bounded run.
@@ -132,6 +138,12 @@ type SessionExecLoopRequest struct {
 	// empty means the process current directory. The CLI leaves it empty; it is
 	// a seam for in-process callers and specs, which must not change directory.
 	ProjectRoot string
+	// HooksScope is the already-parsed --hooks scope (ADR-012). The zero value
+	// means not set: hooks are not loaded yet, and an unset scope must never load
+	// the user hook file (fail closed); the CLI applies its default, user, itself.
+	// It is carried but not yet acted on: the loader wiring is the follow-up, which
+	// finds the project file under HooksProjectRoot(req), never under Workdir.
+	HooksScope HookScope
 	// Budget is the total loop budget pool; <= 0 means unlimited turns.
 	Budget int64
 	// MaxTokens caps each provider response; <= 0 uses the model-table default (ResolveMaxOutput).
@@ -145,6 +157,9 @@ type SessionExecLoopRequest struct {
 	// "exec:"+Session.ID. The caller releases it after RunSessionExecLoop has returned, that is
 	// after the post-loop state writers.
 	Lease ExecLease
+	// Hooks is the root hook set of the run (ADR-012 D22), set on the root's loop and on the
+	// root's own delegate tool so every child inherits it; nil is the empty set.
+	Hooks HookSet
 }
 
 // UsageTotals sums the provider usage of the turns that reported it. A turn
@@ -184,3 +199,31 @@ const (
 	// DefaultMaxOutput is the max_tokens of a model the output table lacks.
 	DefaultMaxOutput int64 = 8192
 )
+
+// replayFacts is what the compaction readers need of a whole log to agree with rebuildHistory about
+// which events it replays: the ids that have a persisted tool.result, and the seq of each assistant
+// message the rebuild drops because a non-terminal output_truncated marker followed it.
+type replayFacts struct {
+	answered map[string]bool
+	dropped  map[int64]bool
+}
+
+// HookSet is the loaded root hook set (ADR-012 D22) a run carries down to every run it starts: a
+// delegated child, a nested child, a resumed child and a swarm packet child. It is an opaque value
+// here: this package only plumbs it, and nothing fires a hook from it yet. The value is copied
+// from the parent's config into the child's and never taken from a profile, so a child can
+// neither drop nor replace it. The nil HookSet is the empty set, which is what production
+// carries until the packet that fires gates; it stays nil all the way down.
+//
+// Pass an untyped nil for the empty set, never a nil pointer: a nil *T stored in the interface is
+// a non-nil HookSet, so `== nil` is false and Digest runs on a nil receiver. A caller that holds
+// a possibly-nil pointer normalises it with emptyHookSet. Do not compare two HookSets with ==:
+// an implementation may hold a slice, which makes the comparison panic at run time; compare
+// Digest values instead.
+//
+// The loaded-set value of packet 1 (LoadedHooks{Scope, Hooks}, in hooks_types.go) satisfies it
+// once the packet that records `hooks.loaded` adds a `Digest() string` method to it.
+type HookSet interface {
+	// Digest is the hex SHA-256 of the effective set, the value `hooks.loaded` records.
+	Digest() string
+}

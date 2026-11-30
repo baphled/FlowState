@@ -20,7 +20,7 @@ const (
 	// or in which the manifest has no gate to pass.
 	SwarmExecGateFailed = "gate_failed"
 	// SwarmExecFailed marks a run whose coordinator did not complete (a failure,
-	// max_turns, an exhausted budget or a passed deadline, reason deadline) or
+	// max_turns, output_truncated, an exhausted budget or a passed deadline, reason deadline) or
 	// whose gates were cut short by a deadline.
 	SwarmExecFailed = "failed"
 	// SwarmExecCancelled marks a run cancelled before its gates finished.
@@ -53,6 +53,17 @@ type ExecuteSwarmConfig struct {
 	// child, nested ones included, compact by it; the coordinator's window is its profile's
 	// context_window when set. The zero value applies the built-in defaults.
 	Compaction CompactionConfig
+	// HooksScope is the already-parsed --hooks scope (ADR-012). The zero value
+	// means not set: hooks are not loaded yet, and an unset scope must never load
+	// the user hook file (fail closed). It is carried but not yet acted on: the
+	// follow-up loads the coordinator's hooks from it in ExecuteSwarmFile.
+	HooksScope HookScope
+	// ProjectRoot is where the project hook file is found; empty is the process
+	// current directory. It is never Workdir, which is only where the tools run.
+	ProjectRoot string
+	// Hooks is the loaded root hook set (ADR-012 D22) the coordinator's loop carries and every
+	// packet child inherits through its delegate tool; nil is the empty set.
+	Hooks HookSet
 	// Admitter decides each packet once the coordinator and the gates are done.
 	Admitter swarm.RunAdmitter
 	// Gates runs the manifest's gates; the engine runs them, never the model.
@@ -74,6 +85,9 @@ type ExecutedChild struct {
 	Status string
 	// Turns is the number of provider turns the child's log charges it.
 	Turns int64
+	// Reason is the reason of the child's terminal provider.error (for example max_turns or
+	// output_truncated); empty when the child's log has none.
+	Reason string
 }
 
 // ExecutedGate is the engine's own result of one manifest gate.
@@ -109,7 +123,7 @@ type ExecuteSwarmResult struct {
 	// Reason says why a failed or cancelled run stopped; empty otherwise.
 	Reason string
 	// Cause is the error that stopped a failed or cancelled coordinator (a
-	// provider error, ErrBudgetExceeded, ErrMaxTurns, ErrSessionCancelled, a
+	// provider error, ErrBudgetExceeded, ErrMaxTurns, ErrOutputTruncated, ErrSessionCancelled, a
 	// deadline), so a caller can classify it with errors.Is; nil when the
 	// coordinator completed or the run was stopped after it (the gates).
 	Cause error

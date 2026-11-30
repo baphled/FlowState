@@ -16,6 +16,7 @@ import (
 	"github.com/baphled/flowstate/internal/provider"
 	"github.com/baphled/flowstate/internal/store"
 	"github.com/baphled/flowstate/internal/swarm"
+	"github.com/baphled/flowstate/internal/tool"
 )
 
 // execAdmitAll admits every packet; execRejectAll refuses every packet.
@@ -375,6 +376,29 @@ var _ = Describe("ExecuteSwarm", func() {
 		f.both("done")
 		res := f.execute(ctx)
 		Expect(execStop{res.Status, res.Reason, f.gateRan()}).To(Equal(execStop{SwarmExecFailed, CodeMaxTurns, false}))
+	})
+
+	It("fails the run with output_truncated when the coordinator is cut off twice", func() {
+		f.scripts.byRole["coord-body"] = [][]provider.StreamEvent{lengthTurn("I"), lengthTurn("I")}
+		res := f.execute(ctx)
+		Expect(execStop{res.Status, res.Reason, f.gateRan()}).To(Equal(execStop{SwarmExecFailed, CodeOutputTruncated, false}))
+	})
+
+	It("carries ErrOutputTruncated as the cause of a coordinator cut off twice", func() {
+		f.scripts.byRole["coord-body"] = [][]provider.StreamEvent{lengthTurn("I"), lengthTurn("I")}
+		Expect(errors.Is(f.execute(ctx).Cause, ErrOutputTruncated)).To(BeTrue())
+	})
+
+	It("names output_truncated in the reason of a packet whose child was cut off twice", func() {
+		f.scripts.byRole["writer-body"] = [][]provider.StreamEvent{lengthTurn("I"), lengthTurn("I")}
+		f.coordinate("done", [2]string{"writer", "[packet p1] write it"})
+		Expect(f.execute(ctx).Packets[0].Reason).To(ContainSubstring("output_truncated"))
+	})
+
+	It("does not admit a packet whose child was cut off twice", func() {
+		f.scripts.byRole["writer-body"] = [][]provider.StreamEvent{lengthTurn("I"), lengthTurn("I")}
+		f.coordinate("done", [2]string{"writer", "[packet p1] write it"})
+		Expect(f.execute(ctx).Packets[0].Admitted).To(BeFalse())
 	})
 
 	It("carries ErrMaxTurns as the cause of a coordinator stopped by max_turns", func() {
@@ -762,5 +786,79 @@ var _ = Describe("The swarm coordinator's judged lease", func() {
 		DeferCleanup(func() { _ = held.Release(context.Background()) })
 		_, err := acquireCoordinatorLease(ctx, f.st, sess.ID)
 		Expect(err).To(MatchError(store.ErrSessionBusy))
+	})
+})
+
+var _ = Describe("the swarm coordinator's hook set (ADR-012 D22)", func() {
+	var cfg ExecuteSwarmConfig
+	BeforeEach(func() { cfg = ExecuteSwarmConfig{Hooks: stubHookSet("root")} })
+
+	It("carries the root set in the coordinator's loop config", func() {
+		loop := coordinatorLoopConfig(nil, &store.Session{}, agent.Profile{}, cfg, nil, 1)
+		Expect(loop.Hooks).To(Equal(HookSet(stubHookSet("root"))))
+	})
+
+	It("carries the root set in the coordinator's delegate tool, so a packet child inherits it", func() {
+		tc := coordinatorToolConfig(nil, &store.Session{}, agent.Profile{}, cfg, nil, nil)
+		Expect(tc.Hooks).To(Equal(HookSet(stubHookSet("root"))))
+	})
+
+	It("keeps an empty set empty in the coordinator's loop config", func() {
+		loop := coordinatorLoopConfig(nil, &store.Session{}, agent.Profile{}, ExecuteSwarmConfig{}, nil, 1)
+		Expect(loop.Hooks).To(BeNil())
+	})
+
+	It("keeps an empty set empty in the coordinator's delegate tool", func() {
+		tc := coordinatorToolConfig(nil, &store.Session{}, agent.Profile{}, ExecuteSwarmConfig{}, nil, nil)
+		Expect(tc.Hooks).To(BeNil())
+	})
+})
+
+var _ = Describe("The protected hook trees of a swarm (ADR-012 D20)", func() {
+	var (
+		f    *swarmExecFixture
+		user string
+	)
+	BeforeEach(func() {
+		f = newSwarmExecFixture()
+		user = userHooksUnder(f.cfg.Workdir)
+	})
+
+	Describe("the coordinator", func() {
+		var res ExecuteSwarmResult
+		BeforeEach(func() {
+			f.cfg.Profiles[0].Tools = []string{"delegate", tool.FSWriteName}
+			f.both("swarm done")
+			f.scripts.byRole["coord-body"] = append([][]provider.StreamEvent{callTurn(writeCallTo("w0", user))}, f.scripts.byRole["coord-body"]...)
+			res = f.execute(context.Background())
+		})
+		It("is refused the user hook file with fs_path_protected", func() {
+			Expect(protectedResults(f.st, res.CoordinatorID)).To(HaveLen(1))
+		})
+		It("creates no user hook directory", func() {
+			Expect(filepath.Join(f.cfg.Workdir, filepath.Dir(user))).NotTo(BeADirectory())
+		})
+	})
+
+	Describe("a packet child", func() {
+		var res ExecuteSwarmResult
+		BeforeEach(func() {
+			f.cfg.Profiles[1].Tools = []string{tool.FSWriteName}
+			f.both("swarm done")
+			f.scripts.byRole["writer-body"] = [][]provider.StreamEvent{callTurn(writeCallTo("w1", user)), finishText("writer done")}
+			res = f.execute(context.Background())
+		})
+		It("is refused the user hook file with fs_path_protected", func() {
+			var writer string
+			for _, c := range res.Children {
+				if c.Profile == "writer" {
+					writer = c.ID
+				}
+			}
+			Expect(protectedResults(f.st, writer)).To(HaveLen(1))
+		})
+		It("creates no user hook directory", func() {
+			Expect(filepath.Join(f.cfg.Workdir, filepath.Dir(user))).NotTo(BeADirectory())
+		})
 	})
 })

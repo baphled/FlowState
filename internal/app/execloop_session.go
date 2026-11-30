@@ -12,6 +12,7 @@ import (
 	"github.com/baphled/flowstate/internal/provider"
 	"github.com/baphled/flowstate/internal/session"
 	"github.com/baphled/flowstate/internal/store"
+	"github.com/baphled/flowstate/internal/tool"
 )
 
 // execDefaultMaxTurns bounds one CLI-driven loop run when no explicit
@@ -57,7 +58,15 @@ func RunSessionExecLoop(ctx context.Context, st *store.Store, dbPath string, ses
 	if err := ensureDefaultWorkdir(req, workdir); err != nil {
 		return nil, err
 	}
-	registry, err := NewSessionToolRegistry(workdir)
+	hooks, err := bindRunHooks(ctx, st, sess.ID, req)
+	if err != nil {
+		return nil, err
+	}
+	// The protected trees are computed once per run from the inputs the hook loader reads (the project
+	// root, never Workdir), and handed to the root's registry and to its delegate tool, so every child's file
+	// tools refuse the same hook directories (ADR-012 D20).
+	protected := ProtectedHookDirs(HooksProjectRoot(req))
+	registry, err := NewSessionToolRegistry(workdir, tool.WithProtectedDirs(protected...))
 	if err != nil {
 		return nil, err
 	}
@@ -71,18 +80,14 @@ func RunSessionExecLoop(ctx context.Context, st *store.Store, dbPath string, ses
 		MaxTokens:  req.MaxTokens,
 		Compaction: req.Compaction,
 		Lease:      req.Lease,
+		Hooks:      hooks,
+		Workdir:    workdir,
 	}
 	if err := bindRunBudget(ctx, st, sess, req.Budget, &cfg); err != nil {
 		return nil, err
 	}
-	if req.Agents != "" {
-		err = registry.Register(NewDelegateTool(DelegateToolConfig{
-			Store: st, Parent: sess, Streamer: streamer, Pool: cfg.Pool, Workdir: workdir, Profiles: profiles,
-			Compaction: req.Compaction,
-		}))
-		if err != nil {
-			return nil, err
-		}
+	if err := registerSessionDelegate(st, sess, streamer, &cfg, workdir, profiles, req, protected); err != nil {
+		return nil, err
 	}
 	res, err := RunExecLoop(ctx, cfg)
 	if err != nil {
@@ -92,6 +97,19 @@ func RunSessionExecLoop(ctx context.Context, st *store.Store, dbPath string, ses
 		return res, err
 	}
 	return res, nil
+}
+
+// registerSessionDelegate gives a run that offers agents its delegate tool, which hands the run's hook set and
+// its protected hook directories to every child.
+func registerSessionDelegate(st *store.Store, sess *store.Session, streamer provider.Streamer, cfg *ExecLoopConfig,
+	workdir string, profiles []agent.Profile, req SessionExecLoopRequest, protected []string) error {
+	if req.Agents == "" {
+		return nil
+	}
+	return cfg.Registry.Register(NewDelegateTool(DelegateToolConfig{
+		Store: st, Parent: sess, Streamer: streamer, Pool: cfg.Pool, Workdir: workdir, Profiles: profiles,
+		Compaction: req.Compaction, Hooks: cfg.Hooks, ProtectedDirs: protected,
+	}))
 }
 
 // projectRoot is where project profiles are found: --workdir when given,
@@ -131,6 +149,11 @@ func finishExecLoopState(ctx context.Context, st *store.Store, sess *store.Sessi
 			return fmt.Errorf("%w: %w", err, perr)
 		}
 		return fmt.Errorf("%w: loop budget exhausted", ErrBudgetExceeded)
+	case errors.Is(err, ErrHookStop):
+		if perr := pauseExecLoopRunFor(ctx, st, sess.ID, "hook_stop"); perr != nil {
+			return fmt.Errorf("%w: %w", err, perr)
+		}
+		return err
 	case errors.Is(err, context.Canceled), ctx.Err() != nil:
 		if _, cerr := CancelSession(context.WithoutCancel(ctx), st, sess.ID); cerr != nil {
 			return fmt.Errorf("%w: %w", ErrSessionCancelled, cerr)
@@ -144,12 +167,17 @@ func finishExecLoopState(ctx context.Context, st *store.Store, sess *store.Sessi
 // pauseExecLoopRun pauses the session after a budget stop so a later
 // `session run` explicitly resumes (CLI-AND-API-CONTRACT §3).
 func pauseExecLoopRun(ctx context.Context, st *store.Store, sessionID string) error {
+	return pauseExecLoopRunFor(ctx, st, sessionID, "budget_exhausted")
+}
+
+// pauseExecLoopRunFor pauses the session with reason in session.paused (budget_exhausted or hook_stop).
+func pauseExecLoopRunFor(ctx context.Context, st *store.Store, sessionID, reason string) error {
 	w, err := st.NewEventWriter(ctx, sessionID)
 	if err != nil {
 		return fmt.Errorf("loop pause writer: %w", err)
 	}
 	defer func() { _ = w.Close() }()
-	return w.Pause(ctx, store.PauseInfo{Reason: "budget_exhausted", NextSafeOp: "session run " + sessionID})
+	return w.Pause(ctx, store.PauseInfo{Reason: reason, NextSafeOp: "session run " + sessionID})
 }
 
 // completeExecLoopRun appends the terminal turn.end event and marks
@@ -225,4 +253,12 @@ func sessionMaxTurns(req SessionExecLoopRequest) int64 {
 		return execDefaultMaxTurns
 	}
 	return req.MaxTurns
+}
+
+// HooksProjectRoot is the directory the project hook file is found under for a
+// loop run: the request's ProjectRoot, where empty is the process current
+// directory. It is deliberately not projectRoot: that returns Workdir when given,
+// and ADR-012 resolves hooks against the project root, never the per-run workdir.
+func HooksProjectRoot(req SessionExecLoopRequest) string {
+	return req.ProjectRoot
 }
