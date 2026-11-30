@@ -35,10 +35,12 @@ type flags struct {
 	allow     []string
 	allowFile string
 	workdir   string
+	agents    string // --agents scope: user, project or both; empty offers no delegation
 	// session run
 	budget    int64
 	budgetSet bool // --budget was supplied explicitly
 	maxTokens int64
+	maxTurns  int64 // --max-turns tool-loop turn limit; 0 means the default
 }
 
 // cliConfig holds one parsed flowstate.json: session defaults that

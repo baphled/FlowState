@@ -21,6 +21,11 @@ var ErrExecLoopBudget = errors.New("app: execution loop budget exhausted")
 // ErrExecLoopFenced reports a fenced or foreign-held lease.
 var ErrExecLoopFenced = errors.New("app: execution loop lease fenced")
 
+// ErrMaxTurns reports a run that used all its turns while the model still asked
+// for tools (code max_turns, exit 5, HTTP 409). The run ends failed; the last
+// turn's tool results are recorded and the partial text stays in the result.
+var ErrMaxTurns = errors.New("max_turns")
+
 const execTurnBudgetFloor int64 = 1 // minimum sane reservation unit per turn
 
 // RunExecLoop runs the bounded provider-driven loop to a budget/fence/provider stop.
@@ -79,6 +84,7 @@ func runExecTurns(ctx context.Context, cfg *ExecLoopConfig, token int64) (*ExecL
 		res.Turns++
 		res.FinalContent = turn.Content
 		res.FinishReason = turn.FinishReason
+		res.recordUsage(turn.Usage)
 		if terr != nil {
 			return res, terr
 		}
@@ -92,8 +98,44 @@ func runExecTurns(ctx context.Context, cfg *ExecLoopConfig, token int64) (*ExecL
 			return res, rerr
 		}
 		history = append(history, results...)
+		if res.Turns >= cfg.MaxTurns {
+			// The model still wants to continue and the limit is reached. A
+			// cancel during this turn's calls is a cancellation, not a
+			// success; otherwise the run fails, after the last turn's
+			// results are recorded.
+			if ctx.Err() != nil {
+				return res, ctx.Err()
+			}
+			return res, failExecLimit(ctx, cfg, res.Turns)
+		}
 	}
 	return res, nil
+}
+
+// failExecMaxTurns records the terminal max_turns failure: the provider.error
+// event, carrying reason max_turns and terminal true, is appended before the
+// session is marked failed, as failExecTurn does, so a failed append leaves the
+// status untouched. The result wraps ErrMaxTurns and any persistence failure.
+func failExecMaxTurns(ctx context.Context, w EventWriter, st SessionRepo, sessionID string, turns int64) error {
+	cause := fmt.Errorf("%w: the model still requested tools after %d turns", ErrMaxTurns, turns)
+	payload := map[string]any{"error": cause.Error(), "reason": CodeMaxTurns, "terminal": true}
+	if _, aerr := w.Append(ctx, session.ActorEngine, TypeProviderError, payload); aerr != nil {
+		return fmt.Errorf("%w: record max turns: %w", cause, aerr)
+	}
+	if uerr := st.UpdateSessionStatus(ctx, sessionID, "failed"); uerr != nil {
+		return fmt.Errorf("%w: mark session failed: %w", cause, uerr)
+	}
+	return cause
+}
+
+// failExecLimit opens a writer and fails the run at its turn limit.
+func failExecLimit(ctx context.Context, cfg *ExecLoopConfig, turns int64) error {
+	w, err := cfg.Store.NewEventWriter(ctx, cfg.Session.ID)
+	if err != nil {
+		return fmt.Errorf("%w: record max turns: %w", ErrMaxTurns, err)
+	}
+	defer func() { _ = w.Close() }()
+	return failExecMaxTurns(ctx, w, cfg.Store, cfg.Session.ID, turns)
 }
 func reserveExecBudget(ctx context.Context, cfg *ExecLoopConfig) (stop bool, err error) {
 	if cfg.Pool == nil || cfg.TurnBudget <= 0 || cfg.Pool.Reserve(cfg.TurnBudget) == cfg.TurnBudget {
@@ -134,6 +176,7 @@ func runExecTurn(ctx context.Context, cfg ExecLoopConfig, definitions []provider
 			turn.Calls = append(turn.Calls, *ev.ToolCall)
 		case ev.Kind == provider.StreamEventFinish:
 			turn.FinishReason = ev.FinishReason
+			turn.Usage = ev.Usage
 		case ev.Kind == provider.StreamEventText || ev.Kind == "":
 			if _, aerr := w.Append(ctx, session.ActorEngine, "assistant.delta", map[string]any{"delta": ev.Content}); aerr != nil {
 				return execTurn{}, aerr
@@ -141,7 +184,7 @@ func runExecTurn(ctx context.Context, cfg ExecLoopConfig, definitions []provider
 			turn.Content += ev.Content
 		}
 	}
-	if _, aerr := w.Append(ctx, session.ActorEngine, "assistant.message", map[string]any{"content": turn.Content}); aerr != nil {
+	if _, aerr := w.Append(ctx, session.ActorEngine, "assistant.message", assistantMessagePayload(turn.Content, turn.Usage)); aerr != nil {
 		return execTurn{}, aerr
 	}
 	return turn, nil
@@ -169,18 +212,25 @@ func executeCalls(ctx context.Context, cfg ExecLoopConfig, calls []provider.Tool
 	results := make([]provider.Message, 0, len(calls))
 	allowed := allowSet(cfg.Allowlist)
 	for _, call := range calls {
-		w, werr := cfg.Store.NewEventWriter(ctx, cfg.Session.ID)
-		if werr != nil {
-			return nil, werr
-		}
-		var serr error
-		results, serr = runCall(ctx, cfg, w, call, allowed, results)
-		_ = w.Close()
-		if serr != nil {
-			return nil, serr
+		var err error
+		if results, err = executeCall(ctx, cfg, call, allowed, results); err != nil {
+			return nil, err
 		}
 	}
 	return results, nil
+}
+
+// executeCall runs one call under its own per-call writer, closed by defer so a
+// panic through a delegating tool releases it before the panicking child's
+// settlement, which needs a writer on the same session.
+func executeCall(ctx context.Context, cfg ExecLoopConfig, call provider.ToolCall, allowed map[string]bool,
+	results []provider.Message) ([]provider.Message, error) {
+	w, err := cfg.Store.NewEventWriter(ctx, cfg.Session.ID)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = w.Close() }()
+	return runCall(ctx, cfg, w, call, allowed, results)
 }
 
 func appendResult(ctx context.Context, loop *tool.Loop, call provider.ToolCall, results []provider.Message) ([]provider.Message, error) { // appends one call outcome; persistence failures terminate the run
@@ -219,30 +269,7 @@ func replayInto(ctx context.Context, st *store.Store, sessionID string, history 
 	if rerr != nil {
 		return rerr
 	}
-	persisted := answeredResultIDs(events) // two-pass replay invariants: see below
-	for _, e := range events {
-		switch e.Type {
-		case session.TypeTurnStart:
-			*history = append(*history, provider.Message{Role: "user", Content: payloadFieldText(e.PayloadJSON, "task")})
-		case tool.TypeToolCall:
-			if id := payloadFieldText(e.PayloadJSON, "tool_call_id"); id == "" || !persisted[id] {
-				continue // uncorrelated or dangling call: skip, never orphan
-			}
-			*history = append(*history, provider.Message{Role: "assistant", ToolCalls: []provider.ToolCall{{
-				ID:        payloadFieldText(e.PayloadJSON, "tool_call_id"),
-				Name:      payloadFieldText(e.PayloadJSON, "tool"),
-				Arguments: json.RawMessage(payloadFieldRaw(e.PayloadJSON, "args")),
-			}}})
-		case tool.TypeToolResult:
-			if id := payloadFieldText(e.PayloadJSON, "tool_call_id"); id != "" {
-				res := payloadFieldRaw(e.PayloadJSON, "result")
-				if res == "null" {
-					res = payloadFieldRaw(e.PayloadJSON, "error")
-				}
-				*history = append(*history, provider.Message{Role: "tool", ToolCallID: id, Content: res})
-			} // empty id = result-only denial: skip, never orphan
-		}
-	}
+	*history = append(*history, rebuildHistory(events)...)
 	return nil
 }
 
@@ -292,6 +319,7 @@ func payloadFieldRaw(payloadJSON, field string) string {
 
 // runCall invokes one call via the plain writer (denied) or the correlated adapter (allowlisted).
 func runCall(ctx context.Context, cfg ExecLoopConfig, w tool.EventSink, call provider.ToolCall, allowed map[string]bool, results []provider.Message) ([]provider.Message, error) {
+	ctx = withParentEvents(ctx, w) // the one writer the loop holds, for tools that record their own events
 	loop, lerr := func() (*tool.Loop, error) {
 		if !allowed[call.Name] {
 			return tool.NewLoop(cfg.Registry, w, cfg.Allowlist)

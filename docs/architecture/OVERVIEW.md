@@ -17,7 +17,7 @@ lifecycle; transports and concrete storage remain outside that boundary.
 | `internal/app` | Compose collaborators and application use cases, including the turn and tool loops |
 | `internal/session` | Lifecycle, identity and ordering policy |
 | `internal/server` | HTTP transport adapter — ratified ahead of implementation (ADR-007); owns the `net/http` surface cmd is banned from |
-| `internal/agent` | Agent profiles: pure, filesystem-only loading and validation (the application layer supplies the tool catalog) |
+| `internal/agent` | Agent profiles: pure, filesystem-only loading and validation (the application layer supplies the tool catalog); a `delegates` allowlist names the profiles a delegating profile may spawn |
 | `internal/provider`, `internal/tool` | Replaceable ports and domain-facing values |
 | Provider/auth/storage adapters | Implement external effects through those ports |
 
@@ -36,7 +36,8 @@ settling the session's budget reservation fails, the answer is still 500 but wit
 `reservation_unsettled` and a structured `session` field `{"id","status":"cancelled"}`, so a client can tell it
 from "nothing happened"; the CLI prints the cancelled state before the error, whose code stays `internal` and
 whose exit stays 1),
-and `GET /sessions/{id}/doctor` reusing the CLI `session-doctor` output shape,
+and `GET /sessions/{id}/doctor` reusing the CLI `session-doctor` output shape (which includes the provider token
+usage the loop recorded on each `assistant.message`, `null` when no turn reported it),
 wired through narrow `server.Ports`; no store
 type crosses into transport and `cmd` only builds the closures and listener.
 S3 adds the budget and steering resources: `GET /sessions/{id}/budget`
@@ -86,11 +87,14 @@ before events, terminal status frame, per-write deadline reset 15s ahead of the
 global 30s `WriteTimeout`). `POST /sessions/{id}/run` runs one
 synchronous turn behind the `session run` preamble and answers the projected
 event log; `{"budget","max_tokens"}` mirrors the CLI flags, provider failures
-(errors wrapping `app.ErrProvider`, named once in the message) 502 `provider_error`, budget stops 409, any
+(errors wrapping `app.ErrProvider`, named once in the message) 502 `provider_error`, budget stops and a
+`max_turns` failure (the turn limit reached while still requesting tools, exit 5 on the CLI) 409, any
 other failure keeps its own class (a storage error while recording the turn is 500 `internal`, and `session
 run` exits 1), and the route's deadline extends 10 minutes; a client disconnect or shutdown mid-run cancels
 the session, as
-a signal does for the CLI.
+a signal does for the CLI. The run body also takes `max_turns` (1 to 1000, absent means the default of 25), the
+same tool-loop turn limit as `session run --max-turns`; a negative or larger value is 400 `usage`, and a run that
+reaches the limit while still asking for tools is 409 `max_turns`.
 `POST /sessions` creates via the `session new` composition (a write, so it is
 detached from cancellation): body fields override serve config, secret-looking
 keys are 400 `usage` (client input, unlike the config's `config_invalid`).
@@ -289,6 +293,18 @@ budget is never carried over. Non-paused runnable sessions rerun unchanged with 
 reject run as `session_terminal` (exit 6). A resume append failure blocks turn
 execution and surfaces the persisted failure; the session stays paused and
 unacknowledged. Use the app Ginkgo command above for local verification.
+
+`session run <id> --agents user|project|both` loads agent profiles and registers the `delegate` tool in the run's
+registry (`app.NewDelegateTool`); `delegate` must be allowlisted and the two must agree, or the run is a usage error
+(exit 2). The execution loop passes the per-call event writer it already holds to the tool through the invocation
+context, so the `delegation.started` and `delegation.completed` events are appended by that one writer between the
+call and its result. `delegate {resume: <child id>}` continues an interrupted child (ADR-009 D8), and crash recovery
+answers a parent's dangling `delegate` call from the `delegation.started` events. A failed, cancelled or partial child
+is returned to the parent model as an `error:` tool result; the parent run does not
+fail, and a cancelled parent still ends cancelled. A child whose profile lists `delegate` may itself delegate, to a
+depth of 2 (root, child, grandchild), inside its own grant and under one cap of 8 running descendants (ADR-009 D14).
+It may spawn only the profiles its own `delegates` names, and none when it lists `delegate` with no `delegates`.
+The HTTP run has no `--agents` yet.
 
 ## Session config composition
 

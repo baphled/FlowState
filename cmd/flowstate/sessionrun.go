@@ -138,6 +138,15 @@ func selfTestTranscript(ctx context.Context, fl *flags, id string) ([]byte, erro
 	return body, nil
 }
 
+// recoveryFailure classifies a crash-recovery error: a corrupt log keeps its
+// replay_mismatch class (exit 7), any other failure is config_invalid.
+func recoveryFailure(err error) error {
+	if app.ErrorCode(err) == app.CodeReplayMismatch {
+		return err
+	}
+	return fmt.Errorf("%w: crash recovery: %v", app.ErrConfigInvalid, err)
+}
+
 // cmdRun implements `flowstate session run <id>` (or, with --task,
 // a gated live self-test): runs one bounded provider turn, explicitly
 // resuming a paused session first, projects the persisted events as
@@ -147,9 +156,11 @@ func selfTestTranscript(ctx context.Context, fl *flags, id string) ([]byte, erro
 // unclassified failure, which reports code `internal`; 2 usage; 3
 // provider error; 4 config_invalid (live gates closed in task mode,
 // or the database, crash recovery or the steering drain failed); 5
-// budget stop; 6 already terminal; 7 replay_mismatch (corrupt replay
-// found during the turn); 130 cancelled by SIGINT, SIGTERM or SIGHUP
-// (reason sigint, sigterm or sighup). Exit 8 (receipt_invalid) is not
+// budget stop, or max_turns (the turn limit reached while still
+// requesting tools, which fails the run); 6 already terminal; 7
+// replay_mismatch (corrupt replay found during the turn); 130 cancelled
+// by SIGINT, SIGTERM or SIGHUP (reason sigint, sigterm or sighup). Exit
+// 8 (receipt_invalid) is not
 // reachable from here: it belongs to `swarm run` and `receipt
 // validate`.
 func cmdRun(ctx context.Context, st *app.Store, id string, fl *flags, stdout, stderr *os.File) int {
@@ -174,11 +185,10 @@ func cmdRun(ctx context.Context, st *app.Store, id string, fl *flags, stdout, st
 	// Crash-recovery: detect an active session whose last turn was left
 	// incomplete (process died mid-turn) and append session.interrupted
 	// before proceeding, so the event log records the gap.
-	if crashed, derr := app.DetectCrashedSession(ctx, st, id); derr == nil && crashed {
-		if rerr := app.RecoverCrashedSession(ctx, st, id); rerr != nil {
-			writeError(stderr, fmt.Errorf("%w: crash recovery: %v", app.ErrConfigInvalid, rerr))
-			return exitConfigInvalid
-		}
+	if rerr := app.RecoverCrashedSession(ctx, st, id); rerr != nil {
+		cerr := recoveryFailure(rerr)
+		writeError(stderr, cerr)
+		return exitCodeFor(cerr)
 	}
 	if code, done := resumePausedRun(ctx, st, sess, stderr); done {
 		return code
@@ -318,7 +328,7 @@ func providerFailure(err error) error {
 }
 
 // finishRun maps the turn outcome onto its exit code: SIGINT, SIGTERM
-// or SIGHUP cancellation exits 130, budget stops 5, tool-surface
+// or SIGHUP cancellation exits 130, budget stops and max_turns 5, tool-surface
 // usage failures 2, and only errors that satisfy errors.Is(err,
 // app.ErrProvider) exit 3. Any other error (a storage failure while
 // recording the turn, a lease fence) keeps its own classification
@@ -395,8 +405,10 @@ func runTurnOrLoop(ctx context.Context, st *app.Store, sess *app.Session, s app.
 		Allow:            allow,
 		AllowFile:        fl.allowFile,
 		Workdir:          fl.workdir,
+		Agents:           fl.agents,
 		Budget:           fl.budget,
 		MaxTokens:        fl.maxTokens,
+		MaxTurns:         fl.maxTurns,
 		RequireAllowlist: true,
 	})
 	return toTurnResult(sess, loopRes), err
@@ -411,9 +423,9 @@ func allowlistFlagged(fl *flags) bool {
 
 // hasToolSurface reports whether the invocation activates the tool
 // execution loop: an explicit tool-surface flag (--allow, --allow-file,
-// --workdir) or a config-derived allowlist.
+// --workdir, --agents, --max-turns) or a config-derived allowlist.
 func hasToolSurface(fl *flags) bool {
-	return allowlistFlagged(fl) || fl.workdir != "" || len(fl.config.ToolAllowlist) > 0
+	return allowlistFlagged(fl) || fl.workdir != "" || fl.agents != "" || fl.maxTurns > 0 || len(fl.config.ToolAllowlist) > 0
 }
 
 // toTurnResult projects a loop result onto the shared turn result

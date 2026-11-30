@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -19,6 +20,7 @@ import (
 	"github.com/baphled/flowstate/internal/app"
 	"github.com/baphled/flowstate/internal/provider"
 	"github.com/baphled/flowstate/internal/provider/zai"
+	"github.com/baphled/flowstate/internal/store"
 )
 
 // serveBoot boots `flowstate serve` on a fresh temp database seeded by
@@ -248,6 +250,40 @@ var _ = Describe("Serve creation wiring", func() {
 	})
 })
 
+var _ = Describe("Serve run crash recovery", func() {
+	// bootCrashSession boots serve on a database holding one seeded session.
+	bootCrashSession := func(seed func(w *store.EventWriter), tamper bool) (string, string, string, func() int) {
+		db := filepath.Join(GinkgoT().TempDir(), "serve.db")
+		id := seedCrashSession(db, seed)
+		if tamper {
+			tamperFirstEvent(db, id)
+		}
+		base, stop := serveBootAt(db, nil)
+		return base, id, db, stop
+	}
+
+	// The HTTP table has no replay_mismatch status, so a corrupt log answers
+	// internal (500) as it did before crash recovery; it must not be relabelled
+	// config_invalid in the message.
+	It("does not relabel a corrupt log as config_invalid", func() {
+		base, id, _, stop := bootCrashSession(func(*store.EventWriter) {}, true)
+		defer func() { mustExit(stop()) }()
+		var ec map[string]any
+		serveJSON(serveReq(http.MethodPost, base+"/sessions/"+id+"/run", ""), &ec)
+		Expect(ec["message"]).NotTo(ContainSubstring("config_invalid"))
+	})
+
+	It("answers a delegate call left unanswered with no dangling turn before the first request", func() {
+		withFakeZai(fakeZaiServer(`{"choices":[{"delta":{"content":"ok"}}]}`))
+		base, id, db, stop := bootCrashSession(unansweredDelegateLog, false)
+		defer func() { mustExit(stop()) }()
+		if res := serveReq(http.MethodPost, base+"/sessions/"+id+"/run", ""); res.StatusCode != http.StatusOK {
+			panic("serve run failed: " + res.Status)
+		}
+		Expect(loggedTypesBeforeFirst(db, id, "assistant.delta")).To(ContainElement("tool.result"))
+	})
+})
+
 var _ = Describe("Serve run failure classification", func() {
 	// post boots serve on a session of the named provider, lets setup
 	// adjust the environment (db is the served database), and returns
@@ -400,5 +436,51 @@ var _ = Describe("Serve run cancellation reason", func() {
 		mustExit(stop())
 		<-finished
 		Expect(cancelledReason(db, id)).To(Equal("shutdown"))
+	})
+})
+
+var _ = Describe("Serve run max_turns", func() {
+	// postRun boots serve with an echo allowlist and a model asking for the
+	// tool on its first toolTurns turns, then posts body to the run route.
+	postRun := func(toolTurns int32, body string) (int, string) {
+		cfg := filepath.Join(GinkgoT().TempDir(), "flowstate.json")
+		must(os.WriteFile(cfg, []byte(`{"tool_allowlist":["echo"]}`), 0o600))
+		var id string
+		db := filepath.Join(GinkgoT().TempDir(), "serve.db")
+		base, stop := serveBootAt(db, func(st *app.Store) {
+			sess, err := app.CreateSession(context.Background(), st, "z.ai", "glm-5.3", app.DefaultHarness, "3f7a", "greet")
+			must(err)
+			id = sess.ID
+		}, "--config", cfg)
+		defer func() { mustExit(stop()) }()
+		var requests atomic.Int32
+		withFakeZai(toolThenAnswerServer(toolTurns, &requests))
+		res := serveReq(http.MethodPost, base+"/sessions/"+id+"/run", body)
+		var doc map[string]any
+		data, err := io.ReadAll(res.Body)
+		must(err)
+		_ = json.Unmarshal(data, &doc)
+		code, _ := doc["code"].(string)
+		return res.StatusCode, code
+	}
+
+	It("stops a run at the body max_turns with 409", func() {
+		status, _ := postRun(5, `{"max_turns":3}`)
+		Expect(status).To(Equal(http.StatusConflict))
+	})
+
+	It("reports max_turns as the code of that stop", func() {
+		_, code := postRun(5, `{"max_turns":3}`)
+		Expect(code).To(Equal("max_turns"))
+	})
+
+	It("lets a run answering on turn 3 complete under max_turns 3", func() {
+		status, _ := postRun(2, `{"max_turns":3}`)
+		Expect(status).To(Equal(http.StatusOK))
+	})
+
+	It("uses the default of 25 turns when the body omits max_turns", func() {
+		status, _ := postRun(24, `{"budget":0}`)
+		Expect(status).To(Equal(http.StatusOK))
 	})
 })

@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -1291,4 +1292,266 @@ var _ = Describe("Session run --workdir and the config allowlist", func() {
 			It("does not complete the session", func() { Expect(sessionStatusViaList(id)).NotTo(Equal("completed")) })
 		})
 	}
+})
+
+var _ = Describe("Session run --agents", func() {
+	var userAgents string
+
+	putProfile := func(dir, name string) {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			panic(err)
+		}
+		text := "---\nname: " + name + "\ndescription: d\ntools: [fs.read]\n---\nYou review.\n"
+		if err := os.WriteFile(filepath.Join(dir, name+".md"), []byte(text), 0o600); err != nil {
+			panic(err)
+		}
+	}
+
+	BeforeEach(func() {
+		config := GinkgoT().TempDir()
+		for _, env := range []string{"XDG_CONFIG_HOME", "HOME", "APPDATA"} {
+			GinkgoT().Setenv(env, config)
+		}
+		base, err := os.UserConfigDir()
+		if err != nil {
+			panic(err)
+		}
+		userAgents = filepath.Join(base, "flowstate", "agents")
+		withFakeZai(fakeZaiServer(`{"choices":[{"delta":{"content":"done"},"finish_reason":"stop"}]}`))
+	})
+
+	DescribeTable("exits 2 for a scope and an allowlist that disagree",
+		func(flags ...string) {
+			Expect(runCLILoop(newLoopSession(), flags...).exit).To(Equal(2))
+		},
+		Entry("delegate allowlisted without --agents", "--allow", "delegate"),
+		Entry("--agents without delegate allowlisted", "--agents", "user", "--allow", "echo"),
+		Entry("--agents with no allowlist", "--agents", "user"),
+		Entry("an invalid scope", "--agents", "bogus", "--allow", "delegate"),
+		Entry("an empty scope", "--agents=", "--allow", "delegate"),
+	)
+
+	It("names the missing allowlist entry on stderr", func() {
+		run := runCLILoop(newLoopSession(), "--agents", "user", "--allow", "echo")
+		Expect(run.stderr).To(ContainSubstring("--agents loads profiles but delegate is not allowlisted"))
+	})
+
+	It("names the missing flag on stderr", func() {
+		Expect(runCLILoop(newLoopSession(), "--allow", "delegate").stderr).To(ContainSubstring("delegate needs --agents"))
+	})
+
+	It("exits 4 before anything runs when both directories hold the same profile", func() {
+		workdir := GinkgoT().TempDir()
+		putProfile(userAgents, "dup")
+		putProfile(filepath.Join(workdir, ".flowstate", "agents"), "dup")
+		run := runCLILoop(newLoopSession(), "--agents", "both", "--allow", "delegate", "--workdir", workdir)
+		Expect(run.exit).To(Equal(4))
+	})
+
+	It("leaves the session untouched after that conflict", func() {
+		workdir := GinkgoT().TempDir()
+		putProfile(userAgents, "dup")
+		putProfile(filepath.Join(workdir, ".flowstate", "agents"), "dup")
+		id := newLoopSession()
+		_ = runCLILoop(id, "--agents", "both", "--allow", "delegate", "--workdir", workdir)
+		Expect(sessionStatusViaList(id)).To(Equal("active"))
+	})
+
+	It("runs with a loaded profile and delegate allowlisted", func() {
+		putProfile(userAgents, "reviewer")
+		run := runCLILoop(newLoopSession(), "--agents", "user", "--allow", "delegate", "--workdir", GinkgoT().TempDir())
+		Expect(run.exit).To(Equal(0))
+	})
+	It("delegates without --workdir: the log has the call, the receipt and the result", func() {
+		putProfile(userAgents, "reviewer")
+		var requests atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			chunk := `{"choices":[{"delta":{"content":"done"},"finish_reason":"stop"}]}`
+			if requests.Add(1) == 1 {
+				chunk = `{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call-1","type":"function","function":` +
+					`{"name":"delegate","arguments":"{\"agent\":\"reviewer\",\"task\":\"look\"}"}}]},"finish_reason":"tool_calls"}]}`
+			}
+			_, _ = w.Write([]byte("data: " + chunk + "\n\ndata: [DONE]\n\n"))
+		}))
+		DeferCleanup(srv.Close)
+		withFakeZai(srv)
+		run := runCLILoop(newLoopSession(), "--agents", "user", "--allow", "delegate")
+		Expect(stdoutEventTypes(run.stdout)).To(ContainElements("tool.call", "delegation.completed", "tool.result"))
+	})
+
+	It("finds a project profile under --workdir", func() {
+		workdir := GinkgoT().TempDir()
+		putProfile(filepath.Join(workdir, ".flowstate", "agents"), "reviewer")
+		var seen string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			body, _ := io.ReadAll(r.Body)
+			seen = string(body)
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write([]byte(`data: {"choices":[{"delta":{"content":"done"},"finish_reason":"stop"}]}` + "\n\ndata: [DONE]\n\n"))
+		}))
+		DeferCleanup(srv.Close)
+		withFakeZai(srv)
+		_ = runCLILoop(newLoopSession(), "--agents", "project", "--allow", "delegate", "--workdir", workdir)
+		Expect(seen).To(ContainSubstring("- reviewer: d"))
+	})
+})
+
+// toolThenAnswerServer serves a tool call on its first toolTurns requests
+// and a final answer on every later one, counting requests.
+func toolThenAnswerServer(toolTurns int32, requests *atomic.Int32) *httptest.Server {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		fl := w.(http.Flusher)
+		chunks := []string{`{"choices":[{"delta":{"content":"done"},"finish_reason":"stop"}]}`}
+		if n := requests.Add(1); n <= toolTurns {
+			chunks = []string{
+				fmt.Sprintf(`{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call-%d","type":"function","function":{"name":"echo","arguments":"{}"}}]}}]}`, n),
+				`{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}`,
+			}
+		}
+		for _, c := range chunks {
+			_, _ = w.Write([]byte("data: " + c + "\n\n"))
+			fl.Flush()
+		}
+		_, _ = w.Write([]byte("data: [DONE]\n\n"))
+		fl.Flush()
+	}))
+	DeferCleanup(srv.Close)
+	return srv
+}
+
+var _ = Describe("Session run --max-turns", func() {
+	var requests atomic.Int32
+
+	// runWithTools runs a loop over echo that asks for the tool on its
+	// first toolTurns turns, with the given extra flags.
+	runWithTools := func(toolTurns int32, extra ...string) result {
+		requests.Store(0)
+		withFakeZai(toolThenAnswerServer(toolTurns, &requests))
+		return runCLILoop(newLoopSession(), append([]string{"--allow", "echo"}, extra...)...)
+	}
+
+	DescribeTable("refuses a turn limit that is not 1 to 1000 with the usage exit",
+		func(value string) {
+			Expect(runWithTools(0, "--max-turns", value).exit).To(Equal(2))
+		},
+		Entry("zero", "0"),
+		Entry("negative", "-1"),
+		Entry("not a number", "abc"),
+		Entry("above the bound", "1001"),
+	)
+
+	It("accepts the bound of 1000", func() {
+		Expect(runWithTools(0, "--max-turns", "1000").exit).To(Equal(0))
+	})
+
+	It("refuses --max-turns without a tool loop with the usage exit", func() {
+		withFakeZai(fakeZaiServer(`{"choices":[{"delta":{"content":"hi"},"finish_reason":"stop"}]}`))
+		Expect(runCLILoop(newLoopSession(), "--max-turns", "3").exit).To(Equal(2))
+	})
+
+	It("completes a run that answers on turn 3 under --max-turns 3", func() {
+		Expect(runWithTools(2, "--max-turns", "3").exit).To(Equal(0))
+	})
+
+	It("exits 5 for a run still asking for tools at --max-turns 2", func() {
+		Expect(runWithTools(2, "--max-turns", "2").exit).To(Equal(5))
+	})
+
+	It("reports max_turns for a run still asking for tools at --max-turns 2", func() {
+		Expect(stderrCode(runWithTools(2, "--max-turns", "2").stderr)).To(Equal("max_turns"))
+	})
+
+	It("stops after exactly 2 provider turns under --max-turns 2", func() {
+		runWithTools(5, "--max-turns", "2")
+		Expect(requests.Load()).To(Equal(int32(2)))
+	})
+
+	It("completes a run that answers on turn 25 by default", func() {
+		Expect(runWithTools(24).exit).To(Equal(0))
+	})
+
+	It("exits 5 for a run still asking for tools at turn 25 by default", func() {
+		Expect(runWithTools(25).exit).To(Equal(5))
+	})
+})
+
+// seedCrashSession creates an active z.ai session in the database at db and
+// lets seed append events to it through the store's writer.
+func seedCrashSession(db string, seed func(w *store.EventWriter)) string {
+	ctx := context.Background()
+	st, err := app.OpenStore(db)
+	must(err)
+	defer func() { must(st.Close()) }()
+	sess, err := app.CreateSession(ctx, st, "z.ai", "glm-5.3", app.DefaultHarness, "3f7a", "greet")
+	must(err)
+	w, err := st.NewEventWriter(ctx, sess.ID)
+	must(err)
+	defer w.Close()
+	seed(w)
+	return sess.ID
+}
+
+// tamperFirstEvent breaks the payload digest of the session's first event
+// through a second connection, as disk corruption would.
+func tamperFirstEvent(db, id string) {
+	conn, err := sql.Open("sqlite", db)
+	must(err)
+	defer func() { _ = conn.Close() }()
+	_, err = conn.Exec(`UPDATE events SET payload_json = payload_json || ' ' WHERE session_id = ? AND seq = 0`, id)
+	must(err)
+}
+
+// loggedTypesBeforeFirst replays the session's log and returns the event types
+// up to, not including, the first one of type stop.
+func loggedTypesBeforeFirst(db, id, stop string) []string {
+	st, err := app.OpenStore(db)
+	must(err)
+	defer func() { must(st.Close()) }()
+	events, err := st.Replay(context.Background(), id)
+	must(err)
+	types := []string{}
+	for _, e := range events {
+		if e.Type == stop {
+			break
+		}
+		types = append(types, e.Type)
+	}
+	return types
+}
+
+// unansweredDelegateLog appends a delegate call that no result follows and a
+// session.interrupted after it, so no turn.start is left dangling.
+func unansweredDelegateLog(w *store.EventWriter) {
+	ctx := context.Background()
+	_, err := w.Append(ctx, "tool:delegate", "tool.call", map[string]any{
+		"tool": "delegate", "tool_call_id": "d1", "args": map[string]any{}})
+	must(err)
+	_, err = w.Append(ctx, "engine", "session.interrupted", map[string]any{"reason": "process_lost"})
+	must(err)
+}
+
+var _ = Describe("Session run crash recovery", func() {
+	Context("a corrupt log on an active session", func() {
+		var run result
+		BeforeEach(func() {
+			id := seedCrashSession(dbFor(), func(*store.EventWriter) {})
+			tamperFirstEvent(dbFor(), id)
+			run = runCLIRun(id)
+		})
+		It("exits with the replay mismatch status", func() { Expect(run.exit).To(Equal(7)) })
+		It("reports replay_mismatch", func() { Expect(stderrCode(run.stderr)).To(Equal("replay_mismatch")) })
+	})
+
+	Context("a delegate call left unanswered with no dangling turn", func() {
+		It("answers the call before the first provider request", func() {
+			withFakeZai(fakeZaiServer(`{"choices":[{"delta":{"content":"ok"}}]}`))
+			id := seedCrashSession(dbFor(), unansweredDelegateLog)
+			if run := runCLIRun(id); run.exit != 0 {
+				panic("session run failed")
+			}
+			Expect(loggedTypesBeforeFirst(dbFor(), id, "assistant.delta")).To(ContainElement("tool.result"))
+		})
+	})
 })

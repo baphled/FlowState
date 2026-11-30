@@ -276,6 +276,60 @@
       }
     }
   },
+  "swarm-run-execute": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": ["manifest", "run_id", "status", "reason", "coordinator_session", "children", "gates", "packets"],
+    "properties": {
+      "manifest": { "type": "string" },
+      "run_id": { "type": "string" },
+      "status": { "enum": ["accepted", "not_accepted", "gate_failed", "failed", "cancelled"] },
+      "reason": { "type": "string" },
+      "coordinator_session": { "type": "string" },
+      "children": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["id", "profile", "packet", "status", "turns"],
+          "properties": {
+            "id": { "type": "string" },
+            "profile": { "type": "string" },
+            "packet": { "type": "string" },
+            "status": { "type": "string" },
+            "turns": { "type": "integer", "minimum": 0 }
+          }
+        }
+      },
+      "gates": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["name", "passed", "interrupted"],
+          "properties": {
+            "name": { "type": "string" },
+            "passed": { "type": "boolean" },
+            "interrupted": { "type": "boolean" }
+          }
+        }
+      },
+      "packets": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["id", "admitted", "reason", "evidence"],
+          "properties": {
+            "id": { "type": "string" },
+            "admitted": { "type": "boolean" },
+            "reason": { "type": "string" },
+            "evidence": { "type": "string" }
+          }
+        }
+      }
+    }
+  },
   "swarm-run": {
     "type": "object",
     "additionalProperties": false,
@@ -332,11 +386,12 @@
     "items": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["name", "description", "tools", "model", "max_turns", "source", "path", "sha256"],
+      "required": ["name", "description", "tools", "delegates", "model", "max_turns", "source", "path", "sha256"],
       "properties": {
         "name": { "type": "string" },
         "description": { "type": "string" },
         "tools": { "type": "array", "items": { "type": "string" } },
+        "delegates": { "type": "array", "items": { "type": "string" } },
         "model": { "type": "string" },
         "max_turns": { "type": "integer" },
         "source": { "type": "string", "enum": ["user", "project"] },
@@ -403,7 +458,8 @@
       "pending_messages",
       "reserved",
       "budget_pool",
-      "available"
+      "available",
+      "usage"
     ],
     "properties": {
       "session_id": {
@@ -441,6 +497,28 @@
       },
       "truncated": {
         "type": "boolean"
+      },
+      "usage": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "input_tokens",
+          "output_tokens",
+          "cache_read_tokens",
+          "cache_write_tokens",
+          "turns_reported",
+          "turns_total",
+          "last_context_tokens"
+        ],
+        "properties": {
+          "input_tokens": { "type": ["integer", "null"], "minimum": 0 },
+          "output_tokens": { "type": ["integer", "null"], "minimum": 0 },
+          "cache_read_tokens": { "type": ["integer", "null"], "minimum": 0 },
+          "cache_write_tokens": { "type": ["integer", "null"], "minimum": 0 },
+          "turns_reported": { "type": "integer", "minimum": 0 },
+          "turns_total": { "type": "integer", "minimum": 0 },
+          "last_context_tokens": { "type": ["integer", "null"], "minimum": 0 }
+        }
       }
     }
   }

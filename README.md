@@ -21,18 +21,22 @@ govern how it is changed. There is no TUI yet: the command line and the HTTP API
   pauses the session instead of failing it.
 - **Delegation.** Child sessions with a parent, a depth limit, and steering messages from a parent to its children
   (a message is accepted only from an ancestor).
-- **Swarm manifests.** Validate a manifest, and run one: it creates a child session per packet in dependency order,
-  reserves budget, admits packets, runs the gates and records the outcome. A cancelled run cancels its unfinished
-  children.
+- **Swarm manifests.** Validate a manifest, and run one. The receipts-only run creates a child session per packet in
+  dependency order, reserves budget, admits packets, runs the gates and records the outcome. With `--execute`, a
+  coordinator agent delegates the packets to role profiles and the engine runs the gates itself (see
+  [Running a swarm](#running-a-swarm)). A cancelled run cancels its unfinished children.
 - **Recovery and diagnosis.** A crashed run is detected from its log, and the next `session run` (or the server's
   run endpoint) recovers it automatically. `session doctor` reports
-  whether a session crashed, its pending messages and budget, the last finish reason and whether an answer was
-  truncated; `session replay` re-verifies the log.
+  whether a session crashed, its pending messages and budget, the last finish reason, whether an answer was
+  truncated and the provider token usage the loop recorded (`usage`: input, output and cache tokens, `turns_reported`
+  against `turns_total`, and the context size of the last reporting turn; the totals are `null` when no turn
+  reported usage, as for the subscription route and for older logs; the totals are a lower bound on spend, a child's
+  usage is not in its parent's, and the context figure can be stale); `session replay` re-verifies the log.
 - **HTTP API.** `flowstate serve` exposes the same operations, with server-sent events for a live log.
 
-**Not built yet:** a swarm run does not yet execute provider turns for its children (it creates, budgets and gates
-them; each child is then driven by an ordinary `session run`). Agent definition files, skills, hooks, MCP, context
-compaction, provider failover and a frontend are also outstanding. Nothing here is claimed to be production ready;
+**Not built yet:** the receipts-only `swarm run` does not execute provider turns for its children (it creates,
+budgets and gates them; `swarm run --execute` is the path that runs them). Skills, hooks, MCP, context compaction,
+provider failover and a frontend are also outstanding. Nothing here is claimed to be production ready;
 see [the architecture overview](docs/architecture/OVERVIEW.md) for the exact current behaviour.
 
 ## Quick start
@@ -48,7 +52,7 @@ flowstate session new --provider z.ai --model glm-4.5-flash --task "Say hello in
 flowstate session run <id>     # prints the session's events as JSON lines
 flowstate session events <id>  # the log again; add --follow to tail it
 flowstate session replay <id>  # re-verifies the log's hash chain
-flowstate session doctor <id>  # crash state, pending messages, budget, finish reason, truncation
+flowstate session doctor <id>  # crash state, messages, budget, finish reason, truncation, usage
 ```
 
 By default everything is stored in `./flowstate.db`; pass `--db <path>` to any subcommand to use another file.
@@ -71,7 +75,7 @@ flowstate session new --provider anthropic --model haiku --task "Say hello"
 | Command | Purpose |
 | --- | --- |
 | `session new` | Create a session: `--provider`, `--model`, `--task <text\|@file>`, `--parent`, `--reserve` |
-| `session run <id>` | One turn or tool loop: `--budget`, `--max-tokens`, `--allow`, `--allow-file`, `--workdir` |
+| `session run <id>` | One turn or tool loop: `--budget`, `--max-tokens`, `--max-turns`, `--allow`, `--allow-file`, `--workdir`, `--agents` |
 | `session list [--status <s>]` | List sessions |
 | `session events <id> [--follow]` | Print or follow the event log |
 | `session replay <id>` | Replay and verify the log |
@@ -82,6 +86,7 @@ flowstate session new --provider anthropic --model haiku --task "Say hello"
 | `session tool <id>` | Run one allowed tool directly |
 | `swarm validate <manifest>` | Validate a swarm manifest (YAML) |
 | `swarm run <manifest>` | Run one: requires `--parent <id>` and `--budget <n>` |
+| `swarm run <manifest> --execute` | Run one with a coordinator agent that delegates the packets; see [Running a swarm](#running-a-swarm) |
 | `receipt validate <file...>` | Validate acceptance receipts against their schema |
 | `store info` | Database facts; the file is not modified (WAL sidecars may appear): schema, journal mode, foreign keys |
 | `agents list` | List agent profiles as a JSON array: `--agents user\|project\|both` (default `user`), `--workdir` |
@@ -100,8 +105,8 @@ standard error. The machine-readable shapes are in [schemas/cli.json](schemas/cl
 ### Agent profiles
 
 An agent profile is a markdown file: YAML frontmatter, then the system prompt for a child agent
-(ADR-009, the delegation design record). This release loads, validates and lists profiles; the `delegate` tool
-that runs them comes next.
+(ADR-009, the delegation design record). Profiles are loaded, validated and listed by `flowstate agents`, and the
+`delegate` tool runs them as child sessions (see "Delegating to a child agent" below).
 
 ```markdown
 ---
@@ -117,12 +122,21 @@ You review. You do not edit. Begin your final message with VERDICT: pass or VERD
 - `name` (`^[a-z][a-z0-9-]{0,63}$`) and `description` are required. `tools` is the allowlist; omitted means no tools.
   Names must be registered (`echo`, `fs.read`, `fs.write`, `fs.edit`, `exec.run`) or the reserved `delegate`, and may
   not repeat. `model` is a model name or `inherit` (the default). `max_turns` is 1 to 100 and defaults to 25.
+- `delegates` is a list of profile names (each `^[a-z][a-z0-9-]{0,63}$`, at most 32, no duplicate, never the profile
+  itself): the only profiles this profile's `delegate` tool may spawn. It needs `delegate` in `tools`, otherwise the
+  load fails with "delegates needs delegate in tools". `delegate` in `tools` without `delegates` loads, with
+  `delegates: []` (visible in `agents list`): it fails closed, nothing is allowed. A delegating child may spawn
+  only the names in its own `delegates` (see nested delegation below); the root run is not restricted by it.
+  A name outside the loaded scope fails `agents list`, `session run` and the other loaders at load
+  (`config_invalid`), naming both profiles; `agents validate` checks files one by one, so it does not cross-check.
+  Cycles (a delegates b, b delegates a) are allowed: the depth cap bounds the recursion.
 - An unknown field fails the load. So does an empty body: a profile with no instructions is a mistake.
 - The frontmatter is strict. Refused: an explicit YAML tag; a non-string text value or a `max_turns` that is not a
   plain decimal integer; a second YAML document or content after `...`; a control, format or separator character
   (DEL, C1, ZWSP, RLO, U+2028 and the like) in `description` or `model` (a tab is fine); a block scalar (`>` or `|`),
   because `description` and `model` are one line; NUL, ESC, DEL or C1 characters in the body (a zero-width joiner is
-  allowed there); and, under `--agents both`, a name in both the user and project directories.
+  allowed there); a description over 500 characters; and, under `--agents both`, a name in both the user and project
+  directories.
 - A null or empty value counts as omitted (a null `tools` entry is refused). `model` is trimmed and at most 200
   characters.
 - `agents validate` takes only file names and `--json`: any other argument starting with `-` is a usage error (exit 2).
@@ -139,6 +153,202 @@ You review. You do not edit. Begin your final message with VERDICT: pass or VERD
 - This repository's `.gitignore` ignores `.flowstate/`. A project that wants committed profiles unignores them
   (`.flowstate/*` then `!.flowstate/agents/`).
 
+A coordinator that may delegate only to named profiles:
+
+```markdown
+---
+name: team-lead
+description: Splits a task and hands the parts to engineers and a reviewer
+tools: [delegate, fs.read]
+delegates: [engineer, reviewer]
+---
+You plan. You never edit. Delegate each part to an engineer, then to the reviewer.
+```
+
+As a child, this profile may start `engineer` and `reviewer` and nothing else; see nested delegation below.
+
+### Turn limit
+
+A tool loop runs at most 25 turns by default. `session run <id> --max-turns <n>` (1 to 1000; anything else is a
+usage error, exit 2) changes that for the run. `--max-turns` is a tool-loop flag like `--allow`: without a tool
+loop (`--allow`, `--allow-file`, `--agents` or a config `tool_allowlist`) it is a usage error. A loop still asking
+for tools when it reaches the limit fails with `max_turns` (exit 5) and the session is `failed`, so raise the limit
+before the run. The HTTP run body takes the same limit as `max_turns`.
+
+### Delegating to a child agent
+
+`session run <id> --agents user|project|both` loads the profiles for that scope and gives the model one extra tool,
+`delegate`. Without `--agents` there is no `delegate` tool. The tool stays deny-by-default: it must also be on the
+allowlist (`--allow delegate`, `--allow-file` or the config `tool_allowlist`), and the two must agree. `--agents`
+without `delegate` allowlisted, `delegate` allowlisted without `--agents`, and a scope that is not `user`, `project`
+or `both` are usage errors (exit 2). A name in both directories under `both` is `config_invalid` (exit 4), before
+any turn runs.
+
+A worked example with a reader and a reviewer (the reviewer cannot write):
+
+```sh
+mkdir -p ~/.config/flowstate/agents
+cat > ~/.config/flowstate/agents/reader.md <<'EOF'
+---
+name: reader
+description: Reads files and summarises them
+tools: [fs.read]
+---
+Summarise what you read.
+EOF
+cat > ~/.config/flowstate/agents/reviewer.md <<'EOF'
+---
+name: reviewer
+description: Reviews a change; never edits
+tools: [fs.read]
+max_turns: 10
+---
+You review. Begin with VERDICT: pass or VERDICT: fail.
+EOF
+flowstate agents list --agents user
+id=$(flowstate session new --provider z.ai --model glm-5.3 \
+  --task "Have the reader summarise main.go, then the reviewer judge it" | jq -r .id)
+flowstate session run "$id" --budget 200 --agents user --allow delegate --workdir ./work
+```
+
+- The tool takes `agent` (a loaded profile name) and `task`, and optionally `cwd`, a directory inside the parent's
+  workdir; anything outside it is refused. Its description lists the loaded profiles, so the model can choose. With
+  `agent` and `task` one call runs one child.
+- `resume` continues an interrupted child: `{"resume": "<child id>", "task": "<follow-up, optional>"}`, alone (not
+  with `agent`, `cwd` or `tasks`). The child must belong to this parent, be active or paused (a crashed or paused run;
+  a child that reaches its turn limit is failed, which is final) and not be running; a finished child is refused
+  ("start a new one"), as are another session's id, a profile that is gone or whose file changed since the child
+  started, and a child with no turns left. It continues from its own log with the turns it has left (`max_turns` minus
+  the turns already used), which the budget charges, and a `task` becomes its next user message. The receipt says
+  `"resumed": true`.
+- If the parent itself crashes during a `delegate` call, the call is not run again. When the parent is resumed
+  (`session run <id>`), the log gets an error result for each such call, before the run's first request, naming every
+  child it started with its id and status: an unfinished one can be resumed (`resume it with delegate {resume:
+  "<id>"} or start a new one`), a finished one lost its result, which is not delivered, and the model starts a new one
+  only if it still needs the work. The text says no child had started only when none had. Paths and profile names are
+  never repeated to the model. The leases that unfinished children's killed runners left are cleared, so they can be
+  resumed. Each child's start is recorded as a `delegation.started` event in the parent's log. Recovery assumes no
+  other process is running the session. A call answered late (a log an earlier build left with the call unanswered)
+  gets its result after later events, which a provider that wants the result next to the call may reject.
+- `tasks` runs several children in one call: an array of `{agent, task, cwd?}`, at most 8, exclusive with `agent`,
+  `task` and `cwd`. At most 4 run at once; the rest start as slots free (calls in one turn run one after another, so the
+  cap of 4 applies per call). Every entry is validated before any child starts: a ninth task, an unknown agent, a blank
+  or oversized task or an empty array refuses the whole call, naming the entry's index, and creates no child. For
+  example, a reader and a reviewer in parallel:
+
+  ```json
+  {"tasks": [{"agent": "reader", "task": "Summarise main.go"},
+             {"agent": "reviewer", "task": "Review main.go", "cwd": "pkg"}]}
+  ```
+
+  The result is one JSON object, `{"results": [{index, agent, child, status, turns, text?, reason?}, ...]}`, in
+  input order whatever the completion order. A failed, cancelled or refused child (a budget, a `cwd` outside the
+  parent's) is an entry with its `status` and `reason`, and its partial `text`, not an error: its siblings keep
+  running and the model sees every result. Each entry's text has its own 50 KB / 2000 line cap. Cancelling the parent
+  cancels the running children and the entries not yet started, which create no session. A `delegation.completed`
+  receipt per child lands in the parent's log as it finishes, carrying its `index`.
+- A completed child returns `{child, status, turns, text}`, the text capped at 50 KB and 2000 lines with a notice.
+  A failed, cancelled or partial child comes back as an error result (`error: ...` with the child id, status, turns,
+  reason and any partial text): the parent model decides what to do and the parent run does not fail. Cancelling the
+  parent cancels the child with the same reason.
+- The child gets exactly its profile's tools, prompt and `max_turns`; it can delegate only if its profile lists
+  `delegate` (see the nested delegation item below). With `--budget`, its grant is drawn from the parent's pool and the
+  unspent part returns. A `delegation.completed` receipt lands in the parent's log between the call and its result.
+- Nested delegation: a coordinator can delegate to a team lead that delegates to specialists. A child whose profile
+  lists `delegate` gets its own `delegate` tool, bound to it, and may start grandchildren; a grandchild may not
+  delegate. The depth is at most 2 (root, child, grandchild): a profile that lists `delegate` for a grandchild is
+  refused when it would start (`delegate is not available at depth 2: the nesting limit is 2`) and no session is
+  created. A child without `delegate` in its profile cannot delegate. A delegating child may start only the profiles its
+  own `delegates` names, for a single `agent`, every `tasks` entry (one other name refuses the whole call, no child
+  starts) and `resume`; its tool description lists only those. A profile that lists `delegate` with no `delegates`
+  may start nothing. The root run keeps every loaded profile. Each level works inside its parent's directory.
+  The child's grant bounds its whole subtree: a grandchild's grant is carved out of the child's, and the unspent part
+  returns up the chain. Cancelling the root cancels every level with the root's reason. A grandchild's receipts are
+  in the child's log and the child's in the root's. At most 8 descendant runs of one root run execute at once; a
+  call past that waits for a slot. A run that waits for its own children does not hold a slot.
+
+  ```sh
+  cat > ~/.config/flowstate/agents/team-lead.md <<'EOF'
+  ---
+  name: team-lead
+  description: Splits a task and delegates the parts to specialists
+  tools: [delegate, fs.read]
+  delegates: [reader, reviewer]
+  max_turns: 20
+  ---
+  Delegate each part to a specialist, then summarise their results.
+  EOF
+  ```
+
+  With the `reader` and `reviewer` profiles above as specialists, the coordinator (the root run, with
+  `--agents user --allow delegate`) delegates `{"agent": "team-lead", "task": "Review main.go"}`, and the team lead
+  delegates to `reader` and `reviewer`, the only profiles its `delegates` allows.
+  The root's result holds only the team lead's final text.
+- Project profiles come from `<workdir>/.flowstate/agents` when `--workdir` is given, otherwise from
+  `.flowstate/agents` in the process's current directory, never from the default workdir beside the database. With
+  `--agents` and no `--workdir`, that default directory is created (mode 0700) before the run.
+- Use project profiles only for repositories you trust: a model with `fs.write` on the same workdir could write a
+  profile there in an earlier run, and a child's tools are not limited by the parent's allowlist.
+  A project profile's `delegates` is also repository-controlled:
+  under `--agents both` it can name user profiles, which then load as its delegates.
+- A task is at most 64 KiB, and the tool description lists at most 32 profiles, then `(and N more)`.
+- The parent needs a provider that accepts tools: the z.ai coding route or the Anthropic API-key route. With one that
+  refuses tools the run fails as it does today; nothing checks this in advance.
+- `--agents` is a command-line option only. The HTTP run does not accept it yet; that is a later change.
+
+### Running a swarm
+
+`swarm run <manifest> --execute` runs a swarm for real. The manifest names a `coordinator:` profile and gives each
+packet a `role:` profile; the coordinator is told the packets and delegates each one to its role with the `delegate`
+tool, and every role is a profile file, so no role is built into the engine. A worked example, a reader and a
+reviewer with a gate that checks the file the reviewer must write, is in
+[docs/examples/swarm](docs/examples/swarm/review-swarm.yaml):
+
+```sh
+cp -r docs/examples/swarm ./swarm-work && cd swarm-work
+cp ../README.md .            # something for the reader to read
+flowstate agents list --agents project --workdir .
+flowstate swarm run review-swarm.yaml --execute --agents project --workdir . --db ../flowstate.db \
+  --provider z.ai --model glm-5.3 --budget 20000 --max-turns 12
+```
+
+Keep `--db` outside `--workdir`: the reviewer can write there, and a database inside it could be overwritten. The run
+is refused (exit 2) if the database or its `-wal` or `-shm` file is inside the workdir, the default `flowstate.db`
+included.
+
+- Flags: `--agents user|project|both` (default `user`) picks where the profiles load from, `--workdir` (default the
+  current directory) is where the coordinator's tools, the children and the gates all work, `--provider` and `--model`
+  come from the flags or the config defaults as for `session new`, `--budget` is the coordinator's turn pool (0 means
+  none), `--max-turns` bounds the coordinator's loop (1 to 1000) and `--max-tokens` caps each response. No `--parent`
+  is needed: the engine creates the coordinator session. Without `--execute` these flags are usage errors (exit 2): the
+  receipts-only `swarm run` refuses them rather than ignoring them, and is otherwise unchanged. `--workdir` must be an
+  existing directory (a symlink to one is fine).
+- Needs a provider that accepts tool calls (the z.ai coding route or the Anthropic API-key route). The manifest needs a
+  coordinator, at least one packet with a role and at least one gate, and no packet may use the coordinator as its role.
+  The coordinator may delegate only to the manifest's roles; if its profile lists `delegates`, only to the roles that
+  list also names (a packet role it leaves out is a usage error), and an empty list adds no limit.
+- The coordinator is given the swarm's brief: the packets in dependency order with their roles and tasks, and the gate
+  names and descriptions (never their commands). It must start every delegated task with `[packet <id>]` followed by
+  the packet's task text, which is how the engine attributes a child to a packet.
+- **The engine decides the outcome, not the model.** After the coordinator completes, the engine admits a packet only if
+  a child attributed to it completed, then runs the gates itself in the workdir. What the coordinator claims about the
+  gates is ignored. A failed or cancelled coordinator runs no gate.
+- Output is one JSON object (`swarm-run-execute` in [schemas/cli.json](schemas/cli.json)): `run_id`, `status`
+  (`accepted`, `not_accepted`, `gate_failed`, `failed` or `cancelled`), `reason` (why a run failed or was cancelled,
+  such as `max_turns`, `budget_exhausted` or `sigint`), `coordinator_session`, `children` (`id`, `profile`, `packet`,
+  `status`, `turns`), `gates` (`name`, `passed`, `interrupted`) and `packets` (the admission decision, with a `reason`
+  for a refusal and the admitting child as `evidence`).
+- Exit codes: 0 accepted; 8 `not_accepted` or `gate_failed` (as for the receipts-only run); a failed coordinator keeps
+  its own class (3 provider error, 5 budget or `max_turns`, 1 anything else, including a passed deadline); 130 cancelled
+  by SIGINT, SIGTERM or SIGHUP, with the children settled so no session stays active; 2 usage errors, which include a
+  manifest with no coordinator or a role with no profile, and 4 `config_invalid`, such as a profile in both
+  directories under `--agents both`. A refused run creates no session or run.
+- Gates run as plain argv (no shell) in the workdir. A gate that executes a file the swarm's write-capable roles can
+  write (`./check.sh`) runs what they wrote, and a stale `REVIEW.md` from an earlier run satisfies `test -s REVIEW.md`:
+  use a fresh workdir per run.
+- To see what happened, run `session events <coordinator_session>` for the coordinator's log (its `delegation.started`
+  and `delegation.completed` receipts name each child) and `session events <child id>` for a child's own turns.
+
 ### Exit codes
 
 | Code | Meaning |
@@ -148,10 +358,10 @@ You review. You do not edit. Begin your final message with VERDICT: pass or VERD
 | 2 | Usage error |
 | 3 | Provider error |
 | 4 | `config_invalid`: bad configuration, an unopenable database, or a failed crash recovery or steering drain |
-| 5 | Budget stop: the session is paused, never failed |
+| 5 | Budget stop (the session is paused), or `max_turns` (the turn limit reached while still requesting tools; failed) |
 | 6 | The session is already terminal |
 | 7 | Replay found a corrupt log |
-| 8 | A swarm run was not accepted (failed gate or rejected packet), or a receipt is invalid |
+| 8 | A swarm run, receipts-only or `--execute`, was not accepted (failed gate or rejected packet), or a receipt is invalid |
 | 130 | Cancelled by SIGINT, SIGTERM or SIGHUP (SIGHUP is left alone when ignored, as under `nohup`) |
 
 ## Configuration
