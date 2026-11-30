@@ -2,6 +2,30 @@
 
 All notable changes to the FlowState project will be documented in this file.
 
+## [1.11.0](https://github.com/baphled/FlowState/compare/v1.10.0...v1.11.0) (2026-11-30)
+
+### Features
+
+* **app:** add --max-turns and raise the default turn limit to 25 ([#442](https://github.com/baphled/FlowState/issues/442)) ([3e198d6](https://github.com/baphled/FlowState/commit/3e198d647d9627e597bf5702dacec5246fb2748f))
+* **app:** add a delegates allowlist to the agent profile ([#448](https://github.com/baphled/FlowState/issues/448)) ([1b39cad](https://github.com/baphled/FlowState/commit/1b39cad0e6be6eca25b5a931e759de9ca8858b77))
+* **app:** add the coordinator and role fields to the swarm manifest ([#446](https://github.com/baphled/FlowState/issues/446)) ([fdad587](https://github.com/baphled/FlowState/commit/fdad587a7843e0c2f3e333007c0e6ddd1334e82c))
+* **app:** add the delegate tool and the agents flag to session run ([#436](https://github.com/baphled/FlowState/issues/436)) ([4863ea7](https://github.com/baphled/FlowState/commit/4863ea7f287cde8929fa228deeaf4e78642d756a))
+* **app:** answer a crashed delegate call and clear a killed runner lease ([#444](https://github.com/baphled/FlowState/issues/444)) ([744ff85](https://github.com/baphled/FlowState/commit/744ff8596da0620f9c38dadf8cdd52b20b4c8830))
+* **app:** execute a swarm through a coordinator that delegates ([#450](https://github.com/baphled/FlowState/issues/450)) ([0facd09](https://github.com/baphled/FlowState/commit/0facd09aadf125fc0eac2013078b2ec874a4eb6b))
+* **app:** let a delegated child delegate, to a bounded depth ([#445](https://github.com/baphled/FlowState/issues/445)) ([60a1dc7](https://github.com/baphled/FlowState/commit/60a1dc70d7dcf93667cde57d3c625e410cf77975))
+* **app:** record provider usage per turn and report it in doctor ([#449](https://github.com/baphled/FlowState/issues/449)) ([9202a45](https://github.com/baphled/FlowState/commit/9202a4500a004da51adca29a8923a707c9735257))
+* **app:** resume an interrupted child and answer a crashed delegate call ([#443](https://github.com/baphled/FlowState/issues/443)) ([fa26d1c](https://github.com/baphled/FlowState/commit/fa26d1c5c578fbd86a498a18bcb0c6bda645e178))
+* **app:** run a delegated child through the tool loop ([#434](https://github.com/baphled/FlowState/issues/434)) ([3f2f50c](https://github.com/baphled/FlowState/commit/3f2f50c03cb9b00ba8d612bb51182cbf1fcd616b))
+* **app:** run a swarm through a coordinator with swarm run --execute ([#454](https://github.com/baphled/FlowState/issues/454)) ([9fbdada](https://github.com/baphled/FlowState/commit/9fbdadad4d16b15829d370631ec3f9439b287a48))
+* **app:** run up to eight delegated children, four at a time ([#438](https://github.com/baphled/FlowState/issues/438)) ([0103a2c](https://github.com/baphled/FlowState/commit/0103a2c878ca550494d038dd66b8da8b44cc8aaf))
+* **provider:** report the token usage of a provider turn ([#447](https://github.com/baphled/FlowState/issues/447)) ([3b0ebd9](https://github.com/baphled/FlowState/commit/3b0ebd927e2e30e53228f6076859d6b982ef645d))
+
+### Bug Fixes
+
+* **app:** bound and settle the delegation edges the reviews deferred ([#437](https://github.com/baphled/FlowState/issues/437)) ([2d220a2](https://github.com/baphled/FlowState/commit/2d220a2ae54a626e002c067376ecca96a17d36b6))
+* **app:** fail a run that reaches its turn limit still asking for tools ([#439](https://github.com/baphled/FlowState/issues/439)) ([b43e0b9](https://github.com/baphled/FlowState/commit/b43e0b90cb1a814a30fc5eda28989a570c2dbb0b))
+* **app:** rebuild a resumed run's history in the shape the loop sent ([#453](https://github.com/baphled/FlowState/issues/453)) ([569aa8e](https://github.com/baphled/FlowState/commit/569aa8e6026048b9326c2304fdd52430b06228d9))
+
 ## [1.10.0](https://github.com/baphled/FlowState/compare/v1.9.1...v1.10.0) (2026-11-30)
 
 ### Features
