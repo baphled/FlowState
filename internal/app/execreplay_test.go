@@ -71,6 +71,12 @@ func assistantTexts(messages []provider.Message) []string {
 }
 
 var _ = Describe("rebuildHistory", func() {
+	It("sends the same history with provider.failover and provider.chain events in the log", func() {
+		Expect(rebuildHistory([]store.RecordedEvent{
+			taskEvent("task"), logEvent("provider.chain", map[string]any{"sha256": "x"}), saidEvent("I will read it"), callEvent("c1"),
+			logEvent("provider.failover", map[string]any{"from": "a", "to": "b"}), resultEvent("c1"), saidEvent("done"),
+		})).To(Equal([]provider.Message{userMsg("task"), assistantMsg("I will read it", "c1"), wantResult("c1")}))
+	})
 	It("sends a hook denial as a call and the shared error text, hook events adding nothing", func() {
 		Expect(rebuildHistory([]store.RecordedEvent{
 			taskEvent("task"), saidEvent("try it"), logEvent("hook.invoked", map[string]any{"id": "gate-1"}),

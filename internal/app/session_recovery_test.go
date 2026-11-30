@@ -157,6 +157,12 @@ var _ = Describe("crash recovery", func() {
 	})
 })
 
+var _ = Describe("crash recovery detection and provider events", func() {
+	It("does not count a provider.failover or provider.chain event as run activity", func() {
+		Expect(crashedFromEvents([]store.RecordedEvent{{Type: "turn.start"}, {Type: "provider.chain"}, {Type: "provider.failover"}})).To(BeFalse())
+	})
+})
+
 var _ = Describe("crash recovery — fresh session guard", func() {
 	var ctx context.Context
 	BeforeEach(func() { ctx = context.Background() })
