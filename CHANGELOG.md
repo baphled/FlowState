@@ -2,6 +2,33 @@
 
 All notable changes to the FlowState project will be documented in this file.
 
+## [1.15.0](https://github.com/baphled/FlowState/compare/v1.14.0...v1.15.0) (2026-11-30)
+
+### Features
+
+* **app:** define the skill_required terminal code ([#528](https://github.com/baphled/FlowState/issues/528)) ([35261c2](https://github.com/baphled/FlowState/commit/35261c238befc8ca135f6d6b41e9ebae664397c9))
+* **app:** remind once and fail a session whose required skill stays unloaded ([#529](https://github.com/baphled/FlowState/issues/529)) ([33f5caf](https://github.com/baphled/FlowState/commit/33f5caf1afa2ddaced4a09f5e4a4ec39a872a1e8))
+* **build:** add changed-path, tree and commit sources for reconciliation ([#510](https://github.com/baphled/FlowState/issues/510)) ([d268ff2](https://github.com/baphled/FlowState/commit/d268ff2bb1c6c469b63ab5fa5a976d0b219baf80))
+* **build:** add the optional system one reconcile advisor ([#518](https://github.com/baphled/FlowState/issues/518)) ([2bdadf3](https://github.com/baphled/FlowState/commit/2bdadf3a0e48452e8036b5a66a33309e5a2c7b3e))
+* **build:** add the reconcile drift classifier ([#514](https://github.com/baphled/FlowState/issues/514)) ([e1e1b4e](https://github.com/baphled/FlowState/commit/e1e1b4e909b0fa470cd00f12d8e66c1314e49a78))
+* **build:** add the reconciliation gate entry point and make targets ([#523](https://github.com/baphled/FlowState/issues/523)) ([95adbc6](https://github.com/baphled/FlowState/commit/95adbc60308db09af17248c713a2f65ec813e8ce))
+* **build:** add the release candidate, version and artefact checks ([#517](https://github.com/baphled/FlowState/issues/517)) ([0852cdd](https://github.com/baphled/FlowState/commit/0852cdd8a5fb975522e69658106e5bffb8051739))
+* **build:** add the scope, dependency and duplicate-work checks ([#519](https://github.com/baphled/FlowState/issues/519)) ([8eeaf9e](https://github.com/baphled/FlowState/commit/8eeaf9ecddf1df3dda65580f82b0c7e71347b41b))
+* **build:** add the work-packet record and approval receipt shapes ([#515](https://github.com/baphled/FlowState/issues/515)) ([70f84ef](https://github.com/baphled/FlowState/commit/70f84ef5656e9a4e34bdf7823fd1b71d607d1d94))
+* **build:** commit the plan-approval public key to the reconcile configuration ([#521](https://github.com/baphled/FlowState/issues/521)) ([da13ba5](https://github.com/baphled/FlowState/commit/da13ba5033dedc9a0c199900481b12ba0e43f463))
+* **build:** verify plan-approval signatures and bind them to the packet ([#516](https://github.com/baphled/FlowState/issues/516)) ([ca72a32](https://github.com/baphled/FlowState/commit/ca72a320b0589df95a129f3a24ceebd40c888bc3))
+* **config:** add the skills flags, scope and settings keys ([#507](https://github.com/baphled/FlowState/issues/507)) ([5a7bd84](https://github.com/baphled/FlowState/commit/5a7bd8446beaed66d41a9a2e58c0b6aca704d972))
+* **tools:** add the skill.load tool and the skill.loaded event ([#520](https://github.com/baphled/FlowState/issues/520)) ([1cde9c4](https://github.com/baphled/FlowState/commit/1cde9c4450cb8df197362effa40c384bcdad50b8))
+* **tools:** bind a swarm packet's required skills to its child ([#531](https://github.com/baphled/FlowState/issues/531)) ([89b4dc5](https://github.com/baphled/FlowState/commit/89b4dc50deeb35b3d263bcde36bcaf3a8830b37e))
+* **tools:** gate a session on the skills its profile requires ([#526](https://github.com/baphled/FlowState/issues/526)) ([759f8f2](https://github.com/baphled/FlowState/commit/759f8f21d5f2baca37c13df011c33992a2dfb742))
+* **tools:** load the skills a swarm run offers ([#524](https://github.com/baphled/FlowState/issues/524)) ([f374631](https://github.com/baphled/FlowState/commit/f3746311520e3ee1703c2f16f1416b59157fa932))
+* **tools:** offer a profile's skills and list them in the prompt ([#522](https://github.com/baphled/FlowState/issues/522)) ([c204f81](https://github.com/baphled/FlowState/commit/c204f810b00a6f3a2bbd8f6b5c02bccee246841d))
+* **tools:** read the skills again each turn and gate the coordinator ([#530](https://github.com/baphled/FlowState/issues/530)) ([cc958a9](https://github.com/baphled/FlowState/commit/cc958a93bc9d1bdd51c5b3c9fad00252eb27a0bc))
+
+### Bug Fixes
+
+* **build:** take the record reference grammar from its own module ([#525](https://github.com/baphled/FlowState/issues/525)) ([0968f39](https://github.com/baphled/FlowState/commit/0968f393eaae604acefcac91fd1118585719e47b))
+
 ## [1.14.0](https://github.com/baphled/FlowState/compare/v1.13.0...v1.14.0) (2026-11-30)
 
 ### Features
