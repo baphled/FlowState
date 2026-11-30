@@ -48,3 +48,33 @@ rounds and delta rounds do not need high thinking. A local model (Ollama) is fre
 the proof is a command's output: running the gate commands and reporting pass or fail with the failing lines, counting
 changed lines and paths, listing lines over 120 columns, checking that cited files and PR numbers exist. It must not
 give a review verdict or a design or security judgement. Where a check is deterministic, a script beats any model.
+
+## Releasing
+
+A release promotes the integration branch (`next`) to `main`, where the Release workflow and semantic-release
+cut the version, tag, GitHub release, `CHANGELOG.md`, `VERSION` and the `chore(release)` commit. The release tool
+(`scripts/release_cli.py`, wired to a make target in a later packet) is the only route; it never chooses a version
+or creates a tag.
+
+What the tool does, in order:
+
+1. **Prepare.** Refuse a candidate that is not the live `next` tip (an explicit `--boundary` SHA must be on it),
+   whose required checks are not all green, or whose `main..candidate` range holds nothing releasable. Back up
+   `main`'s branch protection and refuse a backup that could not be restored.
+2. **Lift.** Relax `main`'s protection (admins no longer enforced, the pull-request requirement dropped); nothing
+   else changes, and force-push and deletion stay off.
+3. **Publish.** `git merge --no-ff` of the candidate into `main` with the message
+   `Merge branch 'next' into main for release`, assert the two-parent merge and that every original commit stays
+   reachable, then push with `--no-verify` (the one authorised hook exemption, since the pre-push hook rejects
+   `main`).
+4. **Wait** for the Release workflow on the pushed merge. The wait is interrupt-safe: a first interrupt keeps
+   waiting so the bot's release push is not blocked; a second aborts.
+5. **Verify.** Observe the `chore(release)` bot commit and its tag — the version is read, never chosen — and
+   confirm the published assets.
+6. **Restore, always.** Restore the protection backup on every path, read it back and compare it; a mismatch is an
+   incident (exit 6) even when the release itself succeeded.
+
+Every step is logged to a dated evidence record under `Metadata/attempts/YYYY-MM-DD-release-*`, sealed with the
+sha256 of each file. Use `--dry-run` to run the prepare checks and record the lift payload without lifting,
+merging or pushing. Exit codes: `0` released, `2` a refused release, `6` a protection restore mismatch. Wait for
+the `chore(release)` commit before the next release, and cut one coherent theme at a time.
