@@ -2,6 +2,19 @@
 
 All notable changes to the FlowState project will be documented in this file.
 
+## [1.12.0](https://github.com/baphled/FlowState/compare/v1.11.0...v1.12.0) (2026-11-30)
+
+### Features
+
+* **app:** add the context.compacted event and rebuild a session from it ([#455](https://github.com/baphled/FlowState/issues/455)) ([2e1cdea](https://github.com/baphled/FlowState/commit/2e1cdeaad00f8920312c85a781e122258cb91879))
+* **config:** add the context window source and a doctor warning for it ([#456](https://github.com/baphled/FlowState/issues/456)) ([6673c60](https://github.com/baphled/FlowState/commit/6673c60c85e6a8f39a371ec5e143ab64950dc76e))
+* **provider:** classify context overflow and compact and retry once ([#462](https://github.com/baphled/FlowState/issues/462)) ([0a6784d](https://github.com/baphled/FlowState/commit/0a6784d9f9ca9fb9fb0acb503b5248c136db1df6))
+* **server:** report compactions and the context window over http doctor ([#463](https://github.com/baphled/FlowState/issues/463)) ([1d58ef2](https://github.com/baphled/FlowState/commit/1d58ef27d354ab4253026ed16e631d75d774bc35))
+* **session:** add session compact to summarise a long session by hand ([#458](https://github.com/baphled/FlowState/issues/458)) ([b8b7086](https://github.com/baphled/FlowState/commit/b8b7086ec5fcd38c9cebbae6ac2c079adddf5953))
+* **session:** add the cut chooser and the summariser for compaction ([#457](https://github.com/baphled/FlowState/issues/457)) ([dffff45](https://github.com/baphled/FlowState/commit/dffff453ffcfa1fc388c16148d7514275fd96794))
+* **session:** apply the compaction settings to a swarm and its coordinator ([#461](https://github.com/baphled/FlowState/issues/461)) ([bc779f2](https://github.com/baphled/FlowState/commit/bc779f2175bc95ccf19f679a5b720957a99f1077))
+* **session:** compact a tool-loop session automatically near the window ([#459](https://github.com/baphled/FlowState/issues/459)) ([04bf4ff](https://github.com/baphled/FlowState/commit/04bf4ffeef4c3d68d35559818038635782383c0a))
+
 ## [1.11.0](https://github.com/baphled/FlowState/compare/v1.10.0...v1.11.0) (2026-11-30)
 
 ### Features
