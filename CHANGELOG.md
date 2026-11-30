@@ -2,6 +2,31 @@
 
 All notable changes to the FlowState project will be documented in this file.
 
+## [1.13.0](https://github.com/baphled/FlowState/compare/v1.12.0...v1.13.0) (2026-11-30)
+
+### Features
+
+* **session:** add session unlock for a lease that cannot be judged ([#472](https://github.com/baphled/FlowState/issues/472)) ([0cab05a](https://github.com/baphled/FlowState/commit/0cab05ad9fa0e827e12be5446a053ab475108e9d))
+* **session:** add the store and app side of session unlock ([#469](https://github.com/baphled/FlowState/issues/469)) ([956809b](https://github.com/baphled/FlowState/commit/956809b766c658a6a3efb0117a8911de3d9d6b9e))
+* **session:** default the output cap from the model table, not 8192 ([#483](https://github.com/baphled/FlowState/issues/483)) ([9dfddbb](https://github.com/baphled/FlowState/commit/9dfddbb6547b3d0b630ebbcc50f290ef93a5c8bb))
+* **session:** give the swarm coordinator and delegated runs judged leases ([#474](https://github.com/baphled/FlowState/issues/474)) ([77d8017](https://github.com/baphled/FlowState/commit/77d801744238eddb7c3e35c0c2f5f2068951b7d6))
+* **session:** let the exec loop run under a lease handle it was given ([#470](https://github.com/baphled/FlowState/issues/470)) ([d46280e](https://github.com/baphled/FlowState/commit/d46280e9e6aff8550205473775e82d04b00a0d79))
+* **session:** make session run and serve take the judged run lease ([#473](https://github.com/baphled/FlowState/issues/473)) ([82d2b5b](https://github.com/baphled/FlowState/commit/82d2b5b4dd0051ce5297b8b8443c0d32ef0db7d8))
+* **session:** map a refused session lease to session_busy, http 409, exit 9 ([#477](https://github.com/baphled/FlowState/issues/477)) ([473fe29](https://github.com/baphled/FlowState/commit/473fe2947b4d3dd87f0098daa7d90913c0b94cd4))
+* **session:** put tool run and session compact under judged leases ([#475](https://github.com/baphled/FlowState/issues/475)) ([75d996d](https://github.com/baphled/FlowState/commit/75d996dfe3213964b8ad62e295d943c7cf1a4b0b))
+* **session:** require a lease handle in the exec loop ([#476](https://github.com/baphled/FlowState/issues/476)) ([f1e7367](https://github.com/baphled/FlowState/commit/f1e7367754685fb7833ddfbe974f4fcfe83cffae))
+* **store:** add a judged run lease acquire for session leases ([#468](https://github.com/baphled/FlowState/issues/468)) ([04f1fdb](https://github.com/baphled/FlowState/commit/04f1fdbc5d56044d7e2068353a1a7f7ffe5b8e8e))
+* **store:** add schema v10 and the lease liveness columns ([#464](https://github.com/baphled/FlowState/issues/464)) ([0b0bd48](https://github.com/baphled/FlowState/commit/0b0bd48c0afc19a2d823ed46dafac0e3d683d01d))
+* **store:** add the lock primitive for lease liveness ([#466](https://github.com/baphled/FlowState/issues/466)) ([aafa211](https://github.com/baphled/FlowState/commit/aafa211cd2ca6be823bfc50c46b0bf8ff0ffbccd))
+* **store:** add the machine identity for lease liveness ([#465](https://github.com/baphled/FlowState/issues/465)) ([9b36f4f](https://github.com/baphled/FlowState/commit/9b36f4f21baa302507b8e40037f9d2df602cc175))
+
+### Bug Fixes
+
+* **app:** compare a tool call's arguments by meaning, not by bytes ([#480](https://github.com/baphled/FlowState/issues/480)) ([18b6686](https://github.com/baphled/FlowState/commit/18b6686f482ed126dfbd3c0db29b27b63601b242))
+* **tools:** confine file tools correctly when the workdir is relative ([#467](https://github.com/baphled/FlowState/issues/467)) ([dce57ef](https://github.com/baphled/FlowState/commit/dce57ef65ebd573d51a89f635f540af5cba19d63))
+* **tools:** pass harmless toolchain variables to exec.run children ([#481](https://github.com/baphled/FlowState/issues/481)) ([a302e7d](https://github.com/baphled/FlowState/commit/a302e7d062a4790f75258da31fa67b36274ae503))
+* **tools:** refuse a write through a dangling symlink that leaves the workdir ([#471](https://github.com/baphled/FlowState/issues/471)) ([7881d4f](https://github.com/baphled/FlowState/commit/7881d4fc9ee2133bb8e886434a9bacf55091395f))
+
 ## [1.12.0](https://github.com/baphled/FlowState/compare/v1.11.0...v1.12.0) (2026-11-30)
 
 ### Features
