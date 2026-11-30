@@ -76,7 +76,7 @@ func (h *historyState) accept(event store.RecordedEvent) error {
 		h.loaded = ""
 		h.streaming = true
 	case "turn.start", TypeTurnEnd, TypeProviderError, "session.cancelled", "session.paused", "session.resumed", "turn.checkpoint",
-		"hooks.loaded", "hook.invoked", "hook.result":
+		"hooks.loaded", "hook.invoked", "hook.result", "provider.failover", "provider.chain":
 		// Metadata never clears pending calls or an unfinished assistant stream.
 	default:
 		return ErrInvalidHistory

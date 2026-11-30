@@ -74,6 +74,9 @@ var _ = Describe("Bounded session history", func() {
 		_, err := replaySessionHistory(append(historyBatch(), tail...), limits)
 		Expect(err).To(HaveOccurred())
 	},
+		Entry("provider.failover leaves a pending call pending", []store.RecordedEvent{historyRow("provider.failover", `{}`)}),
+		Entry("provider.chain leaves a pending call pending", []store.RecordedEvent{historyRow("provider.chain", `{}`)}),
+		Entry("an unknown provider event", []store.RecordedEvent{historyRow("provider.unknown", `{}`), historyStart(), historyResult()}),
 		Entry("pending announcement", []store.RecordedEvent{}), Entry("pending execution", []store.RecordedEvent{historyStart()}),
 		Entry("success without start", []store.RecordedEvent{historyResult()}), Entry("duplicate start", []store.RecordedEvent{historyStart(), historyStart(), historyResult()}),
 		Entry("duplicate result", []store.RecordedEvent{historyStart(), historyResult(), historyResult()}),
@@ -161,7 +164,8 @@ var _ = Describe("Bounded session history", func() {
 		Expect(messages).To(Equal([]provider.Message{{Role: "user", Content: "request"}, {Role: "assistant", Content: "answer"}}))
 	}, Entry("start", "turn.start"), Entry("end", "turn.end"), Entry("error", "provider.error"),
 		Entry("pause", "session.paused"), Entry("resume", "session.resumed"), Entry("cancel", "session.cancelled"), Entry("checkpoint", "turn.checkpoint"),
-		Entry("hooks loaded", "hooks.loaded"), Entry("hook invoked", "hook.invoked"), Entry("hook result", "hook.result"))
+		Entry("hooks loaded", "hooks.loaded"), Entry("hook invoked", "hook.invoked"), Entry("hook result", "hook.result"),
+		Entry("provider failover", "provider.failover"), Entry("provider chain", "provider.chain"))
 
 	const hash = "abababababababababababababababababababababababababababababababab" // the sha256 of the file every skillCall frame and skillLoaded record carry
 	// skillCall is an announced, started and answered skill.load call of the skill name: its tool.result is the payload tail given, or a success over its frame.
