@@ -45,7 +45,7 @@ func routeServe(ctx context.Context, args []string, stdout, stderr *os.File) int
 			return exitUsage
 		}
 	}
-	if code, done := applySessionConfig(fl, stderr); done {
+	if code, done := applySessionConfig(fl, surfaceServe, stderr); done {
 		return code
 	}
 	return cmdServe(ctx, fl, addr, stdout, stderr)

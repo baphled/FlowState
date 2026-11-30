@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"unicode"
@@ -86,6 +87,11 @@ func decodeConfig(data []byte, ambient bool) (cliConfig, error) {
 	if ambient && namesSkillsKeys(raw) {
 		return cliConfig{}, errAmbientSkills()
 	}
+	if ambient {
+		if key := namedFailoverKey(raw); key != "" {
+			return cliConfig{}, errAmbientFailover(key)
+		}
+	}
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields()
 	var cfg cliConfig
@@ -97,6 +103,11 @@ func decodeConfig(data []byte, ambient bool) (cliConfig, error) {
 	}
 	if ambient && (cfg.SkillsPaths != nil || cfg.SkillsDefault != nil) {
 		return cliConfig{}, errAmbientSkills()
+	}
+	if ambient {
+		if key := cfg.firstFailoverKey(); key != "" {
+			return cliConfig{}, errAmbientFailover(key)
+		}
 	}
 	if verr := cfg.validate(); verr != nil {
 		return cliConfig{}, verr
@@ -125,6 +136,104 @@ func namesSkillsKeys(raw any) bool {
 		}
 	}
 	return false
+}
+
+// Surfaces name where a config is loaded, for the failover refusal
+// (ADR-014 D2): each is a command that reads the config.
+const (
+	surfaceSession = "session"
+	surfaceReplay  = "replay"
+	surfaceServe   = "serve"
+	surfaceSwarm   = "swarm run --execute"
+	surfaceSkills  = "skills"
+	surfaceStore   = "store info"
+)
+
+// failoverKeyNames are the failover_* keys in the order they are reported.
+var failoverKeyNames = []string{"failover_chain", "failover_retries", "failover_base_delay_ms", "failover_max_delay_ms",
+	"failover_cooldown_seconds", "failover_quota_cooldown_minutes", "failover_state_path"}
+
+// failoverSurfaceOpen reports whether a surface runs a failover chain. This is
+// the single place to change per surface: packets 3b, 3c, 5a and 5b open them
+// (ADR-014) by listing them in openSurfaces; in 3a every surface (surfaceSession,
+// surfaceReplay, surfaceServe, surfaceSwarm, surfaceSkills, surfaceStore)
+// refuses, so no run builds a chain.
+func failoverSurfaceOpen(surface string) bool {
+	openSurfaces := []string{}
+	return slices.Contains(openSurfaces, surface)
+}
+
+// failoverKeys is the cliConfig's failover_* keys as the app builder takes them.
+func (c cliConfig) failoverKeys() app.FailoverKeys {
+	return app.FailoverKeys{Chain: c.FailoverChain, Retries: c.FailoverRetries, BaseDelayMS: c.FailoverBaseDelayMS,
+		MaxDelayMS: c.FailoverMaxDelayMS, CooldownSeconds: c.FailoverCooldownSeconds,
+		QuotaCooldownMinutes: c.FailoverQuotaCooldownMinutes, StatePath: c.FailoverStatePath}
+}
+
+// firstFailoverKey names the first failover_* key the decoded config sets, or "".
+func (c cliConfig) firstFailoverKey() string {
+	set := []bool{c.FailoverChain != nil, c.FailoverRetries != nil, c.FailoverBaseDelayMS != nil, c.FailoverMaxDelayMS != nil,
+		c.FailoverCooldownSeconds != nil, c.FailoverQuotaCooldownMinutes != nil, c.FailoverStatePath != ""}
+	for i, ok := range set {
+		if ok {
+			return failoverKeyNames[i]
+		}
+	}
+	return ""
+}
+
+// namedFailoverKey names a failover_* key the raw document sets at the top
+// level, whatever its value and case (strings.EqualFold is how encoding/json
+// matches keys), or "".
+func namedFailoverKey(raw any) string {
+	top, ok := raw.(map[string]any)
+	if !ok {
+		return ""
+	}
+	for _, name := range failoverKeyNames {
+		for key := range top {
+			if strings.EqualFold(key, name) {
+				return name
+			}
+		}
+	}
+	return ""
+}
+
+// errAmbientFailover is the config_invalid error for an ambient flowstate.json
+// that names a failover key: a chain decides which third party receives the
+// user's prompts, so a cloned repository must not set it (ADR-014 D2).
+func errAmbientFailover(key string) error {
+	return fmt.Errorf("%w: the ambient %s cannot set %s: the failover_* keys come from an explicit --config file",
+		app.ErrConfigInvalid, ambientConfigPath, key)
+}
+
+// checkFailover validates the failover keys of the loaded config for one
+// surface. With no key set it does nothing. Otherwise it validates the keys
+// through the app builder with the invocation's identity, pin and run shape
+// (D8, D9, D12), then refuses a surface that is not wired: a key is never
+// ignored silently.
+func checkFailover(fl *flags, surface string) error {
+	keys := fl.config.failoverKeys()
+	if !app.FailoverKeysSet(keys) {
+		return nil
+	}
+	_, err := app.BuildFailoverChain(app.FailoverRequest{
+		Identity:    app.FailoverCandidate{Provider: effectiveProvider(fl), Model: effectiveModel(fl)},
+		Pinned:      fl.provider != "" || fl.model != "",
+		ToolSurface: hasToolSurface(fl),
+		Swarm:       surface == surfaceSwarm,
+		Keys:        keys,
+		Compaction:  fl.config.Compaction,
+		Resolve:     providerResolver,
+	})
+	if err != nil {
+		return err
+	}
+	if failoverSurfaceOpen(surface) {
+		return nil
+	}
+	return fmt.Errorf("%w: %s is set but failover is not yet wired on %s", app.ErrConfigInvalid, fl.config.firstFailoverKey(), surface)
 }
 
 // rejectSecretKeys walks a decoded config document and rejects any
@@ -171,6 +280,9 @@ func (c cliConfig) validate() error {
 			return fmt.Errorf("%w: duplicate tool_allowlist entry %q", app.ErrConfigInvalid, name)
 		}
 		seen[name] = true
+	}
+	if ferr := app.ValidateFailoverKeys(c.failoverKeys()); ferr != nil {
+		return ferr
 	}
 	return c.validateSkills()
 }
@@ -246,7 +358,7 @@ func effectiveSkills(fl *flags) skillsSettings {
 // applySessionConfig loads the effective config for one invocation,
 // records it on fl and resolves the storage path when --db was not
 // supplied. A config failure renders as exit 4 config_invalid.
-func applySessionConfig(fl *flags, stderr *os.File) (int, bool) {
+func applySessionConfig(fl *flags, surface string, stderr *os.File) (int, bool) {
 	cfg, source, err := loadConfig(fl.configPath)
 	if err != nil {
 		writeError(stderr, err)
@@ -254,6 +366,10 @@ func applySessionConfig(fl *flags, stderr *os.File) (int, bool) {
 	}
 	fl.config = cfg
 	fl.configSource = source
+	if ferr := checkFailover(fl, surface); ferr != nil {
+		writeError(stderr, ferr)
+		return exitConfigInvalid, true
+	}
 	if !fl.dbSet && cfg.StoragePath != "" {
 		fl.db = cfg.StoragePath
 	}
@@ -278,6 +394,17 @@ func effectiveModel(fl *flags) string {
 	return fl.config.DefaultModel
 }
 
+// effectiveFailover resolves the failover keys of the invocation for the
+// composition hash: --provider or --model pins one candidate, which drops the
+// chain (ADR-014 D8); the tuning keys stay.
+func effectiveFailover(fl *flags) failoverSettings {
+	keys := fl.config.failoverKeys()
+	if fl.provider != "" || fl.model != "" {
+		keys.Chain = nil
+	}
+	return failoverSettings{Keys: keys}
+}
+
 // effectiveAllowlist resolves the composition's tool allowlist:
 // explicit --allow values when an allowlist flag (--allow or
 // --allow-file) was given, which replaces the config list, else the
@@ -297,7 +424,7 @@ func effectiveAllowlist(fl *flags) []string {
 // settings join when given and non-empty only (ADR-013 D16): skills_paths
 // cleaned then sorted, skills_default sorted, so every hash recorded before
 // the keys existed is still reproduced.
-func canonicalComposition(provider, model, harness, dbPath, source string, allow []string, skills ...skillsSettings) ([]byte, error) {
+func canonicalComposition(provider, model, harness, dbPath, source string, allow []string, parts ...compositionOption) ([]byte, error) {
 	sorted := append([]string(nil), allow...)
 	if sorted == nil {
 		sorted = []string{}
@@ -311,15 +438,38 @@ func canonicalComposition(provider, model, harness, dbPath, source string, allow
 		"provider":       provider,
 		"tool_allowlist": sorted,
 	}
-	if len(skills) > 0 {
-		addSkillsComposition(composition, skills[0])
+	for _, part := range parts {
+		part.addTo(composition)
 	}
 	return json.Marshal(composition)
 }
 
-// addSkillsComposition adds each skills key to the composition when its list
-// is non-empty.
-func addSkillsComposition(composition map[string]any, sk skillsSettings) {
+// addTo adds each failover key that is set to the composition as one "failover"
+// object; with none set it adds nothing, so every earlier hash is reproduced.
+// The chain keeps its order, which is the failover order.
+func (f failoverSettings) addTo(composition map[string]any) {
+	if !app.FailoverKeysSet(f.Keys) {
+		return
+	}
+	body := map[string]any{}
+	if len(f.Keys.Chain) > 0 {
+		body["failover_chain"] = f.Keys.Chain
+	}
+	for name, v := range map[string]*int{"failover_retries": f.Keys.Retries, "failover_base_delay_ms": f.Keys.BaseDelayMS,
+		"failover_max_delay_ms": f.Keys.MaxDelayMS, "failover_cooldown_seconds": f.Keys.CooldownSeconds,
+		"failover_quota_cooldown_minutes": f.Keys.QuotaCooldownMinutes} {
+		if v != nil {
+			body[name] = *v
+		}
+	}
+	if f.Keys.StatePath != "" {
+		body["failover_state_path"] = f.Keys.StatePath
+	}
+	composition["failover"] = body
+}
+
+// addTo adds each skills key to the composition when its list is non-empty.
+func (sk skillsSettings) addTo(composition map[string]any) {
 	if len(sk.Paths) > 0 {
 		paths := make([]string, len(sk.Paths))
 		for i, p := range sk.Paths {
@@ -338,8 +488,8 @@ func addSkillsComposition(composition map[string]any, sk skillsSettings) {
 // compositionSHA256 returns the hex sha256 of the canonical
 // composition, persisted per session as config_sha256 so identical
 // effective composition pins identical wiring.
-func compositionSHA256(provider, model, dbPath, source string, allow []string, skills ...skillsSettings) (string, error) {
-	body, err := canonicalComposition(provider, model, app.DefaultHarness, dbPath, source, allow, skills...)
+func compositionSHA256(provider, model, dbPath, source string, allow []string, parts ...compositionOption) (string, error) {
+	body, err := canonicalComposition(provider, model, app.DefaultHarness, dbPath, source, allow, parts...)
 	if err != nil {
 		return "", fmt.Errorf("canonical composition: %w", err)
 	}

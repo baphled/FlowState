@@ -23,7 +23,7 @@ func routeSkills(args []string, stdout, stderr *os.File) int {
 		writeError(stderr, fmt.Errorf("%w: %v", errUsageCmd, err))
 		return exitUsage
 	}
-	if code, done := applySessionConfig(fl, stderr); done {
+	if code, done := applySessionConfig(fl, surfaceSkills, stderr); done {
 		return code
 	}
 	req, rerr := skillsRequest(fl, dirs)

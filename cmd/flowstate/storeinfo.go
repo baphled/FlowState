@@ -26,7 +26,7 @@ func routeStore(args []string, stdout, stderr *os.File) (int, bool) {
 		writeError(stderr, fmt.Errorf("%w: unexpected argument %q", errUsageCmd, rest[0]))
 		return exitUsage, true
 	}
-	if code, done := applySessionConfig(fl, stderr); done {
+	if code, done := applySessionConfig(fl, surfaceStore, stderr); done {
 		return code, true
 	}
 	return cmdStoreInfo(fl.db, stdout, stderr), true
