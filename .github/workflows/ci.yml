@@ -227,6 +227,10 @@ jobs:
         if: matrix.os != 'ubuntu-latest'
         run: make test
 
+      # make test leaves the e2e specs to make test-e2e (PLAN-SDLC-001/CISPEED1), so run them on every platform here too.
+      - name: Run CLI end-to-end matrix suite
+        run: make test-e2e
+
   coverage:
     name: Coverage
     needs: [scope]
