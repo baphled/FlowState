@@ -18,9 +18,10 @@ VALID = {
 SENSITIVE = [".github/workflows/release.yml", "go.mod", "go.sum",
              "scripts/admission_service.py", "scripts/requirements-admission.txt"]
 GLOBS = [".github/**", ".githooks/**", "rules/**", "Makefile", "go.mod", ".env.ci", "reconcile.json",
-         "scripts/base_checkers.py", "scripts/reconcile_*.py", "scripts/admission_*.py",
+         "scripts/base_checkers.py", "scripts/reconcile_*.py", "scripts/release_*.py", "scripts/admission_*.py",
          "scripts/review_*.py", "scripts/status_issuer.py", "scripts/requirements-admission.txt",
-         "scripts/tests/test_reconcile_*.py", "scripts/tests/test_admission_*.py",
+         "scripts/tests/test_reconcile_*.py", "scripts/tests/test_release_*.py",
+         "scripts/tests/test_admission_*.py",
          "scripts/tests/test_base_checkers.py"]
 GATE_KEYS = {"plan_approval_public_key": "", "activation_ref": "", "system_one_model": "",
              "release_sensitive_paths": SENSITIVE, "protected_globs": GLOBS}
