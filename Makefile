@@ -5,7 +5,7 @@ export FLOWSTATE_PR_MAX_LINES
 
 .PHONY: all build run test test-e2e fmt lint check clean help ai-commit check-ai-attribution list-ai-commits install-tools check-pr-size check-size-live install-hooks check-python-contract
 .PHONY: check-admission-commits check-admission merge-pr preflight preflight-guard
-.PHONY: reconcile check-reconciliation
+.PHONY: reconcile check-reconciliation session-gate
 .PHONY: package-admission-runner install-admission-runner admission-runner-start admission-runner-stop admission-runner-status
 
 package-admission-runner: ## Package committed admission runner and its pinned dependency manifest
@@ -214,7 +214,7 @@ worktree-remove: ## Remove feature worktree (NAME=feature-name)
 # Development
 #
 
-session-start: admission-runner-start reconcile ## Start development session; fail when the admission runner cannot start or the reconcile gate refuses
+session-start: admission-runner-start session-gate ## Start development session; fail when the admission runner cannot start or the reconcile gate refuses
 	@echo "FlowState Development Session"
 	@echo "============================="
 	@echo ""
@@ -229,7 +229,16 @@ session-start: admission-runner-start reconcile ## Start development session; fa
 		echo "Ollama: not installed"; \
 	fi
 	@echo ""
-	
+
+# The gate half of session-start (the runner start needs systemctl, so this part is testable alone): check the gate's
+# `cryptography`, export GH_TOKEN, then run `session` (no PACKET) or `dispatch` (PACKET=<id>, HEAD already bound to it).
+# The gate needs cryptography, which the admission runner's own virtualenv has; use that interpreter when it exists.
+ADMISSION_PY ?= $(firstword $(wildcard $(HOME)/.local/share/flowstate-admission/venv/bin/python) python3)
+
+session-gate:
+	@$(ADMISSION_PY) -c "import cryptography" 2>/dev/null || { echo "session-start: $(ADMISSION_PY) lacks cryptography; run make install-admission-runner, or set ADMISSION_PY to a Python with scripts/requirements-admission.txt installed (the runner virtualenv is ~/.local/share/flowstate-admission/venv)" >&2; exit 1; }
+	@token="$${GITHUB_TOKEN:-$${GH_TOKEN:-$$(gh auth token 2>/dev/null)}}"; [ -n "$$token" ] || { echo "session-start: no GITHUB_TOKEN, GH_TOKEN or gh login; set one" >&2; exit 1; }; \
+	export GH_TOKEN="$$token"; $(ADMISSION_PY) -B -m scripts.reconcile_gate --checkpoint $(if $(PACKET),dispatch,session) --packet "$(PACKET)" --candidate "$(or $(CANDIDATE_SHA),$(shell git rev-parse HEAD))"
 
 #
 # AI Attribution

@@ -6,14 +6,13 @@ its import path reaches the advisor. `decide(world, context)` decides over injec
 
 Decision order, fixed: (1) identity; (2) the live target, resolved twice in the checkpoint's context, a failing try
 repeated at most `retry` times; (3) evidence freshness; (4) binding and approval; (5) to (8) scope, dependencies,
-duplicate work and release disposition through `reconcile_scope.check_packet`; (9) upstream drift from the baseline
-to the live target, classified against the packet's watched patterns; (10) the decision. `current` and
-`non_material` allow; `material` and `indeterminate` block; the record is emitted and cached either way.
+duplicate work and release disposition through `reconcile_scope.check_packet`; (9) upstream drift, classified
+against the packet's watched patterns; (10) the decision. `current` and `non_material` allow; `material` and
+`indeterminate` block; the record is emitted and cached either way.
 
-A cached record is never authority, because a local file is unauthenticated: every check runs again on every call.
-A head exempt through a valid activation record has no packet record, so only identity and the resolved target are
-checked; the `ci` context and the release checkpoints likewise run no Dropbox-backed check, and neither writes a
-record. A refused check raises ReconcileError naming its reason; an admission failure keeps its message, any other
+A cached record is never authority: every check runs again on every call. A head exempt through a valid activation
+record has no packet record, so only identity and the resolved target are checked; the `ci` context, the release
+checkpoints and `session` (no packet, so no Dropbox reader or record) likewise run no Dropbox-backed check. A refused check raises ReconcileError naming its reason; an admission failure keeps its message, any other
 exception is named by its type only, and `main` exits 1 on any of them and 2 on a usage error.
 """
 import argparse
@@ -43,7 +42,7 @@ TABLE = {
     "pre-push": ("hook", "integration_branch", True, False), "closeout": ("hook", "integration_branch", True, False),
     "preflight": ("merge_script", "integration_branch", True, True), "pre-merge": ("runner", "integration_branch", True, True),
     "release-prepare": ("merge_script", "release_branch", False, False), "release-publish": ("merge_script", "release_branch", False, False),
-    "release-verify": ("merge_script", "release_branch", False, False),
+    "release-verify": ("merge_script", "release_branch", False, False), "session": ("hook", "integration_branch", False, False),
 }
 ALLOWED, VERDICT = ("current", "non_material"), ("blocked", "allowed")
 ACTIVATION, ACTIVATION_KEYS = "flowstate-activation-v1", frozenset(("record_type", "exempt", "issued_at", "attestation"))
@@ -228,11 +227,11 @@ def main(argv=None):
         parser.add_argument("--" + name, required=True)
     parser.add_argument("--config", default=os.path.join(ROOT, "reconcile.json"), help="the reconcile configuration")
     args = parser.parse_args(argv)
-    if args.checkpoint not in TABLE:
-        parser.error("--checkpoint must be one of " + ", ".join(TABLE))
+    if args.checkpoint not in TABLE or bool(args.packet) == (args.checkpoint == "session"):
+        parser.error("--checkpoint must be one of %s, with a --packet unless it is session, which takes none" % ", ".join(TABLE))
     try:
         world = World(load_config(args.config), args.checkpoint, args.packet, args.candidate, GitSource(os.getcwd()),
-                      _sync_root(PRIVATE), CACHE, lambda: datetime.now(timezone.utc))
+                      lambda reference: _sync_root(PRIVATE)(reference), CACHE, lambda: datetime.now(timezone.utc))
         record, note = decide(world)
     except Exception as error:  # the gate exits non-zero on any exception
         print("reconcile %s blocked: %s" % (args.checkpoint, error), file=sys.stderr)
