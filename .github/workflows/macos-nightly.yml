@@ -1,0 +1,31 @@
+name: macOS nightly (next)
+
+# D-SDLC-20: macOS does not gate pull requests to next. It runs on every push to next (ci-next.yml)
+# and here, nightly. GitHub runs scheduled workflows from the default branch (main), so this file
+# starts running once a release has carried it to main; it always tests the tip of next.
+on:
+  schedule:
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Test (macos-latest, nightly)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: next
+
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: go.mod
+
+      - name: Run Go tests with race detection
+        run: make test
+
+      - name: Run CLI end-to-end matrix suite
+        run: make test-e2e
