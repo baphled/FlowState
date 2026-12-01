@@ -5,7 +5,7 @@ type: adr
 status: accepted
 adr_group: Go CLI
 created: 2026-11-18
-modified: 2026-11-19T21:20
+modified: 2026-12-01T12:00
 deciders:
   - Engineering Team
 consulted:
@@ -33,10 +33,11 @@ aliases:
 
 ## Status
 
-**Accepted** — 2026-11-18. Landed as PR #295. Completes the last unchecked item in the Dropbox
-  `CLI-AND-API-CONTRACT.md` §5 done checklist. The contract-testing philosophy descends from [[ADR - BDD Declarative
-  Steps]] and the testing strategy in [[ADR - Testing Strategy]]; the owning-layer constraint that shaped the design
-  is recorded in [[ADR - Owning-Layer Boundary: CLI Wires Application Only]].
+**Accepted** — 2026-11-18. Landed as PR #295. Written to complete the Dropbox `CLI-AND-API-CONTRACT.md` §5 done
+  checklist; at 7aa3298a (1 December 2026) the four items in that file's §5 are still unchecked, and the contract says
+  "generated schemas" where this ADR chose hand-authored ones. The contract-testing philosophy descends from
+  [[ADR - BDD Declarative Steps]] and the testing strategy in [[ADR - Testing Strategy]]; the owning-layer
+  constraint that shaped the design is recorded in [[ADR - Owning-Layer Boundary: CLI Wires Application Only]].
 
 ## Context
 
@@ -44,7 +45,8 @@ aliases:
 
 `CLI-AND-API-CONTRACT.md` §5 states: "--json output of every command validates against generated schemas." Before PR
   #295, no schema validation existed. The `--json` output shapes were defined only by the Go code that produced them —
-  `sessionJSON` in `cmd/flowstate/sessioncmds.go` and the `writeJSON` event envelope in `cmd/flowstate/sessionrun.go`
+  `sessionJSON` in `cmd/flowstate/sessioncmds.go` and the `writeJSON` event envelope (the helper is defined
+  in `cmd/flowstate/sessioncmds.go`)
   — with no independent verification that emitted JSON matched the expected structure.
 
 ### The risk this closes
@@ -54,7 +56,7 @@ Without schema validation, a refactoring could silently rename a field, drop a r
   exposure is highest on the two machine-parseable interfaces every downstream consumer touches:
 
 - the **event envelope** (seven pinned fields including the payload SHA-256 that replay integrity depends on), and
-- the **session record** (eight fields, the unit of `session list`/`session inspect` output).
+- the **session record** (eight fields when written, nine now; the unit of `session list`/`session inspect` output).
 
 ### Why now
 
@@ -101,6 +103,22 @@ PR #295 shipped the first six keys. `session-budget` followed with the budget sn
   outcomes are heterogeneous (`any` at the write site), while `ok` and `valid` are pinned to the literal `true` with
   `const` — the commands only ever emit those flags on their success path.
 
+> **Implementation status at 7aa3298a (1 December 2026):** two claims in this ADR hold only in part.
+>
+> - **Real output.** Of the schema keys that existed when this ADR was written, only `session-budget` is validated
+>   against real CLI stdout. The other `cli_test.go` specs validate hand-typed literals, and `session-cancel` and
+>   `session-replay` have no `validateAgainst` call. Renaming a field in the emitting code therefore fails no CLI
+>   schema spec for those keys. Six keys are validated against real HTTP handler responses in
+>   `internal/server/server_test.go`, which is not CLI output. Later keys (`session-unlock`, `store-info`,
+>   `agents-list`) are validated against real output and are the pattern to copy.
+> - **Coverage.** There is not one key per command output. `skills list`, `skills validate`, `session close`,
+>   `session run` and the `serve` listen line have no key in `schemas/cli.json`.
+>
+> Array-shaped keys (`session-list`, `session-events`, `session-replay`, `receipt-validate`) describe a list, but the
+> CLI writes one object per line (NDJSON); the HTTP specs wrap the lines in `[...]` before validating. The key count,
+> the session-record field count (nine, with `parent_id`) and the schema count in this ADR have grown since it was
+> written; `schemas/cli.json` is the authority.
+
 ### The event envelope schema
 
 The envelope is the most constrained object in the file. It requires all seven projection fields — `session_id`,
@@ -109,6 +127,9 @@ The envelope is the most constrained object in the file. It requires all seven p
   so additive drift is caught as loudly as destructive drift.
 
 ### Where validation runs
+
+> **Implementation status at 7aa3298a (1 December 2026):** see the note above: validation runs against real output
+> only for some keys.
 
 Validation runs in the e2e suite (`cmd/flowstate` Ginkgo specs) against real command output captured through the built
   binary. It runs at test time only; there is no runtime validation in the binary itself. The schemas ship in the
@@ -127,16 +148,21 @@ A reflection-based generator (`invopop/jsonschema`) was attempted first. It viol
 
 ### Positive
 
-1. **The contract sentence is true.** Every command's `--json` output is verified against a committed schema on every
-  CI run.
-2. **Shape drift fails loudly.** Field addition, removal, or type change breaks the validation spec immediately —
-  including additive drift, which golden files would tolerate.
+1. **The contract sentence is true for the covered shapes.** Every shape that has a key in `schemas/cli.json` is
+  a contract, but having a key is not the same as CI exercising it: `session-cancel`, `session-replay` and
+  `serve-health` have no schema-validation spec in the CLI or server tests. Of the keys that are exercised, some are
+  checked against hand-typed literals rather than real output (see the note under Schema inventory), and some
+  commands have no key at all.
+2. **Shape drift fails loudly where output is validated.** Field addition, removal, or type change breaks the
+  validation spec immediately for keys checked against real output — including additive drift, which golden files
+  would tolerate.
 3. **Executable interface documentation.** `schemas/cli.json` is the canonical statement of the CLI's
   machine-parseable surface; consumers can pin against it.
 4. **Zero production overhead.** The validator is a test-only dependency; the binary's import graph is unchanged
   (verified by the code-contract gate).
 5. **Replay integrity is schema-pinned.** The envelope's `payload_sha256` field is required by schema, so a refactor
-  that drops it fails tests rather than silently weakening replay.
+  that drops it fails the specs that validate the envelope against real output rather than silently weakening
+  replay.
 
 ### Negative
 
@@ -216,8 +242,8 @@ A reflection-based generator (`invopop/jsonschema`) was attempted first. It viol
 
 ## Sources
 
-- `schemas/cli.json` — the eleven schema keys (six from PR #295, plus `session-budget` and the four schema-parity
-  keys); envelope requires seven fields with `additionalProperties: false`.
+- `schemas/cli.json` — 19 schema keys at 7aa3298a (eleven when written: six from PR #295, plus `session-budget` and
+  the four schema-parity keys); envelope requires seven fields with `additionalProperties: false`.
 - `go.mod:11` — `github.com/santhosh-tekuri/jsonschema/v6 v6.0.3` (test dependency).
 - `cmd/flowstate/schemagen*.go` — absent; the abandoned generator's removal is verified by the file not existing and
   by PR #295's diff.
@@ -226,6 +252,6 @@ A reflection-based generator (`invopop/jsonschema`) was attempted first. It viol
 
 ## Related Plans
 
-- *Completed:* PR #295; contract §5 checklist now fully checked.
+- *Completed:* PR #295; the contract §5 checklist is not yet checked in the Dropbox file.
 - *Possible follow-up:* value-semantics validators (RFC3339, SHA-256 format) as schema `format` assertions if
   downstream consumers need them; deliberately deferred.
