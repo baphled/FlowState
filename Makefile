@@ -90,9 +90,8 @@ clean: ## Clean build artifacts
 # Testing
 #
 
-test: ## Run legacy Go tests and parallel Ginkgo suites during migration
-	$(GOTEST) -race -count=1 ./...
-	$(GOCMD) run github.com/onsi/ginkgo/v2/ginkgo -r --procs=$(GINKGO_PROCS) --compilers=$(GINKGO_COMPILERS) --randomize-all --randomize-suites --fail-on-pending --fail-on-empty --keep-going --race --timeout=12m
+test: ## Run every non-e2e Ginkgo spec once, with the race detector (make test-e2e runs the e2e specs; make check runs both)
+	$(GOCMD) run github.com/onsi/ginkgo/v2/ginkgo -r --procs=$(GINKGO_PROCS) --compilers=$(GINKGO_COMPILERS) --randomize-all --randomize-suites --fail-on-pending --fail-on-empty --keep-going --race --label-filter='!e2e' --timeout=12m
 
 test-e2e: ## Run the CLI end-to-end matrix suite against the real built binary
 	$(GOCMD) run github.com/onsi/ginkgo/v2/ginkgo --procs=$(GINKGO_PROCS) --compilers=$(GINKGO_COMPILERS) --label-filter=e2e --fail-on-pending --race --timeout=8m ./cmd/flowstate

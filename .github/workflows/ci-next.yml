@@ -321,8 +321,10 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: make check-documentation BASE_SHA="$BASE_SHA"
 
-      - name: Run make check
-        run: make check
+      # The tests run once, in the test job (PLAN-SDLC-001/CISPEED1). make lint runs go vet here; staticcheck and the
+      # other linters run in the golangci-lint step below.
+      - name: Run go vet
+        run: make lint
 
       - name: Run golangci-lint
         uses: golangci/golangci-lint-action@4afd733a84b1f43292c63897423277bb7f4313a9 # v8
