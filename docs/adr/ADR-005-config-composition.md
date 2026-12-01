@@ -5,7 +5,7 @@ type: adr
 status: accepted
 adr_group: Go CLI
 created: 2026-11-18
-modified: 2026-11-18T21:40
+modified: 2026-12-01T12:00
 deciders:
   - Engineering Team
 consulted:
@@ -108,6 +108,14 @@ The `config_sha256` column is the determinism pin. Two sessions created from the
 Flags win over config; config wins over nothing (there are no other defaults). A config file that sets nothing a flag
   sets changes nothing that invocation.
 
+> **Implementation status at 7aa3298a (1 December 2026):** the built-in defaults in the table are not all true.
+> There is no built-in allowlist: with no `tool_allowlist` and no `--allow`, the allowlist is empty and the run takes
+> the single-turn path with no tools (`exec.run` is not on by default). `--budget` is optional, and zero means
+> uncapped, so "flag required" is wrong. "There are no other defaults" also contradicts the `./flowstate.db` row. A
+> config file that sets nothing a flag sets still changes `config_source`, and so the hash. A session started with
+> `session run --task` is created with an empty `config_sha256` and a fixed provider, so "pinned on the session" has
+> that exception.
+
 ### Composition hash
 
 The hash is SHA-256 over a sorted-key, whitespace-free JSON object:
@@ -137,6 +145,12 @@ The loader rejects any object key matching `(?i)key|token|secret|password` at an
 The loader uses `json.Decoder.DisallowUnknownFields()`. A misspelled or extraneous field exits 4. This prevents silent
   drift — a config with `defaultProvider` (camelCase) fails loudly rather than being silently ignored, which would
   produce zero-config behaviour while the operator believes config is active.
+
+> **Implementation status at 7aa3298a (1 December 2026):** the schema has grown beyond five keys: `compaction`
+> (ADR-010), `skills_*` (ADR-013 D16) and `failover_*` (ADR-014 D2). The ambient file refuses the skills and failover
+> keys, and the optional skills and failover parts join the hash only when set. `compaction` is the exception: it is
+> not a hash input (`cmdNew` passes only the effective skills and failover), so changing it leaves the hash unchanged.
+> The hash example above shows `./flowstate.db`; the canonical form is `filepath.Clean`, so the value is `flowstate.db`.
 
 ### Where resolution lives
 
@@ -212,6 +226,11 @@ All resolution (ambient lookup, precedence merge, hash computation) lives in `cm
 **Rejected.** Field-by-field merging makes "what wiring did I get?" depend on which fields are present — the hash
   would encode the merge result but not the intent, and two different configs could produce identical wiring.
   All-or-nothing resolution keeps the mapping from config content to wiring injective.
+
+> **Implementation status at 7aa3298a (1 December 2026):** the Decision does not follow this alternative. Every
+> `cliConfig` field is optional and resolved independently, partial configs are accepted, and `default_budget` never
+> enters the hash, so the mapping is not injective. The verdict above records the reasoning at the time; a new key
+> follows the Decision and the code, not this alternative.
 
 ## Cross-links
 

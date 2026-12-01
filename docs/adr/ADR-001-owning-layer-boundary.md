@@ -5,7 +5,7 @@ type: adr
 status: accepted
 adr_group: Go CLI
 created: 2026-11-18
-modified: 2026-11-19T21:30
+modified: 2026-12-01T12:00
 deciders:
   - Engineering Team
 consulted:
@@ -33,7 +33,9 @@ aliases:
 
 ## Status
 
-**Accepted** — 2026-11-18. Enforced by `scripts/check_code_contract.py` on every changed production Go file. Surfaced
+**Accepted** — 2026-11-18. Boundary invariant 1 is amended by [[ADR - Transport Adapter Packages]] (ADR-007): `cmd`
+  may also import `internal/server`. Enforced by `scripts/check_code_contract.py` on every changed production Go file
+  and by the `depguard` rule `cli` in `.golangci-contract.yml`. Surfaced
   as a gate failure during the config-composition packet and corrected in the owning-layer prerequisite PR (#290).
   This ADR records the Go CLI's instantiation of the owning-layer principle; the prototype-scale statement of the same
   principle lives in [[ADR - App Composition Root Boundary]] and [[ADR - CLI TUI Business Logic Separation]].
@@ -142,6 +144,15 @@ The store type is aliased in app (`type Store = store.Store` in `internal/app/tu
   violates the layer rules. A violation in any file in the PR's changed-file set blocks the merge via the Lint &
   Format check. The gate is fail-closed: an unreachable checker fails the check rather than passing it.
 
+> **Implementation status at 7aa3298a (1 December 2026):** the wrapper table above describes the four wrappers as
+> first written. `ListSessions`, `InspectSession` and `CloseSession` are not pure delegation (they call `session.List`,
+> `session.Inspect` and `session.Close` and settle reservations), `session replay` does not use `InspectSession`, and
+> many more wrappers now exist. The type-alias seam is wider than "DB-path plumbing": cmd production code calls store
+> methods through `*app.Store` (for example in `sessioncmds.go`, `replaycmds.go` and `sessionrun.go`), and no rule in
+> this ADR says whether that is permitted. It is recorded here as current practice, not as a decision. The checker is
+> `go/ast`-based (`scripts/code-contract/imports.go`), not a regex, and `depguard` is also in force for cmd; see the
+> note under Alternative E.
+
 ### Boundary invariants
 
 1. **cmd imports only `internal/app` (plus stdlib and the CLI framework).** No exceptions for "just this one call".
@@ -150,6 +161,14 @@ The store type is aliased in app (`type Store = store.Store` in `internal/app/tu
 3. **Whole-file checking.** Any touched file must be fully conformant; violations cannot hide in untouched regions of
   modified files.
 4. **The alias seam is one-way.** `app.Store` may alias a store type; store may never alias or import app.
+
+> **Implementation status at 7aa3298a (1 December 2026):** invariant 1 is amended by ADR-007, so cmd may also import
+> `internal/server`; the checker allows exactly `internal/app` and `internal/server` from the module
+> (`scripts/code-contract/imports.go`, `.golangci-contract.yml`), and the "CLI framework" allowance has no basis in
+> either. Invariant 2 does not hold for session creation: the provider, model and allowlist resolution and the
+> composition hash are computed in cmd (`cmd/flowstate/config.go`, called from `sessioncmds.go`), and `CreateSession`
+> receives the hash as `configSHA`. ADR-005 and `rules/ARCHITECTURE.md` record that placement. Wrapper-level
+> composition remains an owner decision this ADR does not make.
 
 ## Consequences
 
@@ -162,6 +181,8 @@ The store type is aliased in app (`type Store = store.Store` in `internal/app/tu
 3. **The whole-file gate catches accretion.** Any future violation surfaces the moment its file is touched —
   demonstrated empirically by this very correction.
 4. **Store refactors are invisible to cmd.** The store's API can evolve behind the four wrappers plus the alias.
+  (At 7aa3298a this holds only for the operations the wrappers cover; cmd also calls store methods through
+  `*app.Store`.)
 
 ### Negative
 
@@ -212,6 +233,10 @@ The store type is aliased in app (`type Store = store.Store` in `internal/app/tu
   the exact PR diff, and produces the failure message the team knows. Adding a parallel lint dependency for the same
   guarantee is duplication. Revisit if the checker's regex approach proves insufficient for deeper rules.
 
+> **Implementation status at 7aa3298a (1 December 2026):** a `depguard` rule for cmd is now in force alongside the
+> checker (`.golangci-contract.yml`, described in `rules/ARCHITECTURE.md`), and the checker is `go/ast`-based, not a
+> regex. A change to the cmd allowlist must edit both places. The verdict above is unchanged.
+
 ## Cross-links
 
 ### Sibling ADRs (Go CLI group)
@@ -237,10 +262,13 @@ The store type is aliased in app (`type Store = store.Store` in `internal/app/tu
 - `cmd/flowstate/sessioncmds.go` at `0aeb26aa^` — pre-correction imports (`internal/session`, `internal/store`) and
   `session.Create(..., "", task)` call.
 - `cmd/flowstate/sessioncmds.go` at `0aeb26aa` (PR #290) — post-correction: sole project import is `internal/app`.
-- `internal/app/sessioncmd.go:16-35` — the four wrappers.
-- `internal/app/turn_types.go:60` — `type Store = store.Store` alias.
-- `scripts/check_code_contract.py` — whole-file import-contract checker wired into Lint & Format.
-- Dropbox `rules/ARCHITECTURE.md` — owning-layer table (source of the contract).
+- `internal/app/sessioncmd.go` — the four original wrappers (`CreateSession`, `ListSessions`, `InspectSession`,
+  `CloseSession`).
+- `internal/app/turn_types.go` — `type Store = store.Store` alias.
+- `scripts/check_code_contract.py` — wrapper for the `go/ast` checker in `scripts/code-contract/`, wired into Lint &
+  Format.
+- `rules/ARCHITECTURE.md` (in this repository) — owning-layer table (source of the contract). The `[[...]]` links in
+  this ADR point at prototype notes that do not resolve in the repository; they are historical context only.
 - PR #290 (correction), PR #292 (config composition; the packet that surfaced the violation).
 
 ## Related Plans

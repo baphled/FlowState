@@ -5,7 +5,7 @@ type: adr
 status: accepted
 adr_group: Go CLI Governance
 created: 2026-11-18
-modified: 2026-11-18T21:40
+modified: 2026-12-01T12:00
 deciders:
   - Repository Owner
 consulted:
@@ -137,13 +137,19 @@ The signed review record must reference its review-execution receipt **by Dropbo
 
 ### Positive
 
-1. **Every `next` tip carries verifiable, parent-bound evidence.** The chain commit → trailer → Dropbox record →
-  signed review → exact head is mechanically checkable end to end.
-2. **The tooling fails closed.** Every abort fires before the merge; no partial state exists. The five-incident streak
-  cannot recur while `make merge-pr` is the merge path.
+1. **Every `next` tip carries a verifiable evidence reference.** The chain commit → trailer → Dropbox record →
+  signed review → exact head is checkable. Parent binding (`base_sha`) is checked only on PR-branch commits, by the
+  pre-push hook and the admission runner. The CI guard checks trailer count and shape, and nothing re-checks the squash
+  tip's binding; for a multi-commit PR the tip copies the head commit's trailer, so its record covers that commit's
+  diff (`rules/MERGE_ADMISSION.md` and `rules/STATUS_ISSUER.md` state that the merge boundary is not enforced by
+  those modules).
+2. **The tooling fails closed.** Every abort in `scripts/merge_pr.sh` fires before the merge, so the tool leaves no
+  partial state. The five-incident streak cannot recur through `make merge-pr`, but a raw `gh pr merge` is not
+  re-verified after the fact.
 3. **Traceability without API calls.** `git log` answers "which PR?" for every tip.
-4. **Drift is detectable.** A rebase or amend invalidates the exact-head admission check by construction — the runner
-  compares the status's head SHA to the PR's current head.
+4. **Drift is detectable.** A rebase or amend invalidates the exact-head admission check: `merge_pr.sh` compares the
+  status's head SHA to the PR's current head before merging. The merge call itself has no `--match-head-commit`, so a
+  head that moves between that check and the merge is not caught (tracked by PLAN-SDLC-001 WIRING2).
 
 ### Negative
 
@@ -151,8 +157,10 @@ The signed review record must reference its review-execution receipt **by Dropbo
   possible but produces tips the guard rejects.
 2. **The Dropbox record must exist before merge.** The merge tool cannot mint evidence; the attestation flow (review →
   execution receipt → upload) is a prerequisite sequence.
-3. **The trailer gate is structural, not semantic.** The guard verifies the reference shape and parent binding; it
-  does not judge whether the underlying review was *good* — that is the reviewer session's job, corroborated by
+3. **The trailer gate is structural, not semantic.** The CI guard verifies the reference shape (trailer count, form and
+  an optional mount lookup); it does not compare `base_sha`, which only the pre-push hook and the runner check on
+  PR-branch commits. It does not judge whether the underlying review was
+  *good* — that is the reviewer session's job, corroborated by
   transcript checks at attestation time.
 4. **Squash-only.** The policy admits no rebase or merge-commit path for PRs; contributors preferring linear
   multi-commit history lose it on `next`.
@@ -190,6 +198,10 @@ The signed review record must reference its review-execution receipt **by Dropbo
 **Rejected as impractical.** The trailer references a Dropbox record keyed by the commit's SHA and parent — neither
   exists until the commit is created. A pre-commit hook would have to mint evidence for a SHA that will change with
   any amend. The enforcement point is correctly at merge time, when the final SHA is known.
+
+> **Implementation status at 7aa3298a (1 December 2026):** the record carries only `base_sha`, not the commit's own
+> SHA, and the commit helper attaches the trailer before the commit exists. The rejection stands for the other reasons
+> given.
 
 ### E. Trust CI status alone (no trailer; the check run is the evidence)
 

@@ -5,7 +5,7 @@ type: adr
 status: accepted
 adr_group: Go CLI
 created: 2026-11-25
-modified: 2026-11-29
+modified: 2026-12-01T12:00
 deciders:
   - Engineering Team
 consulted:
@@ -42,7 +42,9 @@ the protected-directory option (read at `6932c953`); the lines have moved since,
 `requires_skills`) in #531; the docs packet 6 is not done. Where the code refines or departs from a decision, the
 paragraph says so in an **Amended** or **Built** sentence, a D-row is edited in place, and the Implementation notes
 under Consequences list the rest. Line cites outside the Context are not refreshed either: find them by symbol. The
-status is Accepted under the owner's delegation (every packet but the docs packet is merged).
+status is Accepted under the owner's delegation (every packet but the docs packet is merged). **Not built at
+7aa3298a (1 December 2026):** the start-time check that a root session with a non-empty `skills_default` lists
+`skill.load` on its effective allowlist (see Validation and Implementation notes); it has no owning packet yet.
 
 ## Context
 
@@ -335,6 +337,11 @@ copying, with those 8 reported by `validate`. The eight need a header fix; FlowS
   `config_invalid`. A swarm packet's `requires_skills` is checked against the profile of its `role` the same way
   (the role's `skills` offer set and `tools`). The root session has no `requires_skills` source: its only skill
   setting is `skills_default`, which offers and requires nothing.
+
+> **Implementation status at 7aa3298a (1 December 2026):** the root-session check in this bullet is not built. A root
+> with `skills_default` and no `skill.load` on its allowlist starts without a `config_invalid` refusal, and the tool
+> is offered only when allowlisted. Profile validation is built. The README describes the real behaviour.
+
 - **When discovery is read, and what a change does.** Discovery is re-read **once per provider turn** (before the
   request is built; one snapshot serves that turn's prompt block and gate) and at resume. A `skill.loaded` counts
   only if its `sha256` equals the hash **from that discovery**. `skill.load` always reads the file fresh and records
@@ -564,6 +571,10 @@ Refinements the code made that did not fit a paragraph above (PRs as in the pack
   files each turn.
 - **Warnings.** A prefix that matches no loaded skill and a profile offered more than 64 skills are warnings of
   `checkProfileSkills`; a run drops them, and the README says they are not printed yet.
+- **Root `skill.load` check (not built).** Packet 4's row lists "validation that a profile or root offering skills
+  lists `skill.load`" as merged; only the profile half was built. The root half has no owner packet and needs an owner
+  decision: build it, or amend the Validation rule. `agents validate` also does not yet print the prefix and
+  64-skill warnings, and the skills flags are not on `serve` (the README lists both as unbuilt).
 - **Packet 5b (#531).** The oracle row below says a child that is refused, loads, then proceeds "is not
   admitted" as a failure of the spec: read it as "fails if such a child is rejected". D12's prose is the rule: that
   child is admitted and one that never loaded a required skill is not. `skill.load` is itself exempt from "the first
