@@ -49,6 +49,15 @@ jobs:
       - name: Install pinned admission cryptography dependency
         run: python3 -m pip install -r scripts/requirements-admission.txt
 
+      - name: Run gate and policy suites
+        run: |
+          make check-reconciliation
+          python3 -B -m unittest discover -s scripts/tests -p test_base_checkers.py -v
+          python3 -B -m unittest discover -s scripts/tests -p test_check_commit_subject.py -v
+          python3 -B -m unittest discover -s scripts/tests -p test_pr_review_budget.py -v
+          python3 -B -m unittest discover -s scripts/tests -p test_security_workflow.py -v
+          python3 -B -m unittest discover -s scripts/tests -p test_ci_coverage.py -v
+
       - name: Test merge admission and negative controls
         run: |
           python3 -B -m unittest discover -s scripts/tests -p 'test_admission_*.py' -v
