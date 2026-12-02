@@ -71,6 +71,25 @@ var _ = Describe("BuildFailoverChain", func() {
 		Expect(chain.Candidates).To(HaveLen(2))
 	})
 
+	It("drops a later candidate that is the same provider under an alias", func() {
+		req.Identity = FailoverCandidate{Provider: "zai", Model: "glm-4.7"}
+		req.Keys.Chain = []string{"z.ai/glm-4.7", "z.ai/glm-5.2"}
+		chain, err := build()
+		if err != nil {
+			panic(err)
+		}
+		Expect(chain.Candidates).To(HaveLen(2))
+	})
+
+	It("keeps the first spelling of an aliased candidate", func() {
+		req.Keys.Chain = []string{"zai/glm-5.2", "z.ai/glm-5.2"}
+		chain, err := build()
+		if err != nil {
+			panic(err)
+		}
+		Expect(chain.Candidates).To(Equal([]FailoverCandidate{req.Identity, {Provider: "zai", Model: "glm-5.2"}}))
+	})
+
 	It("drops a fallback equal to the head", func() {
 		chain, err := build()
 		if err != nil {
