@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -20,7 +21,9 @@ import (
 
 	"github.com/baphled/flowstate/internal/app"
 	"github.com/baphled/flowstate/internal/provider"
+	"github.com/baphled/flowstate/internal/provider/anthropic"
 	"github.com/baphled/flowstate/internal/provider/zai"
+	"github.com/baphled/flowstate/internal/server"
 	"github.com/baphled/flowstate/internal/store"
 )
 
@@ -622,5 +625,137 @@ var _ = Describe("Serve run refused by a user.prompt hook (ADR-012 packet 4a)", 
 		data, err := io.ReadAll(run.Body)
 		must(err)
 		Expect(strings.Count(string(data), `"type":"hook.result"`)).To(Equal(2))
+	})
+})
+
+// failoverHead is the serve spec's head provider: it fails with a rate limit and cancels the run as it does, or
+// serves one delta, as its cancel is set or not.
+type failoverHead struct {
+	scriptedStreamer
+	cancel context.CancelFunc
+}
+
+func (h *failoverHead) Stream(ctx context.Context, req *provider.ChatRequest) <-chan provider.StreamEvent {
+	if h.cancel == nil {
+		return h.scriptedStreamer.Stream(ctx, req)
+	}
+	h.cancel()
+	return (&scriptedStreamer{events: []provider.StreamEvent{{Err: provider.NewFailure(provider.ClassRateLimit, 429, fmt.Errorf("slow down"))}}}).Stream(ctx, req)
+}
+
+var _ = Describe("Serve run on a failover chain", func() {
+	const subscriptionFallback = "anthropic/claude-sonnet-5-5"
+	var (
+		st   *app.Store
+		sess *app.Session
+		fl   *flags
+		head *failoverHead
+	)
+
+	BeforeEach(func() {
+		db := filepath.Join(GinkgoT().TempDir(), "serve.db")
+		var err error
+		st, err = app.OpenStore(db)
+		must(err)
+		DeferCleanup(func() { _ = st.Close() })
+		sess, err = app.CreateSession(context.Background(), st, "z.ai", "glm-5.3", app.DefaultHarness, "3f7a", "greet")
+		must(err)
+		head = &failoverHead{scriptedStreamer: scriptedStreamer{events: []provider.StreamEvent{{Content: "hi"},
+			{Kind: provider.StreamEventFinish, FinishReason: "stop"}}}}
+		old := providerResolver
+		providerResolver = func(name string) (provider.Provider, error) {
+			if name == "anthropic" {
+				return anthropic.NewSubscription("claude", nil), nil
+			}
+			return head, nil
+		}
+		DeferCleanup(func() { providerResolver = old })
+		window := 1_000_000 // compaction.context_window makes the window rule (D12) vacuous: D9 is what is under test
+		retries := 1
+		fl = &flags{db: db, dbSet: true, config: cliConfig{
+			DefaultProvider: "z.ai", DefaultModel: "glm-5.3", Compaction: app.CompactionConfig{ContextWindow: &window},
+			FailoverChain: []string{subscriptionFallback}, FailoverRetries: &retries,
+			FailoverStatePath: filepath.Join(GinkgoT().TempDir(), "health.json"),
+		}}
+	})
+
+	It("refuses a request with max_turns above zero when the chain holds the subscription route", func() {
+		_, err := serveRun(context.Background(), st, fl, sess.ID, server.RunOptions{MaxTurns: 3})
+		Expect(err).To(MatchError(ContainSubstring("subscription route")))
+	})
+
+	It("refuses that request as config_invalid", func() {
+		_, err := serveRun(context.Background(), st, fl, sess.ID, server.RunOptions{MaxTurns: 3})
+		Expect(errors.Is(err, app.ErrConfigInvalid)).To(BeTrue(), "got %v", err)
+	})
+
+	It("runs a request with no max_turns on the same chain", func() {
+		events, err := serveRun(context.Background(), st, fl, sess.ID, server.RunOptions{})
+		must(err)
+		Expect(events[len(events)-1].Type).To(Equal("turn.end"))
+	})
+
+	Context("a request cancelled as its provider call fails", func() {
+		var err error
+		BeforeEach(func() {
+			fl.config.FailoverChain = nil
+			ctx, cancel := context.WithCancel(context.Background())
+			DeferCleanup(cancel)
+			head.cancel = cancel
+			_, err = serveRun(ctx, st, fl, sess.ID, server.RunOptions{})
+		})
+		It("ends session_cancelled", func() { Expect(err).To(MatchError(app.ErrSessionCancelled)) })
+		It("is not a provider error", func() { Expect(errors.Is(err, app.ErrProvider)).To(BeFalse()) })
+		It("marks the session cancelled", func() {
+			got, gerr := st.GetSession(context.Background(), sess.ID)
+			must(gerr)
+			Expect(got.Status).To(Equal("cancelled"))
+		})
+	})
+})
+
+var _ = Describe("Serve run body", func() {
+	DescribeTable("refuses a failover key, which only the server's configuration sets",
+		func(body string) {
+			base, id, stop := bootSeededSession()
+			defer func() { mustExit(stop()) }()
+			withFakeZai(fakeZaiServer(`{"choices":[{"delta":{"content":"hi"}}]}`))
+			Expect(serveReq(http.MethodPost, base+"/sessions/"+id+"/run", body).StatusCode).To(Equal(http.StatusBadRequest))
+		},
+		Entry("failover_chain", `{"failover_chain":["z.ai/glm-5.2"]}`),
+		Entry("failover_retries", `{"failover_retries":1}`),
+		Entry("failover_base_delay_ms", `{"failover_base_delay_ms":1}`),
+		Entry("failover_max_delay_ms", `{"failover_max_delay_ms":1}`),
+		Entry("failover_cooldown_seconds", `{"failover_cooldown_seconds":1}`),
+		Entry("failover_quota_cooldown_minutes", `{"failover_quota_cooldown_minutes":1}`),
+		Entry("failover_state_path", `{"failover_state_path":"/tmp/x"}`),
+	)
+
+	It("leaves the session unrun when the body carries a failover key", func() {
+		base, id, stop := bootSeededSession()
+		defer func() { mustExit(stop()) }()
+		withFakeZai(fakeZaiServer(`{"choices":[{"delta":{"content":"hi"}}]}`))
+		serveReq(http.MethodPost, base+"/sessions/"+id+"/run", `{"failover_cooldown_seconds":1}`)
+		var row map[string]any
+		serveJSON(serveReq(http.MethodGet, base+"/sessions/"+id, ""), &row)
+		Expect(row["status"]).To(Equal("active"))
+	})
+})
+
+var _ = Describe("Serve with failover tuning in its configuration", func() {
+	It("boots and runs a request through the decorator", func() {
+		raw, err := json.Marshal(map[string]any{"failover_retries": 1,
+			"failover_state_path": filepath.Join(GinkgoT().TempDir(), "health.json")})
+		must(err)
+		cfg := writeConfigFixture(string(raw))
+		var id string
+		base, stop := serveBootAt(filepath.Join(GinkgoT().TempDir(), "serve.db"), func(st *app.Store) {
+			sess, cerr := app.CreateSession(context.Background(), st, "z.ai", "glm-5.3", app.DefaultHarness, "3f7a", "greet")
+			must(cerr)
+			id = sess.ID
+		}, "--config", cfg)
+		defer func() { mustExit(stop()) }()
+		withFakeZai(fakeZaiServer(`{"choices":[{"delta":{"content":"hi"}}]}`))
+		Expect(serveReq(http.MethodPost, base+"/sessions/"+id+"/run", "").StatusCode).To(Equal(http.StatusOK))
 	})
 })

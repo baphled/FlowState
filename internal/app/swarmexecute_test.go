@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -1030,5 +1031,86 @@ var _ = Describe("The protected hook trees of a swarm (ADR-012 D20)", func() {
 		It("creates no user hook directory", func() {
 			Expect(filepath.Join(f.cfg.Workdir, filepath.Dir(user))).NotTo(BeADirectory())
 		})
+	})
+})
+
+// modelFailer is the swarm's head provider: every request on the model fail gets a first-event 429 and is
+// counted, every other request is played by the fixture's scripts.
+type modelFailer struct {
+	inner *nestStreamer
+	fail  string
+	// cancel, when set, ends the run as the failing request is made.
+	cancel context.CancelFunc
+	mu     sync.Mutex
+	hits   int
+}
+
+func (*modelFailer) Name() string     { return "scripted" }
+func (*modelFailer) Models() []string { return nil }
+func (*modelFailer) Chat(context.Context, *provider.ChatRequest) (*provider.ChatResponse, error) {
+	return &provider.ChatResponse{}, nil
+}
+
+func (m *modelFailer) Stream(ctx context.Context, req *provider.ChatRequest) <-chan provider.StreamEvent {
+	if req.Model != m.fail {
+		return m.inner.Stream(ctx, req)
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.hits++
+	if m.cancel != nil {
+		m.cancel()
+	}
+	return streamOf(failFirst(provider.ClassRateLimit, 429)...)
+}
+
+func (m *modelFailer) failed() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.hits
+}
+
+var _ = Describe("An executed swarm on a failover chain (ADR-014 D10)", func() {
+	// chained gives the writer and the reviewer the model m1 and puts the failover decorator over a head that
+	// rate-limits m1, with a fallback that serves. The coordinator keeps the session model.
+	chained := func() (*swarmExecFixture, *modelFailer, *failoverFake) {
+		f := newSwarmExecFixture()
+		head, tail := &modelFailer{inner: f.scripts, fail: "m1"}, &failoverFake{name: "anthropic", scripts: okScripts()}
+		f.cfg.Profiles[1].Model, f.cfg.Profiles[2].Model = "m1", "m1"
+		zero := 0
+		streamer, err := NewFailoverStreamer(head, FailoverRequest{
+			Identity: FailoverCandidate{Provider: "scripted", Model: "scripted-model"}, Swarm: true,
+			Keys:    FailoverKeys{Chain: []string{chainFallback}, Retries: &zero},
+			Resolve: func(string) (provider.Provider, error) { return tail, nil },
+		}, FailoverDeps{Store: &memoryCooldownStore{expires: map[string]time.Time{}}})
+		check(err)
+		f.cfg.Streamer = streamer
+		f.both("done")
+		return f, head, tail
+	}
+
+	It("is accepted when the head fails for a child", func() {
+		f, _, _ := chained()
+		Expect(f.execute(context.Background()).Status).To(Equal(SwarmExecAccepted))
+	})
+
+	It("skips the head a child's 429 marked on the sibling's next request", func() {
+		f, head, _ := chained()
+		f.execute(context.Background())
+		Expect(head.failed()).To(Equal(1))
+	})
+
+	It("serves both children from the fallback", func() {
+		f, _, tail := chained()
+		f.execute(context.Background())
+		Expect(tail.calls()).To(Equal(2))
+	})
+
+	It("ends cancelled, not failed, when a child's request fails as the run is cancelled", func() {
+		f, head, _ := chained()
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		head.cancel = cancel
+		Expect(f.execute(ctx).Status).To(Equal(SwarmExecCancelled))
 	})
 })

@@ -140,6 +140,9 @@ func planDelegation(ctx context.Context, req *DelegateRequest) (*delegatePlan, *
 	if m := req.Profile.Model; m != "" && m != agent.InheritModel {
 		modelID = m // sent as ChatRequest.Model, which every provider passes through
 	}
+	if err := checkChildFailover(req.Streamer, modelID, req.Profile.ContextWindow, req.Compaction); err != nil {
+		return nil, nil, err
+	}
 	req.bindPacket(req.Task)
 	if err := checkChildCreation(ctx, req.Store, req.Parent.ID, req.Parent.Provider, modelID, req.Task); err != nil {
 		return nil, nil, err

@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -18,6 +20,8 @@ import (
 	. "github.com/onsi/gomega"
 
 	"github.com/baphled/flowstate/internal/app"
+	"github.com/baphled/flowstate/internal/provider"
+	"github.com/baphled/flowstate/internal/provider/anthropic"
 	"github.com/baphled/flowstate/internal/swarm"
 )
 
@@ -561,5 +565,57 @@ var _ = Describe("the shipped swarm example", func() {
 				Expect(p.Delegates).To(ConsistOf("reader", "reviewer"))
 			}
 		}
+	})
+})
+
+var _ = Describe("swarm run --execute on the failover keys", func() {
+	// failoverConfig writes a --config naming the given failover keys, with an absolute state path.
+	failoverConfig := func(keys map[string]any) string {
+		keys["failover_state_path"] = filepath.Join(GinkgoT().TempDir(), "health.json")
+		raw, err := json.Marshal(keys)
+		if err != nil {
+			panic(err)
+		}
+		return writeConfigFixture(string(raw))
+	}
+
+	BeforeEach(func() {
+		config := GinkgoT().TempDir()
+		for _, env := range []string{"XDG_CONFIG_HOME", "HOME", "APPDATA"} {
+			GinkgoT().Setenv(env, config)
+		}
+	})
+
+	It("accepts the tuning keys and the state path", func() {
+		_, exit := runSwarmWith("--config", failoverConfig(map[string]any{"failover_retries": 1}))
+		Expect(exit).To(BeZero())
+	})
+
+	It("hands the coordinator and its children the failover decorator", func() {
+		cfg, _ := runSwarmWith("--config", failoverConfig(map[string]any{"failover_retries": 1}))
+		Expect(fmt.Sprintf("%T", cfg.Streamer)).To(Equal("*app.failoverStreamer"))
+	})
+
+	It("leaves the streamer untouched with no failover key", func() {
+		cfg, _ := runSwarmWith()
+		Expect(fmt.Sprintf("%T", cfg.Streamer)).NotTo(Equal("*app.failoverStreamer"))
+	})
+
+	It("still refuses a non-empty chain as config_invalid", func() {
+		_, exit := runSwarmWith("--config", failoverConfig(map[string]any{"failover_chain": []string{"z.ai/glm-5.2"}}))
+		Expect(exit).To(Equal(exitConfigInvalid))
+	})
+})
+
+var _ = Describe("The failover decorator of a swarm", func() {
+	It("refuses the subscription route in the chain as config_invalid", func() {
+		old := providerResolver
+		providerResolver = func(string) (provider.Provider, error) { return anthropic.NewSubscription("claude", nil), nil }
+		DeferCleanup(func() { providerResolver = old })
+		window := 1_000_000
+		fl := &flags{config: cliConfig{Compaction: app.CompactionConfig{ContextWindow: &window},
+			FailoverChain: []string{"anthropic/claude-sonnet-5-5"}}}
+		_, err := decorateFailover(&scriptedStreamer{}, surfaceSwarm, app.FailoverCandidate{Provider: "z.ai", Model: "glm-5.3"}, fl)
+		Expect(errors.Is(err, app.ErrConfigInvalid)).To(BeTrue(), "got %v", err)
 	})
 })

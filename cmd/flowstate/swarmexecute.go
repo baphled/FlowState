@@ -157,14 +157,9 @@ func executeConfig(fl *flags, manifestPath string, stderr *os.File) (app.Execute
 		writeError(stderr, err)
 		return app.ExecuteSwarmConfig{}, exitCodeFor(err), true
 	}
-	p, err := providerResolver(provider)
-	s, ok := p.(app.Streamer)
-	if err == nil && !ok {
-		err = fmt.Errorf("provider %s does not support streaming turns", provider)
-	}
-	if err != nil {
-		writeError(stderr, providerFailure(err))
-		return app.ExecuteSwarmConfig{}, exitProviderError, true
+	s, code, done := swarmStreamer(fl, provider, model, stderr)
+	if done {
+		return app.ExecuteSwarmConfig{}, code, true
 	}
 	return app.ExecuteSwarmConfig{
 		Profiles: profiles, Streamer: s, Provider: provider, ModelID: model, Harness: app.DefaultHarness,
@@ -172,6 +167,27 @@ func executeConfig(fl *flags, manifestPath string, stderr *os.File) (app.Execute
 		Compaction: fl.config.Compaction, HooksScope: hooksScope(fl),
 		SkillsScope: skillsScope(fl), SkillsPaths: skills.Paths,
 	}, exitOK, false
+}
+
+// swarmStreamer resolves the swarm's provider to a streamer, wrapped in the failover decorator when the
+// configuration sets a failover key (ADR-014 D10: the coordinator and every child share it). A provider that
+// does not stream is exit 3; a chain the swarm may not run (D9, D12) is config_invalid, exit 4.
+func swarmStreamer(fl *flags, name, model string, stderr *os.File) (app.Streamer, int, bool) {
+	p, err := providerResolver(name)
+	s, ok := p.(app.Streamer)
+	if err == nil && !ok {
+		err = fmt.Errorf("provider %s does not support streaming turns", name)
+	}
+	if err != nil {
+		writeError(stderr, providerFailure(err))
+		return nil, exitProviderError, true
+	}
+	s, err = decorateFailover(s, surfaceSwarm, app.FailoverCandidate{Provider: name, Model: model}, fl)
+	if err != nil {
+		writeError(stderr, err)
+		return nil, exitCodeFor(err), true
+	}
+	return s, exitOK, false
 }
 
 // swarmExecuteJSON renders the result as the swarm-run-execute object; every
