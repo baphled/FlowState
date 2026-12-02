@@ -2,6 +2,20 @@
 
 All notable changes to the FlowState project will be documented in this file.
 
+## [1.17.0](https://github.com/baphled/FlowState/compare/v1.16.0...v1.17.0) (2026-12-02)
+
+### Features
+
+* **provider:** open the failover chain on session, serve and swarm ([#562](https://github.com/baphled/FlowState/issues/562)) ([1a64168](https://github.com/baphled/FlowState/commit/1a6416872f218da24269f99715ce8a4f599546df))
+* **provider:** run swarm, serve and delegated children on the failover keys ([#559](https://github.com/baphled/FlowState/issues/559)) ([16fdbf4](https://github.com/baphled/FlowState/commit/16fdbf412bf5dd6e5f2702de2bc1244b95a72baf))
+* **provider:** share failover cooldowns across runs through a state file ([#557](https://github.com/baphled/FlowState/issues/557)) ([897096c](https://github.com/baphled/FlowState/commit/897096c08be893976c398a32afbd073070220492))
+* **session:** record provider failover events and show who served a run ([#558](https://github.com/baphled/FlowState/issues/558)) ([e16b271](https://github.com/baphled/FlowState/commit/e16b2710ae3aadff213f1cd73460afe4b64859c1))
+* **session:** write compaction summaries on the serving candidate ([#561](https://github.com/baphled/FlowState/issues/561)) ([44e6777](https://github.com/baphled/FlowState/commit/44e6777d97b4b06c597b22c491426b746bef024f))
+
+### Bug Fixes
+
+* **server:** answer config_invalid with 400 and close failover follow-ups ([#560](https://github.com/baphled/FlowState/issues/560)) ([c80fb4e](https://github.com/baphled/FlowState/commit/c80fb4e98b0a725367697fc4a85438579c62855b))
+
 ## [1.16.0](https://github.com/baphled/FlowState/compare/v1.15.0...v1.16.0) (2026-12-02)
 
 ### Features
