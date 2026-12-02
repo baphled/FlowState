@@ -214,7 +214,8 @@ class LoadConfigTest(unittest.TestCase):
         config = load_config(os.path.join(root, "reconcile.json"))
         self.assertEqual((config.plan_approval_public_key, config.activation_ref, config.system_one_model,
                           config.release_sensitive_paths, config.protected_globs),
-                         ("6fb1f441896777336a174db186520ca585e29d95968851c708a19c667a2f8f15", "", "",
+                         ("6fb1f441896777336a174db186520ca585e29d95968851c708a19c667a2f8f15",
+                          "dropbox:/FlowState/Metadata/attempts/2026-12-02-sdlc-activate1/activation.json", "",
                           tuple(SENSITIVE), tuple(GLOBS)))
 
     def test_repository_config_pr_only_contexts_are_fixed(self):
