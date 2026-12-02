@@ -2,6 +2,18 @@
 
 All notable changes to the FlowState project will be documented in this file.
 
+## [1.18.0](https://github.com/baphled/FlowState/compare/v1.17.0...v1.18.0) (2026-12-02)
+
+### Features
+
+* **build:** bind a pushed commit to its packet through the record ([#567](https://github.com/baphled/FlowState/issues/567)) ([64a94c7](https://github.com/baphled/FlowState/commit/64a94c7e4700a5847d83a3d87849e1a7bf099351))
+* **build:** gate every local push through the plan admission check ([#568](https://github.com/baphled/FlowState/issues/568)) ([b7e4c9f](https://github.com/baphled/FlowState/commit/b7e4c9f2f9148c07ddae184c0f6d38e474e749ae))
+* **build:** let the admission runner publish the gate's own verdict ([#569](https://github.com/baphled/FlowState/issues/569)) ([70757f9](https://github.com/baphled/FlowState/commit/70757f9812e894f54de844947abc9bd585896da7))
+* **build:** let the merge script verify the admission status's own tip ([#570](https://github.com/baphled/FlowState/issues/570)) ([644b63a](https://github.com/baphled/FlowState/commit/644b63a896270f236ac3388c09887cc70febf7d9))
+* **build:** package the admission runner from the live trusted tip ([#565](https://github.com/baphled/FlowState/issues/565)) ([7887f0e](https://github.com/baphled/FlowState/commit/7887f0e21c8522541c68cc21d61a568c2ee81123))
+* **build:** point the reconciliation gate at the signed activation record ([#566](https://github.com/baphled/FlowState/issues/566)) ([bd75e52](https://github.com/baphled/FlowState/commit/bd75e5251f99a075859262f24de88d5bea4d060e))
+* **build:** run the admission gate only from the live trusted tip ([#564](https://github.com/baphled/FlowState/issues/564)) ([22cea32](https://github.com/baphled/FlowState/commit/22cea320be59fb7fc130e357cb9523bde89d3375))
+
 ## [1.17.0](https://github.com/baphled/FlowState/compare/v1.16.0...v1.17.0) (2026-12-02)
 
 ### Features
