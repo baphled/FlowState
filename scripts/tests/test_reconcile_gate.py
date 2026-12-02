@@ -269,6 +269,59 @@ class EntryTest(unittest.TestCase):
         Path(self.private).write_text("{}")
         self.assertEqual((self.gate(*self.command()).returncode, "dropbox_local_path" in self.gate(*self.command()).stderr), (1, True))
 
+    def test_session_with_no_packet_allows_writes_no_record_and_needs_no_dropbox_setting(self):
+        Path(self.private).write_text("{}")
+        done = self.gate("--checkpoint", "session", "--packet", "", "--candidate", self.head)
+        self.assertEqual((done.returncode, done.stdout), (0, ""))
+
+    def test_session_with_a_packet_or_dispatch_without_one_is_usage(self):
+        for checkpoint, packet in (("session", PACKET), ("dispatch", "")):
+            with self.subTest(checkpoint=checkpoint):
+                self.assertEqual(self.gate("--checkpoint", checkpoint, "--packet", packet, "--candidate", self.head).returncode, 2)
+
+    def test_session_blocks_when_the_remote_is_unreachable(self):
+        Path(self.config).write_text(json.dumps(settings("file://" + self.bare + ".missing")))
+        self.assertEqual(self.gate("--checkpoint", "session", "--packet", "", "--candidate", self.head).returncode, 1)
+
+
+class SessionRecipeTest(unittest.TestCase):
+    """The Makefile `session-start` recipe; `session-gate` is its testable part because the runner start needs systemctl."""
+
+    def make(self, *arguments, crypto=0, gh=None, env=None):
+        stubs = self.enterContext(tempfile.TemporaryDirectory())
+        for name, body in (("python3", '[ "$1" = -c ] && exit %d\necho "GATE $* TOKEN=$GH_TOKEN"\n' % crypto),
+                           ("gh", 'echo %s\n' % gh if gh else "exit 1\n")):
+            Path(stubs, name).write_text("#!/bin/sh\n" + body)
+            os.chmod(os.path.join(stubs, name), 0o755)
+        base = {"PATH": stubs + ":" + os.environ["PATH"], "HOME": stubs}
+        return subprocess.run(["make", "-s", *arguments], cwd=ROOT, env=dict(base, **(env or {})), capture_output=True, text=True)
+
+    def test_the_runner_starts_before_the_gate_and_a_packet_selects_dispatch(self):
+        plain = subprocess.run(["make", "-n", "session-start"], cwd=ROOT, capture_output=True, text=True).stdout
+        self.assertLess(plain.index("admission_service start"), plain.index("--checkpoint session"))
+        named = subprocess.run(["make", "-n", "session-start", "PACKET=P/X"], cwd=ROOT, capture_output=True, text=True).stdout
+        self.assertIn("--checkpoint dispatch --packet \"P/X\"", named)
+
+    def test_a_missing_cryptography_exits_1_naming_the_remedy_before_any_gate_call(self):
+        done = self.make("session-gate", crypto=1, env={"GITHUB_TOKEN": "t"})
+        self.assertEqual((done.returncode, "requirements-admission.txt" in done.stderr, "virtualenv" in done.stderr, "GATE" in done.stdout),
+                         (2, True, True, False))  # the recipe line exits 1; make reports any failed recipe as 2
+
+    def test_no_token_exits_1_naming_it_and_gh_auth_token_is_exported(self):
+        none = self.make("session-gate")
+        self.assertEqual((none.returncode, "GITHUB_TOKEN" in none.stderr, "GATE" in none.stdout), (2, True, False))
+        found = self.make("session-gate", gh="fromgh")
+        self.assertEqual((found.returncode, "--checkpoint session" in found.stdout, "TOKEN=fromgh" in found.stdout), (0, True, True))
+
+    def test_the_admission_runner_interpreter_is_used_when_it_exists(self):
+        home = self.enterContext(tempfile.TemporaryDirectory())
+        venv = Path(home, ".local/share/flowstate-admission/venv/bin")
+        venv.mkdir(parents=True)
+        Path(venv, "python").write_text('#!/bin/sh\n[ "$1" = -c ] && exit 0\necho "RUNNER $*"\n')
+        os.chmod(Path(venv, "python"), 0o755)
+        done = self.make("session-gate", env={"HOME": home, "GITHUB_TOKEN": "t"})
+        self.assertEqual((done.returncode, "RUNNER -B -m scripts.reconcile_gate --checkpoint session" in done.stdout), (0, True))
+
 
 if __name__ == "__main__":
     unittest.main()

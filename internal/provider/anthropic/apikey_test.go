@@ -5,12 +5,14 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"sort"
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -776,6 +778,138 @@ var _ = Describe("APIKey", func() {
 		reply = `{"error":{"type":"authentication_error","message":"invalid x-api-key"}}`
 		_, err := chat(hello())
 		Expect(err).To(MatchError(HavePrefix("anthropic: api error 401")))
+	})
+
+	Describe("failure classes", func() {
+		fail := func(code int, typ string) *provider.Failure {
+			status = code
+			reply = `{"type":"error","error":{"type":"` + typ + `","message":"m"}}`
+			_, err := chat(hello())
+			return failureOf(err)
+		}
+
+		DescribeTable("a status gets its class",
+			func(code int, typ string, want provider.Class) {
+				Expect(fail(code, typ).Class).To(Equal(want))
+			},
+			Entry("429", 429, "rate_limit_error", provider.ClassRateLimit),
+			Entry("529", 529, "overloaded_error", provider.ClassOverloaded),
+			Entry("500", 500, "api_error", provider.ClassOverloaded),
+			Entry("401", 401, "authentication_error", provider.ClassAuth),
+			Entry("403", 403, "permission_error", provider.ClassAuth),
+			Entry("404", 404, "not_found_error", provider.ClassInvalidRequest),
+			Entry("408", 408, "x", provider.ClassTransport),
+			Entry("409", 409, "x", provider.ClassUnclassified),
+			Entry("402", 402, "x", provider.ClassQuota),
+			Entry("a 400 without overflow evidence", 400, "invalid_request_error", provider.ClassInvalidRequest),
+		)
+
+		It("keeps the status", func() {
+			Expect(fail(529, "overloaded_error").Status).To(Equal(529))
+		})
+
+		It("keeps the anthropic APIError reachable", func() {
+			status = 429
+			reply = `{"type":"error","error":{"type":"rate_limit_error","message":"m"}}`
+			_, err := chat(hello())
+			var apiErr *anthropic.APIError
+			Expect(errors.As(err, &apiErr)).To(BeTrue())
+		})
+
+		It("keeps ErrUnauthorized matchable on a 401", func() {
+			status = 401
+			reply = `{"type":"error","error":{"type":"authentication_error","message":"m"}}`
+			_, err := chat(hello())
+			Expect(err).To(MatchError(zai.ErrUnauthorized))
+		})
+
+		It("keeps ErrContextOverflow matchable and classed on an overflow", func() {
+			status = 400
+			reply = `{"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long: 9 > 8"}}`
+			_, err := chat(hello())
+			Expect(failureOf(err).Class).To(Equal(provider.ClassContextOverflow))
+		})
+
+		It("keeps ErrContextOverflow matchable through the wrapper", func() {
+			status = 413
+			reply = `{"type":"error","error":{"type":"request_too_large","message":"m"}}`
+			_, err := chat(hello())
+			Expect(err).To(MatchError(provider.ErrContextOverflow))
+		})
+
+		It("keeps Retry-After", func() {
+			retry := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Retry-After", "5")
+				w.WriteHeader(http.StatusTooManyRequests)
+				_, _ = io.WriteString(w, `{"error":{"type":"rate_limit_error","message":"m"}}`)
+			}))
+			DeferCleanup(retry.Close)
+			_, err := anthropic.NewAPIKey(key, retry.URL, nil).Chat(context.Background(), hello())
+			Expect(failureOf(err).RetryAfter).To(Equal(5 * time.Second))
+		})
+
+		It("never puts the API key in the failure text", func() {
+			status = 429
+			reply = `{"type":"error","error":{"type":"rate_limit_error","message":"bad ` + key + `"}}`
+			_, err := chat(hello())
+			Expect(failureOf(err).Error()).NotTo(ContainSubstring(key))
+		})
+
+		It("types an in-stream overloaded_error as overloaded", func() {
+			reply = `data: {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}` + "\n\n"
+			var last provider.StreamEvent
+			for ev := range p.Stream(context.Background(), hello()) {
+				last = ev
+			}
+			Expect(failureOf(last.Err).Class).To(Equal(provider.ClassOverloaded))
+		})
+
+		It("types a cut stream as transport", func() {
+			reply = ""
+			var last provider.StreamEvent
+			for ev := range p.Stream(context.Background(), hello()) {
+				last = ev
+			}
+			Expect(failureOf(last.Err).Class).To(Equal(provider.ClassTransport))
+		})
+
+		Describe("a connection that cannot be made", func() {
+			closed := func() error {
+				dead := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+				url := dead.URL
+				dead.Close()
+				_, err := anthropic.NewAPIKey(key, url, nil).Chat(context.Background(), hello())
+				return err
+			}
+
+			It("is transport", func() {
+				Expect(failureOf(closed()).Class).To(Equal(provider.ClassTransport))
+			})
+
+			It("keeps the net error as the cause", func() {
+				var netErr net.Error
+				Expect(errors.As(closed(), &netErr)).To(BeTrue())
+			})
+
+			It("redacts the key from its text", func() {
+				Expect(closed().Error()).NotTo(ContainSubstring(key))
+			})
+		})
+
+		It("leaves the run's own cancellation unclassified", func() {
+			ctx, cancel := context.WithCancel(context.Background())
+			cancel()
+			_, err := p.Chat(ctx, hello())
+			var f *provider.Failure
+			Expect(errors.As(err, &f)).To(BeFalse())
+		})
+
+		It("keeps the run's own cancellation matchable", func() {
+			ctx, cancel := context.WithCancel(context.Background())
+			cancel()
+			_, err := p.Chat(ctx, hello())
+			Expect(err).To(MatchError(context.Canceled))
+		})
 	})
 
 	It("defaults to the Anthropic API host", func() {

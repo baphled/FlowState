@@ -58,6 +58,8 @@ type codingAssembly struct {
 	finish string
 	strict bool
 	usage  *provider.Usage
+	// sent is set once a text event was emitted.
+	sent bool
 }
 type codingResponse struct {
 	Choices []struct {

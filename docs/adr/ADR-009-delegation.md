@@ -5,7 +5,7 @@ type: adr
 status: accepted
 adr_group: Go CLI
 created: 2026-11-23
-modified: 2026-11-23T00:00
+modified: 2026-12-01T12:00
 deciders:
   - Engineering Team
 consulted:
@@ -30,7 +30,9 @@ aliases:
 
 ## Status
 
-**Accepted** — 2026-11-23. Replaces the engine-driven coordinator of the first child-execution plan.
+**Accepted** — 2026-11-23. Replaces the engine-driven coordinator of the first child-execution plan. Implemented:
+  the "not built" statements in the Decision text are dated 23 November 2026 and are superseded by the implementation
+  status note under "Engine changes this decision depends on".
 
 ## Context
 
@@ -225,6 +227,22 @@ admitted and no gate rows: a later `swarm status` needs the richer result (a fol
 
 None of these exists today; each is part of a packet in the plan, and the ADR does not claim otherwise.
 
+> **Implementation status at 7aa3298a (1 December 2026):** the "today" statements in this ADR, here and in the Agent
+> profiles and D6 text, describe the base of 23 November 2026 and no longer hold. Since then:
+>
+> - `ExecLoopConfig` has the system-prompt field (`SystemPrompt`).
+> - The delegate path charges consumption: a settled child is charged its turns and releases only the unspent part of
+>   its grant, and a provider failure settles the reservation (`finishDelegatedChild`, `failDelegatedChild`). D6's
+>   "no production caller of `ChargeReservation`" and "unsettled" are therefore false, and D8 and D14 describe the
+>   current behaviour.
+> - Nested enforcement has landed with nested delegation (D14).
+> - The Anthropic API-key route offers structured tools (ADR-008).
+> - A turn's `delegate` calls still run one after another (D1); parallelism is inside one `tasks` call only. Under D7
+>   a failed parallel child is a data entry in the result, not an `is_error` result.
+> - A root `AGENTS.md` exists in the repository; only the `.flowstate/` ignore statement above holds.
+> - The profile field list also has `skills`, `requires_skills` and `context_window`, and `swarm run --execute` runs a
+>   provider turn for each child.
+
 - A `SystemPrompt` field on `ExecLoopConfig`, delivered as a system message (see Agent profiles).
 - Concurrent tool calls: `executeCalls` runs calls one after another, so several `delegate` calls in one turn running at
   once (D1) is new. The cap of 4 running and 8 per call applies per call: the loop still executes a turn's calls one
@@ -244,9 +262,8 @@ None of these exists today; each is part of a packet in the plan, and the ADR do
 
 - The engine gets simpler than the first plan: no run lifecycle table, no scheduler, no lease, no skip state.
 - The behaviour is as good as the parent model's judgement, which is what every mature harness accepts.
-- A tool-calling parent needs a provider that supports tools. Today only the z.ai route does: the Anthropic
-  subscription route refuses tools and the Anthropic API-key route refuses structured tools. Tool support on the
-  API-key route is a prerequisite packet.
+- A tool-calling parent needs a provider that supports tools. At 7aa3298a the z.ai route and the Anthropic API-key
+  route do (ADR-008); the Anthropic subscription route refuses tools.
 - Project profiles are repository-controlled prompts; they are off unless asked for.
 - Compaction, hooks, skills, MCP, memory, background children and a TUI are out of scope and remain separate
   programmes.
@@ -269,5 +286,5 @@ None of these exists today; each is part of a packet in the plan, and the ADR do
 - ADR-006 (crash recovery): a crashed parent is recovered, not re-run. The replay rule in `rebuildHistory`
   (`execreplay.go`) skips a dangling call and never re-issues it, and `delegate` adds the child's state.
 - ADR-007 (transport adapters): the HTTP run accepts the same `--agents` scope as the CLI.
-- ADR-008 (Anthropic provider): the subscription route refuses tools; the API-key route refuses them until the
-  prerequisite packet lands.
+- ADR-008 (Anthropic provider): the subscription route refuses tools; the API-key route supports them (the
+  prerequisite packet has landed).

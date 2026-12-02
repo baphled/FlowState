@@ -8,6 +8,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
+	"strconv"
 	"strings"
 
 	"github.com/baphled/flowstate/internal/provider"
@@ -84,17 +86,24 @@ func (p *parser) result(l *wireLine) []provider.StreamEvent {
 		l.Subtype = "" // an is_error result is no success, whatever its subtype says
 	}
 	msg := cmp.Or(strings.TrimSpace(l.Result), l.Subtype, "unknown error")
-	if p.authFailed || strings.Trim(string(l.APIErrorStatus), `"`) == "401" {
-		return []provider.StreamEvent{{Err: fmt.Errorf("%w (Claude Code said: %s)", ErrNotSignedIn, msg)}}
+	status, _ := strconv.Atoi(strings.Trim(string(l.APIErrorStatus), `"`))
+	if p.authFailed || status == http.StatusUnauthorized {
+		err := fmt.Errorf("%w (Claude Code said: %s)", ErrNotSignedIn, msg)
+		return []provider.StreamEvent{{Err: provider.NewFailure(provider.ClassAuth, status, err)}}
 	}
-	return []provider.StreamEvent{{Err: fmt.Errorf("anthropic: %s", msg)}}
+	err := fmt.Errorf("anthropic: %s", msg)
+	if status != 0 {
+		// The binary relays the API's HTTP status; no status means no evidence, so no class.
+		return []provider.StreamEvent{{Err: provider.NewFailure(provider.ClassForStatus(status), status, err)}}
+	}
+	return []provider.StreamEvent{{Err: err}}
 }
 
 // endError reports why a stream that ended without a result line failed.
 func (p *parser) endError(waitErr error, stderr string) error {
 	switch {
 	case p.authFailed:
-		return ErrNotSignedIn
+		return provider.NewFailure(provider.ClassAuth, 0, ErrNotSignedIn)
 	case waitErr != nil:
 		return fmt.Errorf("anthropic: process failed: %w; stderr: %s", waitErr, tail(stderr))
 	default:

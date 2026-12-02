@@ -5,7 +5,7 @@ export FLOWSTATE_PR_MAX_LINES
 
 .PHONY: all build run test test-e2e fmt lint check clean help ai-commit check-ai-attribution list-ai-commits install-tools check-pr-size check-size-live install-hooks check-python-contract
 .PHONY: check-admission-commits check-admission merge-pr preflight preflight-guard
-.PHONY: reconcile check-reconciliation
+.PHONY: reconcile check-reconciliation session-gate
 .PHONY: package-admission-runner install-admission-runner admission-runner-start admission-runner-stop admission-runner-status
 
 package-admission-runner: ## Package committed admission runner and its pinned dependency manifest
@@ -28,6 +28,15 @@ reconcile: ## Run the reconciliation gate for one admitted packet (CHECKPOINT=<n
 
 check-reconciliation: ## Run the reconciliation gate test suites
 	python3 -B -m unittest discover -s scripts/tests -p 'test_reconcile_*.py' -v
+
+release: ## Cut a release from the integration tip ([BOUNDARY=<sha>] [DRY_RUN=1])
+	python3 -B -m scripts.release_cli $(if $(BOUNDARY),--boundary $(BOUNDARY),) $(if $(DRY_RUN),--dry-run,)
+
+release-restore: ## Restore main protection from a release record (RECORD=<dir>)
+	python3 -B -m scripts.release_cli --restore "$(RECORD)"
+
+check-release: ## Run the release automation test suites
+	python3 -B -m unittest discover -s scripts/tests -p 'test_release_*.py' -v
 
 merge-pr: ## Squash-merge an admitted PR carrying exactly one Project-Metadata trailer (PR=N [BASE=next] [DRY_RUN=1])
 	bash scripts/merge_pr.sh --pr "$(PR)" --base "$(BASE)" $(if $(DRY_RUN),--dry-run)
@@ -81,9 +90,8 @@ clean: ## Clean build artifacts
 # Testing
 #
 
-test: ## Run legacy Go tests and parallel Ginkgo suites during migration
-	$(GOTEST) -race -count=1 ./...
-	$(GOCMD) run github.com/onsi/ginkgo/v2/ginkgo -r --procs=$(GINKGO_PROCS) --compilers=$(GINKGO_COMPILERS) --randomize-all --randomize-suites --fail-on-pending --fail-on-empty --keep-going --race --timeout=12m
+test: ## Run every non-e2e Ginkgo spec once, with the race detector (make test-e2e runs the e2e specs; make check runs both)
+	$(GOCMD) run github.com/onsi/ginkgo/v2/ginkgo -r --procs=$(GINKGO_PROCS) --compilers=$(GINKGO_COMPILERS) --randomize-all --randomize-suites --fail-on-pending --fail-on-empty --keep-going --race --label-filter='!e2e' --timeout=12m
 
 test-e2e: ## Run the CLI end-to-end matrix suite against the real built binary
 	$(GOCMD) run github.com/onsi/ginkgo/v2/ginkgo --procs=$(GINKGO_PROCS) --compilers=$(GINKGO_COMPILERS) --label-filter=e2e --fail-on-pending --race --timeout=8m ./cmd/flowstate
@@ -206,7 +214,7 @@ worktree-remove: ## Remove feature worktree (NAME=feature-name)
 # Development
 #
 
-session-start: admission-runner-start reconcile ## Start development session; fail when the admission runner cannot start or the reconcile gate refuses
+session-start: admission-runner-start session-gate ## Start development session; fail when the admission runner cannot start or the reconcile gate refuses
 	@echo "FlowState Development Session"
 	@echo "============================="
 	@echo ""
@@ -221,7 +229,16 @@ session-start: admission-runner-start reconcile ## Start development session; fa
 		echo "Ollama: not installed"; \
 	fi
 	@echo ""
-	
+
+# The gate half of session-start (the runner start needs systemctl, so this part is testable alone): check the gate's
+# `cryptography`, export GH_TOKEN, then run `session` (no PACKET) or `dispatch` (PACKET=<id>, HEAD already bound to it).
+# The gate needs cryptography, which the admission runner's own virtualenv has; use that interpreter when it exists.
+ADMISSION_PY ?= $(firstword $(wildcard $(HOME)/.local/share/flowstate-admission/venv/bin/python) python3)
+
+session-gate:
+	@$(ADMISSION_PY) -c "import cryptography" 2>/dev/null || { echo "session-start: $(ADMISSION_PY) lacks cryptography; run make install-admission-runner, or set ADMISSION_PY to a Python with scripts/requirements-admission.txt installed (the runner virtualenv is ~/.local/share/flowstate-admission/venv)" >&2; exit 1; }
+	@token="$${GITHUB_TOKEN:-$${GH_TOKEN:-$$(gh auth token 2>/dev/null)}}"; [ -n "$$token" ] || { echo "session-start: no GITHUB_TOKEN, GH_TOKEN or gh login; set one" >&2; exit 1; }; \
+	export GH_TOKEN="$$token"; $(ADMISSION_PY) -B -m scripts.reconcile_gate --checkpoint $(if $(PACKET),dispatch,session) --packet "$(PACKET)" --candidate "$(or $(CANDIDATE_SHA),$(shell git rev-parse HEAD))"
 
 #
 # AI Attribution

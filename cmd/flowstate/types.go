@@ -73,6 +73,30 @@ type cliConfig struct {
 	// explicit --config file may.
 	SkillsPaths   []string `json:"skills_paths"`
 	SkillsDefault []string `json:"skills_default"`
+	// The failover_* keys are the provider failover settings (ADR-014 D2):
+	// explicit --config only, never the ambient file. The numbers are pointers
+	// so an unset key is not zero.
+	FailoverChain                []string `json:"failover_chain"`
+	FailoverRetries              *int     `json:"failover_retries"`
+	FailoverBaseDelayMS          *int     `json:"failover_base_delay_ms"`
+	FailoverMaxDelayMS           *int     `json:"failover_max_delay_ms"`
+	FailoverCooldownSeconds      *int     `json:"failover_cooldown_seconds"`
+	FailoverQuotaCooldownMinutes *int     `json:"failover_quota_cooldown_minutes"`
+	FailoverStatePath            string   `json:"failover_state_path"`
+}
+
+// compositionOption is one optional part of the canonical composition: it adds
+// its keys to the composition only when it has something set, so a hash
+// recorded before the part existed is still reproduced.
+type compositionOption interface {
+	addTo(composition map[string]any)
+}
+
+// failoverSettings is the effective failover keys of one invocation as a
+// composition part: a pin (--provider or --model) drops the chain but keeps the
+// tuning keys (ADR-014 D8).
+type failoverSettings struct {
+	Keys app.FailoverKeys
 }
 
 // skillsSettings is the effective skills settings of one invocation: the

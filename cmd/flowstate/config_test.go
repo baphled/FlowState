@@ -11,6 +11,8 @@ import (
 	. "github.com/onsi/gomega"
 
 	"github.com/baphled/flowstate/internal/app"
+	"github.com/baphled/flowstate/internal/provider"
+	"github.com/baphled/flowstate/internal/provider/anthropic"
 )
 
 func writeConfigFixture(body string) string {
@@ -455,3 +457,272 @@ func sessionRowConfigSHA(id string) string {
 	}
 	panic("session row not found: " + id)
 }
+
+var _ = Describe("The failover keys in the ambient flowstate.json", func() {
+	var dir string
+
+	BeforeEach(func() { dir = inTempDir() })
+
+	write := func(body string) {
+		if err := os.WriteFile(filepath.Join(dir, "flowstate.json"), []byte(body), 0o600); err != nil {
+			panic(err)
+		}
+	}
+
+	DescribeTable("is config_invalid naming the key, whatever the value and case",
+		func(body, key string) {
+			write(body)
+			_, _, err := loadConfig("")
+			Expect(err).To(MatchError(ContainSubstring("the ambient flowstate.json cannot set " + key)))
+		},
+		Entry("failover_chain", `{"failover_chain":["a/b"]}`, "failover_chain"),
+		Entry("failover_chain null", `{"failover_chain":null}`, "failover_chain"),
+		Entry("failover_retries", `{"failover_retries":1}`, "failover_retries"),
+		Entry("failover_base_delay_ms", `{"failover_base_delay_ms":1}`, "failover_base_delay_ms"),
+		Entry("failover_max_delay_ms", `{"failover_max_delay_ms":1}`, "failover_max_delay_ms"),
+		Entry("failover_cooldown_seconds", `{"failover_cooldown_seconds":1}`, "failover_cooldown_seconds"),
+		Entry("failover_quota_cooldown_minutes", `{"failover_quota_cooldown_minutes":1}`, "failover_quota_cooldown_minutes"),
+		Entry("failover_state_path", `{"failover_state_path":"/x"}`, "failover_state_path"),
+		Entry("mixed case", `{"Failover_Retries":null}`, "failover_retries"),
+		Entry("Kelvin sign", `{"failover_retrieſ":1}`, "failover_retries"),
+	)
+
+	It("exits 4 for session new", func() {
+		write(`{"default_provider":"z.ai","default_model":"m","failover_chain":["a/b"]}`)
+		Expect(runCLINew("--task", "t").exit).To(Equal(4))
+	})
+
+	It("still loads an ambient file that sets none", func() {
+		write(`{"default_provider":"z.ai"}`)
+		cfg, _, err := loadConfig("")
+		if err != nil {
+			panic(err)
+		}
+		Expect(cfg.DefaultProvider).To(Equal("z.ai"))
+	})
+})
+
+var _ = Describe("The failover keys in an explicit config", func() {
+	It("decodes every key", func() {
+		statePath, merr := json.Marshal(filepath.Join(GinkgoT().TempDir(), "h.json"))
+		if merr != nil {
+			panic(merr)
+		}
+		cfg, err := parseConfig([]byte(`{"failover_chain":["a/b"],"failover_retries":0,"failover_base_delay_ms":5,` +
+			`"failover_max_delay_ms":9,"failover_cooldown_seconds":7,"failover_quota_cooldown_minutes":3,` +
+			`"failover_state_path":` + string(statePath) + `}`))
+		if err != nil {
+			panic(err)
+		}
+		Expect(*cfg.FailoverRetries).To(Equal(0))
+	})
+
+	It("leaves an unset number nil, not zero", func() {
+		cfg, err := parseConfig([]byte(`{"failover_chain":["a/b"]}`))
+		if err != nil {
+			panic(err)
+		}
+		Expect(cfg.FailoverRetries).To(BeNil())
+	})
+
+	It("rejects an unknown failover key", func() {
+		_, err := parseConfig([]byte(`{"failover_chian":["a/b"]}`))
+		Expect(errors.Is(err, app.ErrConfigInvalid)).To(BeTrue(), "got %v", err)
+	})
+
+	It("rejects a relative state path", func() {
+		_, err := parseConfig([]byte(`{"failover_state_path":"h.json"}`))
+		Expect(err).To(MatchError(ContainSubstring("failover_state_path")))
+	})
+
+	It("rejects a chain entry that is not provider/model", func() {
+		_, err := parseConfig([]byte(`{"failover_chain":["zai"]}`))
+		Expect(err).To(MatchError(ContainSubstring("failover_chain")))
+	})
+
+	It("rejects a number of the wrong type", func() {
+		_, err := parseConfig([]byte(`{"failover_retries":"3"}`))
+		Expect(errors.Is(err, app.ErrConfigInvalid)).To(BeTrue(), "got %v", err)
+	})
+})
+
+var _ = Describe("The failover keys in the composition hash", func() {
+	hashOf := func(parts ...compositionOption) string {
+		sha, err := compositionSHA256("z.ai", "glm-5.3", "flowstate.db", configSourceNone, []string{"echo"}, parts...)
+		if err != nil {
+			panic(err)
+		}
+		return sha
+	}
+	chain := func(entries ...string) failoverSettings {
+		return failoverSettings{Keys: app.FailoverKeys{Chain: entries}}
+	}
+
+	It("is unchanged by an empty failover part", func() {
+		Expect(hashOf(failoverSettings{})).To(Equal(hashOf()))
+	})
+
+	It("is unchanged by an empty failover part next to skills", func() {
+		sk := skillsSettings{Paths: []string{"/s"}}
+		Expect(hashOf(sk, failoverSettings{})).To(Equal(hashOf(sk)))
+	})
+
+	It("is the pinned hash of today's composition with no failover key", func() {
+		Expect(hashOf(effectiveFailover(&flags{}))).To(Equal(hashOf()))
+	})
+
+	It("changes with a chain", func() {
+		Expect(hashOf(chain("a/b"))).NotTo(Equal(hashOf()))
+	})
+
+	It("changes with a different chain", func() {
+		Expect(hashOf(chain("a/b"))).NotTo(Equal(hashOf(chain("a/c"))))
+	})
+
+	It("changes with the chain order", func() {
+		Expect(hashOf(chain("a/b", "a/c"))).NotTo(Equal(hashOf(chain("a/c", "a/b"))))
+	})
+
+	It("changes with a configured zero", func() {
+		zero := 0
+		Expect(hashOf(failoverSettings{Keys: app.FailoverKeys{Retries: &zero}})).NotTo(Equal(hashOf()))
+	})
+
+	It("changes with a state path", func() {
+		Expect(hashOf(failoverSettings{Keys: app.FailoverKeys{StatePath: "/x"}})).NotTo(Equal(hashOf()))
+	})
+
+	It("drops the chain under a pin", func() {
+		fl := &flags{provider: "z.ai", config: cliConfig{FailoverChain: []string{"a/b"}}}
+		Expect(hashOf(effectiveFailover(fl))).To(Equal(hashOf()))
+	})
+
+	It("keeps the chain without a pin", func() {
+		fl := &flags{config: cliConfig{FailoverChain: []string{"a/b"}}}
+		Expect(hashOf(effectiveFailover(fl))).To(Equal(hashOf(chain("a/b"))))
+	})
+})
+
+var _ = Describe("The failover surface check", func() {
+	var fl *flags
+
+	BeforeEach(func() {
+		fl = &flags{config: cliConfig{DefaultProvider: "z.ai", DefaultModel: "glm-4.7"}}
+		old := providerResolver
+		providerResolver = func(name string) (provider.Provider, error) {
+			if name == "anthropic" {
+				return anthropic.NewSubscription("claude", nil), nil
+			}
+			return anthropic.NewAPIKey("k", "", nil), nil
+		}
+		DeferCleanup(func() { providerResolver = old })
+	})
+
+	It("passes a config with no failover key on every surface", func() {
+		Expect(checkFailover(fl, surfaceSession)).To(Succeed())
+	})
+
+	DescribeTable("refuses any failover key on a surface that is not wired, naming it",
+		func(surface string) {
+			fl.config.FailoverRetries = new(int)
+			Expect(checkFailover(fl, surface)).To(MatchError(ContainSubstring("failover_retries is set but failover is not yet wired on " + surface)))
+		},
+		Entry("replay", surfaceReplay),
+		Entry("serve", surfaceServe),
+		Entry("swarm", surfaceSwarm),
+		Entry("skills", surfaceSkills),
+		Entry("store info", surfaceStore),
+	)
+
+	DescribeTable("accepts each tuning key on the session surface",
+		func(set func(*cliConfig)) {
+			set(&fl.config)
+			Expect(checkFailover(fl, surfaceSession)).To(Succeed())
+		},
+		Entry("failover_retries", func(c *cliConfig) { c.FailoverRetries = new(int) }),
+		Entry("failover_base_delay_ms", func(c *cliConfig) { c.FailoverBaseDelayMS = intPtr(5) }),
+		Entry("failover_max_delay_ms", func(c *cliConfig) { c.FailoverMaxDelayMS = intPtr(5000) }),
+		Entry("failover_cooldown_seconds", func(c *cliConfig) { c.FailoverCooldownSeconds = intPtr(5) }),
+		Entry("failover_quota_cooldown_minutes", func(c *cliConfig) { c.FailoverQuotaCooldownMinutes = intPtr(5) }),
+	)
+
+	DescribeTable("refuses every tuning key on serve and swarm",
+		func(surface string) {
+			fl.config.FailoverCooldownSeconds = intPtr(5)
+			Expect(checkFailover(fl, surface)).To(MatchError(ContainSubstring("failover_cooldown_seconds is set but failover is not yet wired on " + surface)))
+		},
+		Entry("serve", surfaceServe),
+		Entry("swarm", surfaceSwarm),
+	)
+
+	It("refuses the state path on the session surface, naming it", func() {
+		fl.config.FailoverStatePath = filepath.Join(GinkgoT().TempDir(), "health.json")
+		Expect(checkFailover(fl, surfaceSession)).To(MatchError(ContainSubstring("failover_state_path is set but failover is not yet wired on session")))
+	})
+
+	It("refuses a chain on the session surface even with an accepted tuning key beside it", func() {
+		fl.config.FailoverRetries = new(int)
+		fl.config.FailoverChain = []string{"z.ai/glm-5.2"}
+		Expect(checkFailover(fl, surfaceSession)).To(MatchError(ContainSubstring("failover_chain is set but failover is not yet wired on session")))
+	})
+
+	It("refuses a chain as config_invalid", func() {
+		fl.config.FailoverChain = []string{"z.ai/glm-5.2"}
+		Expect(errors.Is(checkFailover(fl, surfaceSession), app.ErrConfigInvalid)).To(BeTrue())
+	})
+
+	It("refuses a pinned run too, because the surface is not wired", func() {
+		fl.provider = "z.ai"
+		fl.config.FailoverChain = []string{"z.ai/glm-5.2"}
+		Expect(checkFailover(fl, surfaceSession)).To(MatchError(ContainSubstring("not yet wired")))
+	})
+
+	It("refuses a tool run with the subscription route in the chain, naming the candidate", func() {
+		fl.workdir = "/w"
+		fl.config.FailoverChain = []string{"anthropic/claude-sonnet-5-5"}
+		Expect(checkFailover(fl, surfaceSession)).To(MatchError(ContainSubstring("anthropic/claude-sonnet-5-5")))
+	})
+
+	It("refuses a swarm run with the subscription route in the chain", func() {
+		fl.config.FailoverChain = []string{"anthropic/claude-sonnet-5-5"}
+		Expect(checkFailover(fl, surfaceSwarm)).To(MatchError(ContainSubstring("subscription route")))
+	})
+
+	It("does not run the subscription check for a pin", func() {
+		fl.workdir = "/w"
+		fl.model = "glm-4.7"
+		fl.config.FailoverChain = []string{"anthropic/claude-sonnet-5-5"}
+		Expect(checkFailover(fl, surfaceSession)).To(MatchError(ContainSubstring("not yet wired")))
+	})
+
+	It("refuses a smaller window, naming the candidate", func() {
+		fl.config.DefaultModel = "glm-5.2"
+		fl.config.FailoverChain = []string{"z.ai/glm-5-turbo"}
+		Expect(checkFailover(fl, surfaceSession)).To(MatchError(ContainSubstring("z.ai/glm-5-turbo")))
+	})
+
+	It("compares nothing when compaction.context_window is configured", func() {
+		window := 1000
+		fl.config.Compaction = app.CompactionConfig{ContextWindow: &window}
+		fl.config.DefaultModel = "glm-5.2"
+		fl.config.FailoverChain = []string{"z.ai/glm-5-turbo"}
+		Expect(checkFailover(fl, surfaceSession)).To(MatchError(ContainSubstring("not yet wired")))
+	})
+
+	It("exits 4 through session new with an explicit config carrying a chain", func() {
+		path := writeConfigFixture(`{"default_provider":"z.ai","default_model":"glm-4.7","failover_chain":["z.ai/glm-5.2"]}`)
+		Expect(runCLINew("--config", path, "--task", "t").exit).To(Equal(4))
+	})
+
+	It("names the key on stderr through session new", func() {
+		path := writeConfigFixture(`{"default_provider":"z.ai","default_model":"glm-4.7","failover_chain":["z.ai/glm-5.2"]}`)
+		Expect(runCLINew("--config", path, "--task", "t").stderr).To(ContainSubstring("failover_chain is set but failover is not yet wired on session"))
+	})
+
+	It("still runs a session new with an explicit config and no failover key", func() {
+		path := writeConfigFixture(`{"default_provider":"z.ai","default_model":"glm-4.7"}`)
+		Expect(runCLINew("--config", path, "--task", "t").exit).To(Equal(0))
+	})
+})
+
+func intPtr(n int) *int { return &n }

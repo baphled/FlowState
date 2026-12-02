@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -989,18 +990,26 @@ type lateCancelContext struct {
 	context.Context
 	st        *store.Store
 	sessionID string
+	seen      atomic.Bool
 }
 
+// Err is also polled by database/sql goroutines (Rows.awaitDone) that can outlive the spec and its store. Once
+// the tool.result has been seen the answer is final, and a log that cannot be read any more (the store closed in
+// cleanup, or briefly busy) is reported as not cancelled rather than panicking in a goroutine nobody can recover.
 func (c *lateCancelContext) Err() error {
 	if err := c.Context.Err(); err != nil {
 		return err
 	}
+	if c.seen.Load() {
+		return context.Canceled
+	}
 	events, err := c.st.Replay(context.Background(), c.sessionID)
 	if err != nil {
-		panic(err)
+		return nil
 	}
 	for _, e := range events {
 		if e.Type == tool.TypeToolResult {
+			c.seen.Store(true)
 			return context.Canceled
 		}
 	}

@@ -117,10 +117,10 @@ func (p *Provider) readAnthropicStream(ctx context.Context, body io.Reader, name
 			}
 		}
 		if rerr == io.EOF {
-			return ErrStreamEnded
+			return provider.NewFailure(provider.ClassTransport, 0, ErrStreamEnded)
 		}
 		if rerr != nil {
-			return fmt.Errorf("zai: read stream: %w", rerr)
+			return transportFailure(fmt.Errorf("zai: read stream: %w", rerr))
 		}
 	}
 }
@@ -158,7 +158,7 @@ func (p *Provider) handleAnthropicEvent(ctx context.Context, ev anthropicEvent, 
 		}
 		return false, st.usage.merge(ev.Usage)
 	case "error":
-		return false, fmt.Errorf("zai: stream error %s: %s", ev.Error.Type, ev.Error.Message)
+		return false, streamFailure(ev.Error.Type, fmt.Errorf("zai: stream error %s: %s", ev.Error.Type, ev.Error.Message))
 	case "message_stop":
 		if err := st.unfinished(); err != nil {
 			return true, err
@@ -241,7 +241,7 @@ func (p *Provider) codingPost(ctx context.Context, req *provider.ChatRequest, st
 	}
 	resp, err := p.client.Do(httpReq)
 	if err != nil {
-		return nil, fmt.Errorf("zai: request: %w", err)
+		return nil, transportFailure(fmt.Errorf("zai: request: %w", err))
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		defer resp.Body.Close()
@@ -258,7 +258,7 @@ func (p *Provider) codingPost(ctx context.Context, req *provider.ChatRequest, st
 		} else {
 			apiErr.Message = resp.Status
 		}
-		return nil, apiErr
+		return nil, apiFailure(resp, apiErr)
 	}
 	return resp.Body, nil
 }

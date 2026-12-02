@@ -5,7 +5,7 @@ type: adr
 status: accepted
 adr_group: Go CLI
 created: 2026-11-18
-modified: 2026-11-18T21:40
+modified: 2026-12-01T12:00
 deciders:
   - Engineering Team
 consulted:
@@ -127,6 +127,14 @@ loadRunnableSession → reject terminal
                    → terminal mapping → exit code
 ```
 
+> **Implementation status at 7aa3298a (1 December 2026):** the run path has two further event-writing steps that this
+> order omits, so "six ordered steps" understates it. After recovery and before resume, `app.BeginRootRunHooks` writes
+> `hooks.loaded`, then a `hook.invoked` and `hook.result` pair for each matching hook (`user.prompt` is the hook
+> point those hooks run at, not an event type), and a refusal there leaves a paused session paused (ADR-012 fixes this order).
+> After resume and before the turn loop, `app.DrainSteeringMessages` and `app.ResolveRunBudget` run. The order is
+> therefore load, lease, recover, run hooks, resume, drain steering and resolve budget, then the turn loop. Phase 5
+> also lacks a `session_busy` row (exit 9, added by ADR-011 D11) and Neutral 3 predates exits 1, 2, 4, 7 and 9.
+
 ### Phase 1 — Load and reject terminal states
 
 `loadRunnableSession` fetches the session row and rejects terminal statuses (`completed`, `cancelled`, `failed`) with
@@ -142,12 +150,19 @@ For active sessions with run-activity evidence, the run checks for a dangling tu
 
 ### Phase 3 — Budget-pause resume
 
+> **Implementation status at 7aa3298a (1 December 2026):** "never carried over" holds for a root rerun. A delegated
+> child run with no `--budget` receives its grant minus what it has consumed (`ResolveRunBudget`), and the config
+> `default_budget` also feeds the budget; the M2 amendment named under Related Plans has shipped (ADR-009).
+
 For paused sessions, `app.ResumePausedSession` appends `session.resumed` (actor `user`, `from_status: paused`)
   atomically via the store's event writer and restores status to `active` in the same transaction. The resumed run
   uses a **fresh budget** derived from the rerun's flags — the pre-pause consumption is recorded in the event log but
   never carried over.
 
 ### Phase 4 — Turn execution
+
+> **Implementation status at 7aa3298a (1 December 2026):** no run path writes `provider.request`; see the note in
+> ADR-006. The run path calls `RecoverCrashedSession` unconditionally, not `DetectCrashedSession` (Phase 2).
 
 The turn loop (single-turn or exec loop with tool surface) runs with the resolved budget. Each turn emits correlated
   events: `user.message`, `provider.request`, content deltas, `tool.call`/`tool.result` (tool-surface runs),
@@ -297,10 +312,10 @@ was the last permitted one fails `skill_required`, exit 5, not `max_turns` (ADR-
 
 ## Sources
 
-- `internal/session/storeext.go:32-39` — terminal set and valid-status validation.
-- `cmd/flowstate/cli.go:18-21` — exit-code constants (4, 5, 130, 6).
-- `cmd/flowstate/sessionrun.go:22` — provider-error exit 3; `:161-180` — the phase chain.
-- `internal/app/session_resume.go:26` — `ResumePausedSession`; `internal/store/writer.go:236-255` — atomic resume
+- `internal/session/storeext.go:30-39` — terminal set and valid-status validation.
+- `cmd/flowstate/cli.go:20-31` — exit-code constants (4, 5, 130, 6).
+- `cmd/flowstate/sessionrun.go:25-26` — provider-error exit 3; `:192-241` — the phase chain.
+- `internal/app/session_resume.go:26` — `ResumePausedSession`; `internal/store/writer.go:295-318` — atomic resume
   append.
 - `internal/app/session_recovery.go` — detection and recovery (Phase 2; see ADR-006 sources).
 - PR #282 (resume), PR #292 (composition), PR #296 (recovery).

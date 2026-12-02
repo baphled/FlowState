@@ -86,7 +86,7 @@ func swarmRunExecute(ctx context.Context, fl *flags, rest []string, stdout, stde
 		writeError(stderr, fmt.Errorf("%w: swarm run --execute takes one manifest path and no --parent", app.ErrUsage))
 		return exitUsage
 	}
-	if code, done := applySessionConfig(fl, stderr); done {
+	if code, done := applySessionConfig(fl, surfaceSwarm, stderr); done {
 		return code
 	}
 	applyRunDefaults(fl)
@@ -152,7 +152,7 @@ func executeConfig(fl *flags, manifestPath string, stderr *os.File) (app.Execute
 	// The coordinator's composition joins skills_paths as any session's does (ADR-013 D16), and not skills_default:
 	// a swarm has no root session to offer, so the config key, when one is given, is no setting of this run.
 	skills := skillsSettings{Paths: effectiveSkills(fl).Paths}
-	sha, err := compositionSHA256(provider, model, fl.db, fl.configSource, effectiveAllowlist(fl), skills)
+	sha, err := compositionSHA256(provider, model, fl.db, fl.configSource, effectiveAllowlist(fl), skills, effectiveFailover(fl))
 	if err != nil {
 		writeError(stderr, err)
 		return app.ExecuteSwarmConfig{}, exitCodeFor(err), true

@@ -18,9 +18,10 @@ VALID = {
 SENSITIVE = [".github/workflows/release.yml", "go.mod", "go.sum",
              "scripts/admission_service.py", "scripts/requirements-admission.txt"]
 GLOBS = [".github/**", ".githooks/**", "rules/**", "Makefile", "go.mod", ".env.ci", "reconcile.json",
-         "scripts/base_checkers.py", "scripts/reconcile_*.py", "scripts/admission_*.py",
+         "scripts/base_checkers.py", "scripts/reconcile_*.py", "scripts/release_*.py", "scripts/admission_*.py",
          "scripts/review_*.py", "scripts/status_issuer.py", "scripts/requirements-admission.txt",
-         "scripts/tests/test_reconcile_*.py", "scripts/tests/test_admission_*.py",
+         "scripts/tests/test_reconcile_*.py", "scripts/tests/test_release_*.py",
+         "scripts/tests/test_admission_*.py",
          "scripts/tests/test_base_checkers.py"]
 GATE_KEYS = {"plan_approval_public_key": "", "activation_ref": "", "system_one_model": "",
              "release_sensitive_paths": SENSITIVE, "protected_globs": GLOBS}
@@ -116,6 +117,18 @@ class GateKeysTest(unittest.TestCase):
         self.assertEqual((config.plan_approval_public_key, config.activation_ref, config.system_one_model,
                           config.release_sensitive_paths), (KEY, REF, "router/fast", tuple(SENSITIVE)))
 
+    def test_pr_only_contexts_default_is_empty(self):
+        self.assertEqual(parse_config(copy.deepcopy(VALID)).pr_only_contexts, ())
+
+    def test_pr_only_contexts_are_exposed_in_order(self):
+        config = parse_config(variant(pr_only_contexts=["b/two", "a/one"]))
+        self.assertEqual(config.pr_only_contexts, ("b/two", "a/one"))
+
+    def test_bad_pr_only_contexts_raise(self):
+        for bad in ("a", ["a", 1], ["a", ""], ["a", "a"]):
+            with self.subTest(bad=bad), self.assertRaises(ReconcileError):
+                parse_config(variant(pr_only_contexts=bad))
+
     def test_bad_public_keys_raise(self):
         for bad in (KEY[:-1], KEY + "0", KEY.upper(), "g" * 64, KEY + "\n", " " + KEY, 5, None):
             with self.subTest(bad=bad), self.assertRaises(ReconcileError):
@@ -162,6 +175,9 @@ class LoadConfigTest(unittest.TestCase):
         self.assertEqual((config.release_sensitive_paths, config.protected_globs),
                          (tuple(SENSITIVE), tuple(GLOBS)))
 
+    def test_file_without_pr_only_contexts_still_loads(self):
+        self.assertEqual(load_config(self.write(json.dumps(FULL))).pr_only_contexts, ())
+
     def test_file_missing_any_gate_key_raises(self):
         for key in GATE_KEYS:
             data = {k: v for k, v in FULL.items() if k != key}
@@ -200,6 +216,11 @@ class LoadConfigTest(unittest.TestCase):
                           config.release_sensitive_paths, config.protected_globs),
                          ("6fb1f441896777336a174db186520ca585e29d95968851c708a19c667a2f8f15", "", "",
                           tuple(SENSITIVE), tuple(GLOBS)))
+
+    def test_repository_config_pr_only_contexts_are_fixed(self):
+        root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        config = load_config(os.path.join(root, "reconcile.json"))
+        self.assertEqual(config.pr_only_contexts, ("flowstate/merge-admission",))
 
 
 if __name__ == "__main__":

@@ -5,7 +5,7 @@ type: adr
 status: accepted
 adr_group: Go CLI
 created: 2026-11-25
-modified: 2026-11-25T12:00
+modified: 2026-12-01T12:00
 deciders:
   - Engineering Team
 consulted:
@@ -32,10 +32,12 @@ aliases:
 
 ## Status
 
-**Accepted** — 2026-11-25. Decision only: no code changes with this ADR. It replaces the "one process runs a session
+**Accepted** — 2026-11-25. Implemented: packets 1 to 13 of the packet table have merged, and the legacy lease writers
+and the loop's lease fallback have been removed. The Context below describes the code at `b8b7086e`, before those
+packets, and is a dated snapshot. It replaces the "one process runs a session
 at a time" assumption of ADR-009 D8 and ADR-006's rejection of leases for sessions (Alternative B) with an enforced
-rule, and it is the design the `session compact` change (#458, merged) has been waiting for. The code facts below were
-read at `b8b7086e` (which includes #458) and rechecked at `0a6784d9`; the review history is in the pull
+rule, and it is the design the `session compact` change (#458, merged) has been waiting for. The code facts in
+the Context were read at `b8b7086e` (which includes #458) and rechecked at `0a6784d9`; the review history is in the pull
 request, not here.
 
 ## Context
@@ -416,6 +418,14 @@ A heartbeat is not added now; it is open question 2.
   refused. Two concurrent runs of one session inside one serve process are refused by the same lock: a second open
   file description conflicts even within a process (run on Linux with `syscall.Flock`; Windows is
   recalled, and NFS differs, see above; a spec pins it).
+
+> **Implementation status at 7aa3298a (1 December 2026):** the run, compaction and tool writers have moved to judged
+> run leases, so those unlocked writers described under "Takeover, recovery and the other writers" no longer
+> exist. `session close` and `session cancel` still append through `session.Close` without a lease, as D7
+> preserves; their race with a live run in another process remains. The lock and machine identity are in
+> `internal/store`, not in a new package. `session unlock` audit events carry `token`, `machine_matches` and
+> `legacy_row` beyond `{owner, host, pid, forced}`. The swarm child attribution question is closed: it only enqueues a
+> steering message on the child. This note adds no code citations, per rule 8.
 
 ### Escape hatch
 

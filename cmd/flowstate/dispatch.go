@@ -79,7 +79,7 @@ func dispatchContexted(ctx context.Context, args []string, stdout, stderr *os.Fi
 	if len(rest) == 1 {
 		id = rest[0]
 	}
-	if code, done := applySessionConfig(fl, stderr); done {
+	if code, done := applySessionConfig(fl, surfaceSession, stderr); done {
 		return code
 	}
 	return dispatchSession(ctx, args[1], fl, id, stdout, stderr)
@@ -114,7 +114,7 @@ func routeReplay(ctx context.Context, args []string, stdout, stderr *os.File) (i
 		writeError(stderr, fmt.Errorf("%w: replay requires exactly one session id", errUsageCmd))
 		return exitUsage, true
 	}
-	if code, done := applySessionConfig(fl, stderr); done {
+	if code, done := applySessionConfig(fl, surfaceReplay, stderr); done {
 		return code, true
 	}
 	return dispatchSession(ctx, "replay", fl, rest[0], stdout, stderr), true

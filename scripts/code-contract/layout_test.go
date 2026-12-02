@@ -15,6 +15,7 @@ var _ = Describe("Owning-package structure", func() {
 		Entry("removed config area is not a registered owner", "internal/config/types.go", "package config; type event struct{}", 1),
 		Entry("agent profile area is a registered owner", "internal/agent/types.go", "package agent; type profile struct{}", 0),
 		Entry("skill area is a registered owner", "internal/skill/types.go", "package skill; type entry struct{}", 0),
+		Entry("provider health area is a registered owner", "internal/providerhealth/types.go", "package providerhealth; type entry struct{}", 0),
 		Entry("persistence adapter area is a registered owner", "internal/store/types.go", "package store; type event struct{}", 0),
 		Entry("removed storage area is not a registered owner", "internal/storage/types.go", "package storage; type event struct{}", 1),
 		Entry("unregistered public root", "pkg/engine/engine.go", "package engine;func work(){}", 1),
@@ -67,6 +68,9 @@ var _ = Describe("Layer dependencies", func() {
 		Entry("skill adapter cannot import application", "internal/skill/a.go", modulePath+"internal/app", false),
 		Entry("skill adapter cannot import command", "internal/skill/a.go", modulePath+"cmd/flowstate", false),
 		Entry("skill adapter may parse YAML", "internal/skill/a.go", "gopkg.in/yaml.v3", true),
+		Entry("provider health adapter cannot import application", "internal/providerhealth/a.go", modulePath+"internal/app", false),
+		Entry("provider health adapter cannot import command", "internal/providerhealth/a.go", modulePath+"cmd/flowstate", false),
+		Entry("provider health adapter may use the system package", "internal/providerhealth/a.go", "golang.org/x/sys/windows", true),
 	)
 	It("rejects inline rule suppression", func() {
 		Expect(inspectSource("scripts/fixture/service.go", []byte("package service\n//nolint:depguard\nfunc work(){}"))).To(HaveLen(1))

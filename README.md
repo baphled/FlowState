@@ -885,5 +885,6 @@ python3 -B scripts/security_gate.py --base "$BASE_SHA" --scanner bin/tools/gosec
 - [Architecture overview](docs/architecture/OVERVIEW.md): the current behaviour of every surface
 - [Lifecycle hooks guide](docs/guides/LIFECYCLE-HOOKS.md): hook files, points, the stdin and exit contract, safety
 - [Architecture decision records](docs/adr/README.md)
-- [Pull request budgets](docs/development/PR-BUDGETS.md) and [review handoff](docs/development/REVIEW-HANDOFF.md)
+- [Pull request budgets](docs/development/PR-BUDGETS.md), [review handoff](docs/development/REVIEW-HANDOFF.md) and the
+  [delivery process](docs/development/DELIVERY-PROCESS.md)
 - [Rules](rules/ARCHITECTURE.md): source ownership, tests, documentation, CI and merge admission

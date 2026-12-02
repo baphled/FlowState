@@ -49,6 +49,15 @@ jobs:
       - name: Install pinned admission cryptography dependency
         run: python3 -m pip install -r scripts/requirements-admission.txt
 
+      - name: Run gate and policy suites
+        run: |
+          make check-reconciliation
+          python3 -B -m unittest discover -s scripts/tests -p test_base_checkers.py -v
+          python3 -B -m unittest discover -s scripts/tests -p test_check_commit_subject.py -v
+          python3 -B -m unittest discover -s scripts/tests -p test_pr_review_budget.py -v
+          python3 -B -m unittest discover -s scripts/tests -p test_security_workflow.py -v
+          python3 -B -m unittest discover -s scripts/tests -p test_ci_coverage.py -v
+
       - name: Test merge admission and negative controls
         run: |
           python3 -B -m unittest discover -s scripts/tests -p 'test_admission_*.py' -v
@@ -263,6 +272,9 @@ jobs:
       - name: Test Python source contract regressions
         run: python3 -B -m unittest discover -s scripts/tests -p 'test_*python_contract*.py' -v
 
+      - name: Run release automation suites
+        run: make check-release
+
       - name: Enforce protected-base Python source contract
         env:
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
@@ -309,8 +321,10 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: make check-documentation BASE_SHA="$BASE_SHA"
 
-      - name: Run make check
-        run: make check
+      # The tests run once, in the test job (PLAN-SDLC-001/CISPEED1). make lint runs go vet here; staticcheck and the
+      # other linters run in the golangci-lint step below.
+      - name: Run go vet
+        run: make lint
 
       - name: Run golangci-lint
         uses: golangci/golangci-lint-action@4afd733a84b1f43292c63897423277bb7f4313a9 # v8
@@ -337,7 +351,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        # D-SDLC-20: macOS does not gate pull requests; it runs on pushes to next and nightly (macos-nightly.yml).
+        os: ${{ github.event_name == 'pull_request' && fromJSON('["ubuntu-latest","windows-latest"]') || fromJSON('["ubuntu-latest","macos-latest","windows-latest"]') }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
