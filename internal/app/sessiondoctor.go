@@ -82,7 +82,41 @@ func DiagnoseSessionWith(ctx context.Context, st *Store, sessionID string, cfg C
 		Usage:           summariseUsage(events),
 		Compactions:     summariseCompactions(events),
 		Hooks:           hooks,
+		ServedBy:        summariseServedBy(events, candidateKey(FailoverCandidate{Provider: sess.Provider, Model: sess.ModelID})),
 	}, nil
+}
+
+// summariseServedBy derives which candidate served each assistant turn from the log: the session
+// identity until a provider.failover moves serving to its "to". It is nil for a log with no failover,
+// so a session that never failed over prints no served-by list. The usage of the candidates sums to
+// the session's. The candidate names are untrusted log text and are sanitised and bounded.
+func summariseServedBy(events []store.RecordedEvent, identity string) []ServedCandidate {
+	var out []ServedCandidate
+	index, failed := map[string]int{}, false
+	serve := func(name string) int {
+		i, ok := index[name]
+		if !ok {
+			i = len(out)
+			index[name] = i
+			out = append(out, ServedCandidate{Candidate: name})
+		}
+		return i
+	}
+	cur := serve(identity)
+	for _, e := range events {
+		switch e.Type {
+		case TypeProviderFailover:
+			failed = true
+			cur = serve(doctorText(payloadFieldText(e.PayloadJSON, "to"), doctorFieldCap))
+		case TypeAssistantMessage:
+			out[cur].Turns++
+			out[cur].Usage.add(messageUsage(e.PayloadJSON))
+		}
+	}
+	if !failed {
+		return nil
+	}
+	return out
 }
 
 // summariseHooks reads the log's hook events as data (ADR-012 D9: replay never runs a hook) into the

@@ -45,6 +45,9 @@ func cmdDoctor(ctx context.Context, st *app.Store, id string, fl *flags, stdout,
 	if d.Hooks != nil {
 		out["hooks"] = doctorHooks(*d.Hooks)
 	}
+	if len(d.ServedBy) > 0 {
+		out["served_by"] = doctorServedBy(d.ServedBy)
+	}
 	if len(d.Warnings) > 0 {
 		out["warnings"] = d.Warnings
 	}
@@ -92,6 +95,19 @@ func doctorCompactions(c app.CompactionStats) map[string]any {
 	}
 	if c.SummariesReported > 0 {
 		out["summary_input_tokens"], out["summary_output_tokens"] = c.SummaryInputTokens, c.SummaryOutputTokens
+	}
+	return out
+}
+
+// doctorServedBy is the served_by list of the doctor output, present only for a session that failed
+// over: each candidate with the assistant turns it served and the usage those turns reported, which
+// sums to the session's usage.
+func doctorServedBy(served []app.ServedCandidate) []any {
+	out := make([]any, 0, len(served))
+	for _, c := range served {
+		out = append(out, map[string]any{"candidate": c.Candidate, "turns": c.Turns, "usage_turns": c.Usage.UsageTurns,
+			"input_tokens": c.Usage.InputTokens, "output_tokens": c.Usage.OutputTokens,
+			"cache_read_tokens": c.Usage.CacheReadTokens, "cache_write_tokens": c.Usage.CacheWriteTokens})
 	}
 	return out
 }

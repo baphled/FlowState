@@ -94,15 +94,15 @@ func TurnWithOptions(ctx context.Context, st *store.Store, sess *store.Session, 
 	if opts.ModelID != "" {
 		model = opts.ModelID
 	}
-	for ev := range p.Stream(ctx, &provider.ChatRequest{
+	ctx, entry := startFailover(ctx, p, FailoverCandidate{Provider: sess.Provider, Model: sess.ModelID}, events)
+	if err := appendFailoverEvents(ctx, w, entry); err != nil {
+		return nil, err
+	}
+	streamTurn(ctx, w, st, sess, opts, p.Stream(ctx, &provider.ChatRequest{
 		Messages:  []provider.Message{{Role: "user", Content: task}},
 		Model:     model,
 		MaxTokens: ResolveMaxOutput(sess.Provider, model, opts.MaxTokens),
-	}) {
-		if stop := consumeStreamEvent(ctx, w, st, sess, opts, ev, s); stop {
-			break
-		}
-	}
+	}), s)
 	if s.budgetExceeded {
 		return pauseOnBudget(ctx, w, sess, s)
 	}
@@ -194,6 +194,28 @@ func taskFromEvents(events []store.RecordedEvent) string {
 	return ""
 }
 
+// streamTurn consumes the turn's single request. The failover switch queue is
+// drained once, before the first event or error (ADR-014 section 5); a failed
+// append ends the stream with the provider failure in s.err and the status unchanged.
+func streamTurn(ctx context.Context, w *store.EventWriter, st *store.Store, sess *store.Session, opts TurnOptions,
+	events <-chan provider.StreamEvent, s *turnState) {
+	fo, first := failoverStateFrom(ctx), true
+	for ev := range events {
+		if first {
+			first = false
+			if s.err = fo.record(ctx, w); s.err != nil {
+				return
+			}
+		}
+		if stop := consumeStreamEvent(ctx, w, st, sess, opts, ev, s); stop {
+			return
+		}
+	}
+	if first {
+		s.err = fo.record(ctx, w)
+	}
+}
+
 // consumeStreamEvent appends one stream event to the log and updates
 // s; it reports whether the stream loop should stop.
 func consumeStreamEvent(ctx context.Context, w *store.EventWriter, st *store.Store, sess *store.Session, opts TurnOptions, ev provider.StreamEvent, s *turnState) bool {
@@ -240,10 +262,11 @@ func recordProviderFailure(ctx context.Context, w *store.EventWriter, st *store.
 	s.streamErr = true
 	s.content = ""
 	s.cause = cause
-	if _, aerr := w.Append(ctx, session.ActorEngine, TypeProviderError, map[string]any{
-		"error":    cause.Error(),
-		"terminal": true,
-	}); aerr != nil {
+	payload := map[string]any{"error": cause.Error(), "terminal": true}
+	if attempts := failoverStateFrom(ctx).attemptsPayload(); len(attempts) > 0 {
+		payload["attempts"] = attempts
+	}
+	if _, aerr := w.Append(ctx, session.ActorEngine, TypeProviderError, payload); aerr != nil {
 		s.err = fmt.Errorf("record provider error: %w", aerr)
 		return
 	}

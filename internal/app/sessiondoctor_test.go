@@ -904,3 +904,54 @@ var _ = Describe("session doctor hooks", func() {
 		})
 	})
 })
+
+// failedOverSession is a session probe.ai/probe-model whose log holds two assistant turns on the identity, a
+// provider.failover to z.ai/glm-5.3 when failover is set, and one more turn, each carrying usage.
+func failedOverSession(st *store.Store, failover bool) string {
+	ctx := context.Background()
+	sess := mustCreateCrashSession(ctx, st)
+	turn := func(in, out int64) {
+		mustAppendEvent(ctx, st, sess.ID, "engine", TypeAssistantMessage,
+			map[string]any{"content": "x", "usage": provider.Usage{InputTokens: in, OutputTokens: out}})
+	}
+	turn(10, 1)
+	turn(20, 2)
+	if failover {
+		mustAppendEvent(ctx, st, sess.ID, "engine", TypeProviderFailover,
+			map[string]any{"from": "probe.ai/probe-model", "to": "z.ai/glm-5.3", "reason": "rate_limit", "code": "429", "attempt": 4})
+	}
+	turn(40, 4)
+	return sess.ID
+}
+
+var _ = Describe("DiagnoseSession served by", func() {
+	diagnoseFailedOver := func(failover bool) SessionDiagnosis {
+		st := mustOpenCrashStore()
+		DeferCleanup(func() { _ = st.Close() })
+		d, err := DiagnoseSession(context.Background(), st, failedOverSession(st, failover))
+		check(err)
+		return d
+	}
+
+	It("lists no candidate for a session that did not fail over", func() {
+		Expect(diagnoseFailedOver(false).ServedBy).To(BeNil())
+	})
+
+	It("lists each candidate with the turns and usage it served", func() {
+		Expect(diagnoseFailedOver(true).ServedBy).To(Equal([]ServedCandidate{
+			{Candidate: "probe.ai/probe-model", Turns: 2, Usage: UsageTotals{InputTokens: 30, OutputTokens: 3, UsageTurns: 2}},
+			{Candidate: "z.ai/glm-5.3", Turns: 1, Usage: UsageTotals{InputTokens: 40, OutputTokens: 4, UsageTurns: 1}},
+		}))
+	})
+
+	It("sums the usage of the candidates to the session's", func() {
+		d := diagnoseFailedOver(true)
+		var sum UsageTotals
+		for _, c := range d.ServedBy {
+			sum.InputTokens += c.Usage.InputTokens
+			sum.OutputTokens += c.Usage.OutputTokens
+			sum.UsageTurns += c.Usage.UsageTurns
+		}
+		Expect(sum).To(Equal(d.Usage.Totals))
+	})
+})
