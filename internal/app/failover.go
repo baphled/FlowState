@@ -128,8 +128,12 @@ func failoverStateFrom(ctx context.Context) *failoverState {
 	return &failoverState{}
 }
 
-// candidateKey is the cooldown key and display form of a candidate.
-func candidateKey(c FailoverCandidate) string { return c.Provider + "/" + c.Model }
+// candidateKey is the cooldown key and display form of a candidate, with the
+// provider in its canonical spelling so aliases share one key.
+func candidateKey(c FailoverCandidate) string { return tableKey(c.Provider, c.Model) }
+
+// providerKey is the provider-wide cooldown key of a candidate, canonically spelled.
+func providerKey(c FailoverCandidate) string { return tableKey(c.Provider, "*") }
 
 // Name returns the head candidate's provider name: the decorator changes streaming only.
 func (f *failoverStreamer) Name() string { return f.head.Name() }
@@ -284,7 +288,7 @@ func (f *failoverStreamer) mark(st *failoverState, c FailoverCandidate, err erro
 	case provider.ClassQuota:
 		dur = orDuration(fail.RetryAfter, time.Duration(set.QuotaCooldownMinutes)*time.Minute)
 		if fail.Persist {
-			key = c.Provider + "/*"
+			key = providerKey(c)
 		}
 	case provider.ClassOverloaded:
 		dur = overloadedCooldown
@@ -330,8 +334,10 @@ func (f *failoverStreamer) forward(ctx context.Context, st *failoverState, idx i
 			return
 		}
 	}
-	if !failed {
-		f.deps.Store.Clear(candidateKey(c), c.Provider+"/*")
+	if !failed && ctx.Err() == nil { // a stream cut short by cancellation is not a success
+		keys := []string{candidateKey(c), providerKey(c)}
+		f.deps.Store.Clear(keys...)
+		st.local.Clear(keys...)
 	}
 }
 
@@ -394,7 +400,7 @@ func (f *failoverStreamer) cooling(st *failoverState, now time.Time) map[string]
 // expiry is when a candidate stops cooling, or the zero time when it is not.
 func expiry(cool map[string]time.Time, c FailoverCandidate, now time.Time) time.Time {
 	until := cool[candidateKey(c)]
-	if wide := cool[c.Provider+"/*"]; wide.After(until) {
+	if wide := cool[providerKey(c)]; wide.After(until) {
 		until = wide
 	}
 	if until.After(now) {

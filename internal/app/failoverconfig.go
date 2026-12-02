@@ -80,11 +80,11 @@ func BuildFailoverChain(req FailoverRequest) (FailoverChain, error) {
 	if req.Pinned {
 		return chain, nil
 	}
-	seen := map[FailoverCandidate]bool{req.Identity: true}
+	seen := map[string]bool{tableKey(req.Identity.Provider, req.Identity.Model): true}
 	for _, entry := range req.Keys.Chain {
 		c, _ := splitFailoverCandidate(entry)
-		if !seen[c] {
-			seen[c] = true
+		if key := tableKey(c.Provider, c.Model); !seen[key] {
+			seen[key] = true
 			chain.Candidates = append(chain.Candidates, c)
 		}
 	}
