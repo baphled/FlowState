@@ -25,7 +25,7 @@ declared in both files is a load error naming both, so a repository can neither 
 one by reusing its id.
 
 A file that fails any check below refuses the run with a configuration error (`config_invalid`, exit 4) before
-any provider request. On `serve` the HTTP run answers 500 `internal` with that message.
+any provider request. On `serve` the HTTP run answers 400 `config_invalid` with that message.
 
 ## What a hook file looks like
 

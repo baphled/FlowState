@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -275,6 +276,14 @@ var _ = Describe("Serve run crash recovery", func() {
 		var ec map[string]any
 		serveJSON(serveReq(http.MethodPost, base+"/sessions/"+id+"/run", ""), &ec)
 		Expect(ec["message"]).NotTo(ContainSubstring("config_invalid"))
+	})
+
+	It("answers a corrupt log with its own message, not a crash-recovery wrapper", func() {
+		base, id, _, stop := bootCrashSession(func(*store.EventWriter) {}, true)
+		defer func() { mustExit(stop()) }()
+		var ec map[string]any
+		serveJSON(serveReq(http.MethodPost, base+"/sessions/"+id+"/run", ""), &ec)
+		Expect(ec["message"]).NotTo(ContainSubstring("crash recovery:"))
 	})
 
 	It("answers a delegate call left unanswered with no dangling turn before the first request", func() {
@@ -643,6 +652,53 @@ func (h *failoverHead) Stream(ctx context.Context, req *provider.ChatRequest) <-
 	return (&scriptedStreamer{events: []provider.StreamEvent{{Err: provider.NewFailure(provider.ClassRateLimit, 429, fmt.Errorf("slow down"))}}}).Stream(ctx, req)
 }
 
+// runReply is the status, contract code and message of one HTTP run.
+type runReply struct {
+	status        int
+	code, message string
+}
+
+// runVerdict is the status and contract code of one HTTP run, without its message.
+type runVerdict struct {
+	status int
+	code   string
+}
+
+// verdict is the reply without its message.
+func (r runReply) verdict() runVerdict { return runVerdict{status: r.status, code: r.code} }
+
+// postRun posts body to the run route of a server over ports, as a client would, and reads its answer.
+func postRun(ports server.Ports, id, body string) runReply {
+	ts := httptest.NewServer(server.New(ports).Handler())
+	DeferCleanup(ts.Close)
+	res := serveReq(http.MethodPost, ts.URL+"/sessions/"+id+"/run", body)
+	defer func() { _ = res.Body.Close() }()
+	var ec map[string]string
+	serveJSON(res, &ec)
+	return runReply{status: res.StatusCode, code: ec["code"], message: ec["message"]}
+}
+
+// failSteeringAppends makes SQLite reject every session.steered row, as a failing disk would, so only the steering
+// drain of a run fails.
+func failSteeringAppends(db string) {
+	conn, err := sql.Open("sqlite", db)
+	must(err)
+	defer func() { _ = conn.Close() }()
+	_, err = conn.Exec(`CREATE TRIGGER fail_steered BEFORE INSERT ON events WHEN NEW.type = 'session.steered' ` +
+		`BEGIN SELECT RAISE(ABORT, 'disk full'); END`)
+	must(err)
+}
+
+// failInterruptAppends makes SQLite reject every session.interrupted row, so only the crash recovery of a run fails.
+func failInterruptAppends(db string) {
+	conn, err := sql.Open("sqlite", db)
+	must(err)
+	defer func() { _ = conn.Close() }()
+	_, err = conn.Exec(`CREATE TRIGGER fail_interrupted BEFORE INSERT ON events WHEN NEW.type = 'session.interrupted' ` +
+		`BEGIN SELECT RAISE(ABORT, 'disk full'); END`)
+	must(err)
+}
+
 var _ = Describe("Serve run on a failover chain", func() {
 	const subscriptionFallback = "anthropic/claude-sonnet-5-5"
 	var (
@@ -710,6 +766,92 @@ var _ = Describe("Serve run on a failover chain", func() {
 			got, gerr := st.GetSession(context.Background(), sess.ID)
 			must(gerr)
 			Expect(got.Status).To(Equal("cancelled"))
+		})
+	})
+
+	Context("answered over HTTP", func() {
+		logged := func() []string {
+			events, err := st.Replay(context.Background(), sess.ID)
+			must(err)
+			out := []string{}
+			for _, e := range events {
+				out = append(out, e.Type)
+			}
+			return out
+		}
+
+		It("answers a per-request D9 refusal 400 with the config_invalid code", func() {
+			reply := postRun(servePorts(st, fl), sess.ID, `{"max_turns":3}`)
+			Expect(reply.verdict()).To(Equal(runVerdict{status: http.StatusBadRequest, code: "config_invalid"}))
+		})
+
+		It("names the refusal in the body", func() {
+			Expect(postRun(servePorts(st, fl), sess.ID, `{"max_turns":3}`).message).To(ContainSubstring("subscription route"))
+		})
+
+		It("writes no event but the hooks.loaded record for a refused request", func() {
+			postRun(servePorts(st, fl), sess.ID, `{"max_turns":3}`)
+			Expect(logged()).To(Equal([]string{"turn.start", "hooks.loaded"}))
+		})
+
+		It("keeps the state path out of the refusal body", func() {
+			Expect(postRun(servePorts(st, fl), sess.ID, `{"max_turns":3}`).message).NotTo(ContainSubstring(fl.config.FailoverStatePath))
+		})
+
+		It("carries no credential header text in the refusal body", func() {
+			Expect(postRun(servePorts(st, fl), sess.ID, `{"max_turns":3}`).message).NotTo(ContainSubstring("Authorization"))
+		})
+
+		DescribeTable("answers a body key only the server's configuration sets 400 usage",
+			func(body string) {
+				reply := postRun(servePorts(st, fl), sess.ID, body)
+				Expect(reply.verdict()).To(Equal(runVerdict{status: http.StatusBadRequest, code: "usage"}))
+			},
+			Entry("failover_chain", `{"failover_chain":["z.ai/glm-5.2"]}`),
+			Entry("failover_state_path", `{"failover_state_path":"health.json"}`),
+		)
+
+		Context("a store fault before the turn", func() {
+			// faults inject one store fault and return the id of the session the run is posted to.
+			faults := func() []TableEntry {
+				return []TableEntry{
+					Entry("the steering drain", func(db string) string {
+						ctx := context.Background()
+						parent, err := app.CreateSession(ctx, st, "z.ai", "glm-5.3", app.DefaultHarness, "3f7a", "plan")
+						must(err)
+						child, err := app.CreateChildSession(ctx, st, parent.ID, "z.ai", "glm-5.3", app.DefaultHarness, "3f7a", "greet")
+						must(err)
+						_, err = app.SendSteeringMessage(ctx, st, child.ID, parent.ID, "steer")
+						must(err)
+						failSteeringAppends(db)
+						return child.ID
+					}),
+					Entry("the crash recovery", func(db string) string {
+						w, err := st.NewEventWriter(context.Background(), sess.ID)
+						must(err)
+						crashedLog(w)
+						must(w.Close())
+						failInterruptAppends(db)
+						return sess.ID
+					}),
+				}
+			}
+
+			DescribeTable("answers 500 with the internal code, never config_invalid",
+				func(inject func(db string) string) {
+					reply := postRun(servePorts(st, fl), inject(fl.db), "")
+					Expect(reply.verdict()).To(Equal(runVerdict{status: http.StatusInternalServerError, code: "internal"}))
+				}, faults())
+
+			DescribeTable("does not label the fault config_invalid in the message",
+				func(inject func(db string) string) {
+					Expect(postRun(servePorts(st, fl), inject(fl.db), "").message).NotTo(ContainSubstring("config_invalid"))
+				}, faults())
+
+			DescribeTable("names the storage cause",
+				func(inject func(db string) string) {
+					Expect(postRun(servePorts(st, fl), inject(fl.db), "").message).To(ContainSubstring("disk full"))
+				}, faults())
 		})
 	})
 })

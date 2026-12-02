@@ -680,6 +680,15 @@ func failedOverDoctorSession(failover bool) string {
 	return id
 }
 
+// recordLine encodes a doctor record as the JSON line the CLI prints, panicking on a setup error.
+func recordLine(rec map[string]any) string {
+	raw, err := json.Marshal(rec)
+	if err != nil {
+		panic(err)
+	}
+	return string(raw)
+}
+
 var _ = Describe("Session doctor served by", func() {
 	It("prints the candidates that served a failed-over session with their usage", func() {
 		_, rec := doctorRecord(failedOverDoctorSession(true))
@@ -694,5 +703,34 @@ var _ = Describe("Session doctor served by", func() {
 	It("prints no served_by for a session that did not fail over", func() {
 		_, rec := doctorRecord(failedOverDoctorSession(false))
 		Expect(rec).NotTo(HaveKey("served_by"))
+	})
+
+	It("validates the failed-over diagnosis against the schema", func() {
+		r, _ := doctorRecord(failedOverDoctorSession(true))
+		Expect(validateAgainst("session-doctor", firstLine(r.stdout))).To(Succeed())
+	})
+
+	It("validates the diagnosis of a session that did not fail over against the schema", func() {
+		r, _ := doctorRecord(failedOverDoctorSession(false))
+		Expect(validateAgainst("session-doctor", firstLine(r.stdout))).To(Succeed())
+	})
+
+	DescribeTable("rejects a served_by entry that is malformed",
+		func(mutate func(entry map[string]any)) {
+			_, rec := doctorRecord(failedOverDoctorSession(true))
+			mutate(rec["served_by"].([]any)[0].(map[string]any))
+			Expect(validateAgainst("session-doctor", recordLine(rec))).NotTo(Succeed())
+		},
+		Entry("with an unknown key", func(e map[string]any) { e["extra"] = 1 }),
+		Entry("with a missing key", func(e map[string]any) { delete(e, "usage_turns") }),
+		Entry("with a null count", func(e map[string]any) { e["input_tokens"] = nil }),
+		Entry("with a negative count", func(e map[string]any) { e["turns"] = -1 }),
+		Entry("with a non-string candidate", func(e map[string]any) { e["candidate"] = 7 }),
+	)
+
+	It("rejects an empty served_by list", func() {
+		_, rec := doctorRecord(failedOverDoctorSession(true))
+		rec["served_by"] = []any{}
+		Expect(validateAgainst("session-doctor", recordLine(rec))).NotTo(Succeed())
 	})
 })

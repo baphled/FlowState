@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -1112,5 +1113,131 @@ var _ = Describe("An executed swarm on a failover chain (ADR-014 D10)", func() {
 		defer cancel()
 		head.cancel = cancel
 		Expect(f.execute(ctx).Status).To(Equal(SwarmExecCancelled))
+	})
+})
+
+// swarmBackoff is a swarm whose writer's first request on the head is rate limited, over a decorator with one retry
+// whose injected backoff sleep blocks until the run's context ends.
+type swarmBackoff struct {
+	f         *swarmExecFixture
+	head      *modelFailer
+	tail      *failoverFake
+	cooldowns *memoryCooldownStore
+	entered   chan struct{}
+	observed  atomic.Bool
+}
+
+// swarmBackoffOutcome is what ExecuteSwarm returned.
+type swarmBackoffOutcome struct {
+	result ExecuteSwarmResult
+	err    error
+}
+
+// newSwarmBackoff builds the swarm of the spec; the sleep reports entering, waits for ctx.Done() and returns its error.
+func newSwarmBackoff() *swarmBackoff {
+	f := newSwarmExecFixture()
+	b := &swarmBackoff{f: f, entered: make(chan struct{}, 4),
+		head:      &modelFailer{inner: f.scripts, fail: "m1"},
+		tail:      &failoverFake{name: "anthropic", scripts: okScripts()},
+		cooldowns: &memoryCooldownStore{expires: map[string]time.Time{}}}
+	f.cfg.Profiles[1].Model, f.cfg.Profiles[2].Model = "m1", "m1"
+	one := 1
+	streamer, err := NewFailoverStreamer(b.head, FailoverRequest{
+		Identity: FailoverCandidate{Provider: "scripted", Model: "scripted-model"}, Swarm: true,
+		Keys:    FailoverKeys{Chain: []string{chainFallback}, Retries: &one},
+		Resolve: func(string) (provider.Provider, error) { return b.tail, nil },
+	}, FailoverDeps{Store: b.cooldowns, Sleep: func(ctx context.Context, _ time.Duration) error {
+		select {
+		case b.entered <- struct{}{}:
+		default:
+		}
+		<-ctx.Done()
+		b.observed.Store(true)
+		return ctx.Err()
+	}})
+	check(err)
+	f.cfg.Streamer = streamer
+	f.both("done")
+	return b
+}
+
+// cancelledInBackoff runs the swarm, cancels it once a child is inside the backoff sleep and waits for it to return.
+func (b *swarmBackoff) cancelledInBackoff() swarmBackoffOutcome {
+	ctx, cancel := context.WithCancel(context.Background())
+	DeferCleanup(cancel)
+	done := make(chan swarmBackoffOutcome, 1)
+	go func() {
+		res, err := ExecuteSwarm(ctx, b.f.st, b.f.cfg)
+		done <- swarmBackoffOutcome{result: res, err: err}
+	}()
+	select {
+	case <-b.entered:
+	case <-time.After(10 * time.Second):
+		Fail("no child reached the backoff sleep")
+	}
+	cancel()
+	var out swarmBackoffOutcome
+	select {
+	case out = <-done:
+	case <-time.After(10 * time.Second):
+		Fail("the swarm did not return after the cancel")
+	}
+	return out
+}
+
+// loggedTypes is every event type of every session the swarm created.
+func (b *swarmBackoff) loggedTypes() []string {
+	all := []string{}
+	for _, sess := range must(b.f.st.ListSessions(context.Background(), "")) {
+		all = append(all, eventTypes(b.f.st, sess.ID)...)
+	}
+	return all
+}
+
+var _ = Describe("An executed swarm cancelled inside the retry backoff (ADR-014 D10)", func() {
+	It("ends cancelled", func() {
+		Expect(newSwarmBackoff().cancelledInBackoff().result.Status).To(Equal(SwarmExecCancelled))
+	})
+
+	It("returns no error", func() {
+		Expect(newSwarmBackoff().cancelledInBackoff().err).NotTo(HaveOccurred())
+	})
+
+	It("waits in the sleep for the run's context to end", func() {
+		b := newSwarmBackoff()
+		b.cancelledInBackoff()
+		Expect(b.observed.Load()).To(BeTrue())
+	})
+
+	It("records no provider.error", func() {
+		b := newSwarmBackoff()
+		b.cancelledInBackoff()
+		Expect(b.loggedTypes()).NotTo(ContainElement(TypeProviderError))
+	})
+
+	It("clears no cooldown in the shared store", func() {
+		b := newSwarmBackoff()
+		b.cancelledInBackoff()
+		Expect(b.cooldowns.Read(time.Now())).To(HaveKey("scripted/m1"))
+	})
+
+	It("makes no request to the fallback", func() {
+		b := newSwarmBackoff()
+		b.cancelledInBackoff()
+		Expect(b.tail.calls()).To(BeZero())
+	})
+
+	It("makes one request to the head", func() {
+		b := newSwarmBackoff()
+		b.cancelledInBackoff()
+		Expect(b.head.failed()).To(Equal(1))
+	})
+
+	It("makes no request at all when the run is cancelled before the first", func() {
+		b := newSwarmBackoff()
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		_, _ = ExecuteSwarm(ctx, b.f.st, b.f.cfg)
+		Expect(b.head.failed() + b.tail.calls()).To(BeZero())
 	})
 })

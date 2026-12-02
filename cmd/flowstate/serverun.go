@@ -61,7 +61,10 @@ func serveRun(ctx context.Context, st *app.Store, fl *flags, id string, opts ser
 	}
 	defer func() { _ = lease.Release(context.WithoutCancel(ctx)) }()
 	if rerr := app.RecoverCrashedSession(ctx, st, id); rerr != nil {
-		return nil, recoveryFailure(rerr)
+		if app.ErrorCode(rerr) == app.CodeReplayMismatch { // a corrupt log answers as it always has
+			return nil, rerr
+		}
+		return nil, fmt.Errorf("crash recovery: %w", rerr) // a store fault keeps its own class (500 internal)
 	}
 	hk, herr := app.BeginRootRunHooks(ctx, st, sess, rootHooksRequest(&runFl, lease))
 	if herr != nil {
@@ -73,7 +76,7 @@ func serveRun(ctx context.Context, st *app.Store, fl *flags, id string, opts ser
 		}
 	}
 	if _, derr := app.DrainSteeringMessages(ctx, st, sess.ID); derr != nil {
-		return nil, fmt.Errorf("%w: steering drain: %v", app.ErrConfigInvalid, derr)
+		return nil, fmt.Errorf("steering drain: %w", derr)
 	}
 	budget, berr := app.ResolveRunBudget(ctx, st, sess, runFl.budget)
 	if berr != nil {

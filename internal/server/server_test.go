@@ -29,12 +29,13 @@ var errFakeBudget = errors.New("budget of 5 exceeded after 6 tokens; session pau
 var errFakeManifest = errors.New("usage: manifest name is required")
 var errFakeBudgetStop = errors.New("budget exceeded: grant 200 exceeds available 100")
 var errFakeGate = errors.New("app: run swarm demo.swarm not accepted: failed gates [no], admitted 1 of 1 packets")
+var errFakeConfig = errors.New("config_invalid: failover chain holds a subscription route")
 var errFakeReceipt = errors.New(`receipt_invalid: "receipt.json": gate_outcome inconsistent with review verdict`)
 var fakeCodes = map[error]string{
 	errFakeUsage: "usage", errFakeMissing: "session_not_found", errFakeTerminal: "session_terminal",
 	errFakeScope: "usage", errFakeManifest: "usage", errFakeBudgetStop: "budget_exceeded",
 	errFakeGate: "receipt_invalid", errFakeReceipt: "receipt_invalid",
-	errFakeProvider: "provider_error", errFakeBudget: "budget_exceeded",
+	errFakeProvider: "provider_error", errFakeBudget: "budget_exceeded", errFakeConfig: "config_invalid",
 }
 
 func must(err error) {
@@ -265,7 +266,8 @@ var closedJSON = `{"id":"01a1f000-0000-4000-8000-000000000001","created_at_utc":
 var _ = Describe("Serve S1 transport", func() {
 	It("maps the closed code table onto HTTP statuses", func() {
 		want := map[string]int{"usage": 400, "session_not_found": 404, "session_terminal": 409, "session_cancelled": 409, "budget_exceeded": 409,
-			"max_turns": 409, "receipt_invalid": 422, "provider_error": 502, "replay_mismatch": 500, "config_invalid": 500, "internal": 500, "reservation_unsettled": 500}
+			"max_turns": 409, "receipt_invalid": 422, "provider_error": 502, "replay_mismatch": 500, "config_invalid": 400, "internal": 500, "reservation_unsettled": 500,
+			"session_busy": 409, "output_truncated": 409, "skill_required": 409, "hook_stop": 409, "hook_refused": 422}
 		got := map[string]int{}
 		for code := range want {
 			got[code] = statusFor(code)
@@ -285,6 +287,7 @@ var _ = Describe("Serve S1 transport", func() {
 		Entry("invalid status filter is 400 usage", http.MethodGet, "/sessions?status=bogus", "", "", errFakeUsage, http.StatusBadRequest, `{"code":"usage","message":"usage: unknown status"}`),
 		Entry("PUT /sessions is 405 usage", http.MethodPut, "/sessions", "", "", nil, http.StatusMethodNotAllowed, `{"code":"usage","message":"method not allowed"}`),
 		Entry("unknown session is 404 session_not_found", http.MethodGet, "/sessions/01a1f000-0000-4000-8000-000000000002", "", "", errFakeMissing, http.StatusNotFound, `{"code":"session_not_found","message":"unknown session 01a1f000-0000-4000-8000-000000000002"}`),
+		Entry("a refused configuration is 400 config_invalid", http.MethodGet, "/sessions", "", "", errFakeConfig, http.StatusBadRequest, `{"code":"config_invalid","message":"config_invalid: failover chain holds a subscription route"}`),
 		Entry("unknown route is 404 usage", http.MethodGet, "/nope", "", "", nil, http.StatusNotFound, `{"code":"usage","message":"unknown route"}`),
 		Entry("wrong bearer is 401", http.MethodGet, "/health", "wrong", "s3cret", nil, http.StatusUnauthorized, `{"code":"usage","message":"unauthorized"}`),
 		Entry("correct bearer with token set is 200", http.MethodGet, "/health", "s3cret", "s3cret", nil, http.StatusOK, `{"status":"ok"}`),
