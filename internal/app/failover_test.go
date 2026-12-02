@@ -3,18 +3,27 @@ package app
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
+	"github.com/baphled/flowstate/internal/agent"
 	"github.com/baphled/flowstate/internal/provider"
+	"github.com/baphled/flowstate/internal/provider/anthropic"
 	"github.com/baphled/flowstate/internal/providerhealth"
+	"github.com/baphled/flowstate/internal/session"
+	"github.com/baphled/flowstate/internal/store"
+	"github.com/baphled/flowstate/internal/tool"
 )
 
 // failoverFake is a scripted streamer: each Stream call plays the next script
@@ -98,6 +107,7 @@ type failoverRig struct {
 	state      *failoverState
 	streamer   Streamer
 	shared     CooldownStore // when set, the decorator's store instead of the spy
+	tick       time.Duration // each clock read advances the clock by this much
 }
 
 // failoverSpyStore is a memory store that logs each Mark in the rig's order log.
@@ -134,16 +144,20 @@ func (r *failoverRig) build() {
 		}
 		return nil, errors.New("unknown provider " + name)
 	}
-	var store CooldownStore = r.store
+	var cooldowns CooldownStore = r.store
 	if r.shared != nil {
-		store = r.shared
+		cooldowns = r.shared
 	}
 	s, err := NewFailoverStreamer(r.head, FailoverRequest{
 		Identity: r.identity, Keys: r.keys, Resolve: resolve,
 	}, FailoverDeps{
-		Now:   func() time.Time { return r.now },
+		Now: func() time.Time {
+			at := r.now
+			r.now = r.now.Add(r.tick)
+			return at
+		},
 		Rand:  func() float64 { return r.rand },
-		Store: store,
+		Store: cooldowns,
 		Sleep: func(_ context.Context, d time.Duration) error {
 			r.log = append(r.log, "sleep")
 			r.sleeps = append(r.sleeps, d)
@@ -308,7 +322,7 @@ var _ = Describe("The failover decorator review fixes", func() {
 
 	It("reports an unresolvable sticky fallback as an error, not a panic", func() {
 		r := newFailoverRig([][]provider.StreamEvent{serveOK()}, nil, chainFallback)
-		r.missing, r.state.sticky = true, 1
+		r.missing, r.state.sticky, r.state.begun = true, 1, true // a later request of the run
 		Expect(ClassOf(lastErr(r.stream(failoverCtx, closeReq)))).To(Equal(provider.ClassTransport))
 	})
 
@@ -802,5 +816,578 @@ var _ = Describe("The cooldown store choice", func() {
 		mustDo(os.WriteFile(path, []byte(`{"a/b":`+strconv.FormatInt(far, 10)+`}`), 0o600))
 		s := openCooldownStore(set(path), func() time.Time { return cooldownNow }, failIfAsked, &bytes.Buffer{})
 		Expect(s.Read(cooldownNow)["a/b"]).To(Equal(cooldownNow.Add(60 * time.Minute)))
+	})
+})
+
+const loopIdentity = "scripted/scripted-model"
+
+// chainDigestOf is the digest of an ordered provider/model list, computed apart from the code.
+func chainDigestOf(keys ...string) string {
+	sum := sha256.Sum256([]byte(strings.Join(keys, "\n")))
+	return hex.EncodeToString(sum[:])
+}
+
+// logPayloads is the payload of every event of typ in a session's log, in order.
+func logPayloads(st *store.Store, id, typ string) []map[string]any {
+	var out []map[string]any
+	for _, e := range must(st.Replay(context.Background(), id)) {
+		if e.Type == typ {
+			out = append(out, payloadMap(e.PayloadJSON))
+		}
+	}
+	return out
+}
+
+// loopOn is an exec-loop config on a seeded session served by s, its log holding seeds first.
+func loopOn(s Streamer, seeds ...failoverEvent) ExecLoopConfig {
+	cfg := execLoopFixture(&execLoopStreamer{})
+	cfg.Streamer = s
+	for _, e := range seeds {
+		mustAppendEvent(context.Background(), cfg.Store, cfg.Session.ID, session.ActorEngine, e.typ, e.payload)
+	}
+	return cfg
+}
+
+// loop is the rig's decorator driving the real loop on a session whose identity is scripted/scripted-model.
+func (r *failoverRig) loop(seeds ...failoverEvent) ExecLoopConfig {
+	r.identity = FailoverCandidate{Provider: "scripted", Model: "scripted-model"}
+	r.build()
+	return loopOn(r.streamer, seeds...)
+}
+
+// mustRunLoop runs the loop once and panics when it fails: a setup, not an expectation.
+func mustRunLoop(cfg ExecLoopConfig) { check(runLoop(cfg)) }
+
+// runLoop runs the loop once and returns its error.
+func runLoop(cfg ExecLoopConfig) error {
+	_, err := RunExecLoop(context.Background(), cfg)
+	return err
+}
+
+// failoverTurnRun is one text-only turn on a seeded session.
+type failoverTurnRun struct {
+	st   *store.Store
+	sess *store.Session
+	err  error
+}
+
+// turnOn runs the text-only turn over s on a session whose log holds seeds first.
+func turnOn(ctx context.Context, s Streamer, seeds ...failoverEvent) failoverTurnRun {
+	st := newStore()
+	sess := must(session.Create(context.Background(), st, "scripted", "scripted-model", session.DefaultHarness, "sha", "say hi"))
+	for _, e := range seeds {
+		mustAppendEvent(context.Background(), st, sess.ID, session.ActorEngine, e.typ, e.payload)
+	}
+	_, err := TurnWithOptions(ctx, st, sess, s, TurnOptions{})
+	return failoverTurnRun{st: st, sess: sess, err: err}
+}
+
+// turn is the rig's decorator driving the text-only turn.
+func (r *failoverRig) turn(seeds ...failoverEvent) failoverTurnRun {
+	r.identity = FailoverCandidate{Provider: "scripted", Model: "scripted-model"}
+	r.build()
+	return turnOn(context.Background(), r.streamer, seeds...)
+}
+
+// served is a recorded switch of serving candidate, as a seed.
+func served(to string) failoverEvent {
+	return failoverEvent{TypeProviderFailover, map[string]any{"from": loopIdentity, "to": to, "reason": "rate_limit", "code": "429", "attempt": 4}}
+}
+
+// chained is a recorded chain digest, as a seed.
+func chained(digest string) failoverEvent {
+	return failoverEvent{TypeProviderChain, map[string]any{"sha256": digest, "pinned": false}}
+}
+
+// rateLimited fails every request of a candidate with a first-event 429.
+func rateLimited() [][]provider.StreamEvent {
+	return [][]provider.StreamEvent{failFirst(provider.ClassRateLimit, 429)}
+}
+
+func okScripts() [][]provider.StreamEvent { return [][]provider.StreamEvent{serveOK()} }
+
+const secretText = "request failed: Authorization: Bearer sk-live-12345 key=sk-ant-api03-abc body={\"error\":\"overloaded\"}"
+
+var secretFailure = []provider.StreamEvent{{Err: provider.NewFailure(provider.ClassRateLimit, 429, errors.New(secretText))}}
+
+var _ = Describe("The failover events of the loop", func() {
+	It("appends one provider.failover when the head fails with a 429 after its retries", func() {
+		r := newFailoverRig(rateLimited(), okScripts(), chainFallback)
+		cfg := r.loop()
+		mustRunLoop(cfg)
+		Expect(logPayloads(cfg.Store, cfg.Session.ID, TypeProviderFailover)).To(Equal([]map[string]any{{
+			"from": loopIdentity, "to": chainFallback, "reason": "rate_limit", "code": "429", "attempt": float64(4)}}))
+	})
+
+	It("appends it before the first delta of the second candidate", func() {
+		r := newFailoverRig(rateLimited(), okScripts(), chainFallback)
+		cfg := r.loop()
+		mustRunLoop(cfg)
+		Expect(eventTypes(cfg.Store, cfg.Session.ID)).To(Equal([]string{"turn.start", TypeProviderChain, TypeProviderFailover,
+			TypeAssistantDelta, TypeAssistantMessage}))
+	})
+
+	It("records the chain digest of a first run with a chain", func() {
+		r := newFailoverRig(okScripts(), nil, chainFallback)
+		cfg := r.loop()
+		mustRunLoop(cfg)
+		Expect(logPayloads(cfg.Store, cfg.Session.ID, TypeProviderChain)).To(Equal([]map[string]any{{
+			"sha256": chainDigestOf(loopIdentity, chainFallback), "pinned": false}}))
+	})
+
+	It("does not append the chain again when its digest is the last recorded one", func() {
+		r := newFailoverRig(okScripts(), nil, chainFallback)
+		cfg := r.loop(chained(chainDigestOf(loopIdentity, chainFallback)))
+		mustRunLoop(cfg)
+		Expect(logPayloads(cfg.Store, cfg.Session.ID, TypeProviderChain)).To(HaveLen(1))
+	})
+
+	It("appends the chain when the digest changed on resume", func() {
+		r := newFailoverRig(okScripts(), nil, chainFallback)
+		cfg := r.loop(chained("old"))
+		mustRunLoop(cfg)
+		Expect(logPayloads(cfg.Store, cfg.Session.ID, TypeProviderChain)[1]["sha256"]).To(Equal(chainDigestOf(loopIdentity, chainFallback)))
+	})
+
+	It("writes neither type for tuning keys and no chain", func() {
+		r := newFailoverRig(okScripts(), nil)
+		cfg := r.loop()
+		mustRunLoop(cfg)
+		Expect(eventTypes(cfg.Store, cfg.Session.ID)).To(Equal([]string{"turn.start", TypeAssistantDelta, TypeAssistantMessage}))
+	})
+
+	It("leaves the log of a run with no failover key as it always was, byte for byte", func() {
+		cfg := loopOn(&execLoopStreamer{turns: [][]provider.StreamEvent{serveOK()}})
+		mustRunLoop(cfg)
+		var lines []string
+		for _, e := range must(cfg.Store.Replay(context.Background(), cfg.Session.ID)) {
+			lines = append(lines, e.Type+" "+e.PayloadJSON)
+		}
+		Expect(lines).To(Equal([]string{`turn.start {"task":"do the thing"}`, `assistant.delta {"delta":"hi"}`,
+			`assistant.message {"content":"hi"}`}))
+	})
+
+	It("starts a run whose head is cooling on the fallback, from the identity, with the reason cooling", func() {
+		r := newFailoverRig(okScripts(), okScripts(), chainFallback)
+		r.store.Mark(loopIdentity, r.now.Add(time.Minute))
+		cfg := r.loop()
+		mustRunLoop(cfg)
+		Expect(logPayloads(cfg.Store, cfg.Session.ID, TypeProviderFailover)).To(Equal([]map[string]any{{
+			"from": loopIdentity, "to": chainFallback, "reason": "cooling", "code": "", "attempt": float64(0)}}))
+	})
+
+	It("starts on the earliest expiry when every candidate is cooling", func() {
+		r := newFailoverRig(okScripts(), okScripts(), chainFallback)
+		r.store.Mark(loopIdentity, r.now.Add(10*time.Minute))
+		r.store.Mark(chainFallback, r.now.Add(5*time.Minute))
+		cfg := r.loop()
+		mustRunLoop(cfg)
+		Expect(logPayloads(cfg.Store, cfg.Session.ID, TypeProviderFailover)[0]["to"]).To(Equal(chainFallback))
+	})
+
+	It("writes no switch when the earliest expiry is the last recorded candidate", func() {
+		r := newFailoverRig(okScripts(), okScripts(), chainFallback)
+		r.store.Mark(loopIdentity, r.now.Add(5*time.Minute))
+		r.store.Mark(chainFallback, r.now.Add(10*time.Minute))
+		cfg := r.loop()
+		mustRunLoop(cfg)
+		Expect(logPayloads(cfg.Store, cfg.Session.ID, TypeProviderFailover)).To(BeEmpty())
+	})
+
+	It("takes the from of a start switch from the last recorded candidate, not the identity", func() {
+		const third = "anthropic/claude-opus-5"
+		r := newFailoverRig(okScripts(), okScripts(), chainFallback, third)
+		r.store.Mark(loopIdentity, r.now.Add(time.Minute))
+		cfg := r.loop(served(third))
+		mustRunLoop(cfg)
+		Expect(logPayloads(cfg.Store, cfg.Session.ID, TypeProviderFailover)[1]).To(Equal(map[string]any{
+			"from": third, "to": chainFallback, "reason": "cooling", "code": "", "attempt": float64(0)}))
+	})
+
+	It("writes nothing when the start is the last recorded candidate", func() {
+		r := newFailoverRig(okScripts(), okScripts(), chainFallback)
+		r.store.Mark(loopIdentity, r.now.Add(time.Minute))
+		cfg := r.loop(served(chainFallback))
+		mustRunLoop(cfg)
+		Expect(logPayloads(cfg.Store, cfg.Session.ID, TypeProviderFailover)).To(HaveLen(1))
+	})
+
+	It("writes a resume when a fallback served and the head is no longer cooling", func() {
+		r := newFailoverRig(okScripts(), okScripts(), chainFallback)
+		cfg := r.loop(served(chainFallback))
+		mustRunLoop(cfg)
+		Expect(logPayloads(cfg.Store, cfg.Session.ID, TypeProviderFailover)[1]).To(Equal(map[string]any{
+			"from": chainFallback, "to": loopIdentity, "reason": "resume", "code": "", "attempt": float64(0)}))
+	})
+
+	It("writes a resume from a decorator whose config dropped the chain", func() {
+		r := newFailoverRig(okScripts(), nil)
+		cfg := r.loop(chained("old"), served(chainFallback))
+		mustRunLoop(cfg)
+		Expect(logPayloads(cfg.Store, cfg.Session.ID, TypeProviderFailover)[1]["reason"]).To(Equal("resume"))
+	})
+
+	It("writes nothing from a decorator whose config dropped the chain when the log holds none", func() {
+		r := newFailoverRig(okScripts(), nil)
+		cfg := r.loop(served(chainFallback))
+		mustRunLoop(cfg)
+		Expect(logPayloads(cfg.Store, cfg.Session.ID, TypeProviderFailover)).To(HaveLen(1))
+	})
+
+	It("writes the empty digest when the keys were dropped and the log holds a chain", func() {
+		cfg := loopOn(&execLoopStreamer{turns: okScripts()}, chained("old"))
+		mustRunLoop(cfg)
+		Expect(logPayloads(cfg.Store, cfg.Session.ID, TypeProviderChain)[1]).To(Equal(map[string]any{"sha256": "", "pinned": false}))
+	})
+
+	It("writes the resume of a run with no keys when the last recorded candidate is not the identity", func() {
+		cfg := loopOn(&execLoopStreamer{turns: okScripts()}, chained("old"), served(chainFallback))
+		mustRunLoop(cfg)
+		Expect(logPayloads(cfg.Store, cfg.Session.ID, TypeProviderFailover)[1]).To(Equal(map[string]any{
+			"from": chainFallback, "to": loopIdentity, "reason": "resume", "code": "", "attempt": float64(0)}))
+	})
+
+	It("writes no resume when the dropped keys leave the identity as the last recorded candidate", func() {
+		cfg := loopOn(&execLoopStreamer{turns: okScripts()}, chained("old"))
+		mustRunLoop(cfg)
+		Expect(logPayloads(cfg.Store, cfg.Session.ID, TypeProviderFailover)).To(BeEmpty())
+	})
+
+	It("writes nothing for dropped keys when the log holds no chain", func() {
+		cfg := loopOn(&execLoopStreamer{turns: okScripts()}, served(chainFallback))
+		mustRunLoop(cfg)
+		Expect(eventTypes(cfg.Store, cfg.Session.ID)).To(Equal([]string{"turn.start", TypeProviderFailover, TypeAssistantDelta, TypeAssistantMessage}))
+	})
+
+	It("writes the empty digest only once", func() {
+		cfg := loopOn(&execLoopStreamer{turns: okScripts()}, chained(""))
+		mustRunLoop(cfg)
+		Expect(logPayloads(cfg.Store, cfg.Session.ID, TypeProviderChain)).To(HaveLen(1))
+	})
+
+	DescribeTable("never switches after the first event of an attempt",
+		func(first provider.StreamEvent) {
+			r := newFailoverRig([][]provider.StreamEvent{{first, {Err: lateFailure}}}, okScripts(), chainFallback)
+			cfg := r.loop()
+			_ = runLoop(cfg)
+			Expect(logPayloads(cfg.Store, cfg.Session.ID, TypeProviderFailover)).To(BeEmpty())
+		},
+		Entry("a delta", provider.StreamEvent{Content: "hi"}),
+		Entry("a tool call", provider.StreamEvent{Kind: provider.StreamEventToolCall, ToolCall: &provider.ToolCall{ID: "c1", Name: "echo"}}),
+		Entry("a finish", provider.StreamEvent{Kind: provider.StreamEventFinish, FinishReason: "stop"}),
+	)
+
+	It("delivers a tool call once", func() {
+		r := newFailoverRig([][]provider.StreamEvent{callTurn(echoCall("c1")), finishText("done")}, nil, chainFallback)
+		cfg := r.loop()
+		mustRunLoop(cfg)
+		Expect(logPayloads(cfg.Store, cfg.Session.ID, tool.TypeToolResult)).To(HaveLen(1))
+	})
+
+	It("lets a second request of the run see the first request's park", func() {
+		r := newFailoverRig([][]provider.StreamEvent{failFirst(provider.ClassAuth, 401)},
+			[][]provider.StreamEvent{callTurn(echoCall("c1")), finishText("done")}, chainFallback)
+		cfg := r.loop()
+		mustRunLoop(cfg)
+		Expect(r.head.calls()).To(Equal(1))
+	})
+
+	It("writes one switch for the two requests that park the head", func() {
+		r := newFailoverRig([][]provider.StreamEvent{failFirst(provider.ClassAuth, 401)},
+			[][]provider.StreamEvent{callTurn(echoCall("c1")), finishText("done")}, chainFallback)
+		cfg := r.loop()
+		mustRunLoop(cfg)
+		Expect(logPayloads(cfg.Store, cfg.Session.ID, TypeProviderFailover)).To(HaveLen(1))
+	})
+
+	It("does not show a second run the first run's park", func() {
+		r := newFailoverRig([][]provider.StreamEvent{failFirst(provider.ClassAuth, 401), serveOK()}, okScripts(), chainFallback)
+		mustRunLoop(r.loop())
+		mustRunLoop(loopOn(r.streamer))
+		Expect(r.head.calls()).To(Equal(2))
+	})
+
+	It("writes the first run's switch to its own log only", func() {
+		r := newFailoverRig([][]provider.StreamEvent{failFirst(provider.ClassAuth, 401), serveOK()}, okScripts(), chainFallback)
+		mustRunLoop(r.loop())
+		other := loopOn(r.streamer)
+		mustRunLoop(other)
+		Expect(logPayloads(other.Store, other.Session.ID, TypeProviderFailover)).To(BeEmpty())
+	})
+
+	Describe("a delegated child", func() {
+		// delegating runs a parent whose head is parked on its first request and which then delegates
+		// through the real DelegateTool path; the child shares the parent's context.
+		delegating := func() *failoverRig {
+			f := newDelegateFixture()
+			r := newFailoverRig([][]provider.StreamEvent{failFirst(provider.ClassAuth, 401), finishText("child done")},
+				[][]provider.StreamEvent{callTurn(delegateCall(`{"agent":"reviewer","task":"look"}`)), finishText("parent done")}, chainFallback)
+			r.identity = FailoverCandidate{Provider: "scripted", Model: "parent-model"}
+			r.build()
+			registry := tool.NewRegistry()
+			check(registry.Register(NewDelegateTool(DelegateToolConfig{Store: f.st, Parent: f.parent, Streamer: r.streamer, Pool: f.pool,
+				Workdir: f.workdir, Profiles: []agent.Profile{f.profile}})))
+			lease, _ := acquireTestLease(f.st, "exec:"+f.parent.ID, "cli")
+			_, err := RunExecLoop(context.Background(), ExecLoopConfig{Store: f.st, Session: f.parent, Streamer: r.streamer, Registry: registry,
+				Allowlist: []string{"delegate"}, Pool: f.pool, TurnBudget: 1, Lease: lease, MaxTurns: 4})
+			check(err)
+			return r
+		}
+
+		It("makes its first request on its own head", func() {
+			Expect(delegating().head.calls()).To(BeNumerically(">=", 2))
+		})
+
+		It("leaves the parent's park unchanged after the child returns", func() {
+			Expect(delegating().head.calls()).To(Equal(2))
+		})
+	})
+
+	Describe("a run that fails on every candidate", func() {
+		// exhausted fails the head with a 429 and the fallback with a 503, one retry each, the clock ticking 7 ms a read.
+		exhausted := func() (*failoverRig, ExecLoopConfig, error) {
+			r := newFailoverRig(rateLimited(), [][]provider.StreamEvent{failFirst(provider.ClassOverloaded, 503)}, chainFallback)
+			one := 1
+			r.keys.Retries, r.tick = &one, 7*time.Millisecond
+			cfg := r.loop()
+			return r, cfg, runLoop(cfg)
+		}
+
+		It("is a provider_error", func() {
+			_, _, err := exhausted()
+			Expect(err).To(MatchError(ErrProvider))
+		})
+
+		It("lists every failed request on the terminal provider.error", func() {
+			_, cfg, _ := exhausted()
+			terminal := logPayloads(cfg.Store, cfg.Session.ID, TypeProviderError)[0]
+			Expect(terminal["attempts"]).To(Equal([]any{
+				map[string]any{"provider": "scripted", "model": "scripted-model", "class": "rate_limit", "code": "429", "attempt": float64(1), "duration_ms": float64(7)},
+				map[string]any{"provider": "scripted", "model": "scripted-model", "class": "rate_limit", "code": "429", "attempt": float64(2), "duration_ms": float64(7)},
+				map[string]any{"provider": "anthropic", "model": "claude-sonnet-5-5", "class": "overloaded", "code": "503", "attempt": float64(1), "duration_ms": float64(7)},
+				map[string]any{"provider": "anthropic", "model": "claude-sonnet-5-5", "class": "overloaded", "code": "503", "attempt": float64(2), "duration_ms": float64(7)},
+			}))
+		})
+
+		It("leaves the session failed", func() {
+			_, cfg, _ := exhausted()
+			Expect(statusOf(cfg.Store, cfg.Session.ID)).To(Equal("failed"))
+		})
+	})
+
+	It("records the attempts of a retry-only run and writes no failover event", func() {
+		r := newFailoverRig(rateLimited(), nil)
+		one := 1
+		r.keys.Retries = &one
+		cfg := r.loop()
+		_ = runLoop(cfg)
+		Expect(logPayloads(cfg.Store, cfg.Session.ID, TypeProviderError)[0]["attempts"]).To(HaveLen(2))
+	})
+
+	It("writes no attempts on a terminal error that followed no failed request", func() {
+		cfg := loopOn(&execLoopStreamer{turns: [][]provider.StreamEvent{{{Err: errors.New("boom")}}}})
+		_ = runLoop(cfg)
+		Expect(logPayloads(cfg.Store, cfg.Session.ID, TypeProviderError)[0]).NotTo(HaveKey("attempts"))
+	})
+
+	Describe("a provider failure whose text holds credentials", func() {
+		// leaky fails the head and the fallback with the secret text, one retry each.
+		leaky := func() ExecLoopConfig {
+			r := newFailoverRig([][]provider.StreamEvent{secretFailure}, [][]provider.StreamEvent{secretFailure}, chainFallback)
+			one := 1
+			r.keys.Retries = &one
+			cfg := r.loop()
+			_ = runLoop(cfg)
+			return cfg
+		}
+		leaks := func(v any) bool {
+			raw, err := json.Marshal(v)
+			check(err)
+			return strings.Contains(string(raw), "sk-") || strings.Contains(string(raw), "Authorization") || strings.Contains(string(raw), "overloaded\\\"")
+		}
+
+		It("copies none of it into the provider.failover event", func() {
+			cfg := leaky()
+			Expect(leaks(logPayloads(cfg.Store, cfg.Session.ID, TypeProviderFailover))).To(BeFalse())
+		})
+
+		It("copies none of it into the attempts", func() {
+			cfg := leaky()
+			Expect(leaks(logPayloads(cfg.Store, cfg.Session.ID, TypeProviderError)[0]["attempts"])).To(BeFalse())
+		})
+
+		It("keeps only the named fields in each attempt", func() {
+			cfg := leaky()
+			Expect(logPayloads(cfg.Store, cfg.Session.ID, TypeProviderError)[0]["attempts"].([]any)[0].(map[string]any)).To(HaveLen(6))
+		})
+
+		It("keeps only the named fields in the failover event", func() {
+			cfg := leaky()
+			Expect(logPayloads(cfg.Store, cfg.Session.ID, TypeProviderFailover)[0]).To(HaveLen(5))
+		})
+	})
+})
+
+// switchingStreamer queues switches on the run's failover state as an adapter-side decorator would, around its
+// deltas: push before the first, later before the third; arm, when set, makes the next store call of the run fail.
+type switchingStreamer struct {
+	fakeStreamer
+	push, later []FailoverSwitch
+	arm         *failOnceCtx
+}
+
+func (s *switchingStreamer) Stream(ctx context.Context, _ *provider.ChatRequest) <-chan provider.StreamEvent {
+	st := failoverStateFrom(ctx)
+	for _, sw := range s.push {
+		st.push(sw)
+	}
+	if s.arm != nil {
+		s.arm.armed.Store(true)
+	}
+	out := make(chan provider.StreamEvent)
+	go func() {
+		defer close(out)
+		out <- provider.StreamEvent{Content: "one"}
+		out <- provider.StreamEvent{Content: "two"} // received only once the first event has been handled
+		for _, sw := range s.later {
+			st.push(sw)
+		}
+		out <- provider.StreamEvent{Content: "three"}
+	}()
+	return out
+}
+
+var oneSwitch = []FailoverSwitch{{From: loopIdentity, To: chainFallback, Reason: "rate_limit", Code: "429", Attempt: 4}}
+
+var _ = Describe("The failover events of the text-only turn", func() {
+	It("appends the switch before the first delta", func() {
+		r := newFailoverRig(rateLimited(), okScripts(), chainFallback)
+		run := r.turn()
+		Expect(eventTypes(run.st, run.sess.ID)).To(Equal([]string{"turn.start", TypeUserMessage, TypeProviderChain, TypeProviderFailover,
+			TypeAssistantDelta, TypeAssistantMessage, TypeTurnEnd}))
+	})
+
+	It("records the same switch the loop does", func() {
+		r := newFailoverRig(rateLimited(), okScripts(), chainFallback)
+		run := r.turn()
+		Expect(logPayloads(run.st, run.sess.ID, TypeProviderFailover)).To(Equal([]map[string]any{{
+			"from": loopIdentity, "to": chainFallback, "reason": "rate_limit", "code": "429", "attempt": float64(4)}}))
+	})
+
+	It("leaves a turn with no failover key as it always was", func() {
+		run := turnOn(context.Background(), &fakeStreamer{events: []provider.StreamEvent{{Content: "hi"}}})
+		Expect(eventTypes(run.st, run.sess.ID)).To(Equal([]string{"turn.start", TypeUserMessage, TypeAssistantDelta, TypeAssistantMessage, TypeTurnEnd}))
+	})
+
+	It("writes the empty digest of dropped keys through its own writer", func() {
+		run := turnOn(context.Background(), &fakeStreamer{events: []provider.StreamEvent{{Content: "hi"}}}, chained("old"))
+		Expect(logPayloads(run.st, run.sess.ID, TypeProviderChain)[1]).To(Equal(map[string]any{"sha256": "", "pinned": false}))
+	})
+
+	It("fails over out of a subscription head that is not signed in", func() {
+		head := [][]provider.StreamEvent{{{Err: provider.NewFailure(provider.ClassAuth, 0, anthropic.ErrNotSignedIn)}}}
+		r := newFailoverRig(head, okScripts(), chainFallback)
+		run := r.turn()
+		Expect(logPayloads(run.st, run.sess.ID, TypeProviderFailover)[0]["reason"]).To(Equal("auth"))
+	})
+
+	It("never persists the auth failure", func() {
+		head := [][]provider.StreamEvent{{{Err: provider.NewFailure(provider.ClassAuth, 0, anthropic.ErrNotSignedIn)}}}
+		r := newFailoverRig(head, okScripts(), chainFallback)
+		r.turn()
+		Expect(r.log).NotTo(ContainElement(HavePrefix("mark:")))
+	})
+
+	DescribeTable("never switches after the first event of its request",
+		func(first provider.StreamEvent) {
+			r := newFailoverRig([][]provider.StreamEvent{{first, {Err: lateFailure}}}, okScripts(), chainFallback)
+			r.turn()
+			Expect(r.tail.calls()).To(BeZero())
+		},
+		Entry("a delta", provider.StreamEvent{Content: "hi"}),
+		Entry("a finish", provider.StreamEvent{Kind: provider.StreamEventFinish, FinishReason: "stop"}),
+	)
+
+	It("drains the queue once, before the first event", func() {
+		s := &switchingStreamer{push: oneSwitch, later: []FailoverSwitch{{From: chainFallback, To: loopIdentity, Reason: "cooling"}}}
+		run := turnOn(context.Background(), s, chained(""))
+		Expect(logPayloads(run.st, run.sess.ID, TypeProviderFailover)).To(HaveLen(1))
+	})
+
+	Describe("when every candidate fails", func() {
+		exhausted := func() failoverTurnRun {
+			r := newFailoverRig(rateLimited(), [][]provider.StreamEvent{failFirst(provider.ClassOverloaded, 503)}, chainFallback)
+			one := 1
+			r.keys.Retries = &one
+			return r.turn()
+		}
+
+		It("is a provider_error", func() {
+			Expect(exhausted().err).To(MatchError(ErrProvider))
+		})
+
+		It("lists the attempts on the terminal provider.error", func() {
+			run := exhausted()
+			Expect(logPayloads(run.st, run.sess.ID, TypeProviderError)[0]["attempts"]).To(HaveLen(4))
+		})
+	})
+
+	Describe("a failed provider.failover append", func() {
+		// armed fails the append of the switch only: the failing call is the first store call after the stream starts.
+		armed := func() failoverTurnRun {
+			ctx := &failOnceCtx{Context: context.Background()}
+			return turnOn(ctx, &switchingStreamer{push: oneSwitch, arm: ctx}, chained(""))
+		}
+
+		It("fails the turn as a provider failure", func() {
+			Expect(armed().err).To(MatchError(ErrProvider))
+		})
+
+		It("keeps the append failure matchable", func() {
+			Expect(armed().err).To(MatchError(context.Canceled))
+		})
+
+		It("leaves the session status unchanged", func() {
+			run := armed()
+			Expect(statusOf(run.st, run.sess.ID)).To(Equal("active"))
+		})
+	})
+})
+
+var _ = Describe("A failed provider.failover append in the loop", func() {
+	armed := func() (ExecLoopConfig, error) {
+		ctx := &failOnceCtx{Context: context.Background()}
+		cfg := loopOn(&switchingStreamer{push: oneSwitch, arm: ctx}, chained(""))
+		_, err := RunExecLoop(ctx, cfg)
+		return cfg, err
+	}
+
+	It("fails the run as a provider failure", func() {
+		_, err := armed()
+		Expect(err).To(MatchError(ErrProvider))
+	})
+
+	It("keeps the append failure matchable", func() {
+		_, err := armed()
+		Expect(err).To(MatchError(context.Canceled))
+	})
+
+	It("leaves the session status unchanged", func() {
+		cfg, _ := armed()
+		Expect(statusOf(cfg.Store, cfg.Session.ID)).To(Equal("active"))
+	})
+})
+
+var _ = Describe("sleepContext", func() {
+	It("returns nil for a zero duration on a live context", func() {
+		Expect(sleepContext(context.Background(), 0)).To(Succeed())
+	})
+
+	It("returns the context's error at once for an hour on a cancelled context", func() {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		done := make(chan error, 1)
+		go func() { done <- sleepContext(ctx, time.Hour) }()
+		Eventually(done).WithTimeout(5 * time.Second).WithPolling(10 * time.Millisecond).Should(Receive(MatchError(context.Canceled)))
 	})
 })

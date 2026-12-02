@@ -49,6 +49,9 @@ type SessionDiagnosis struct {
 	// Hooks summarises the log's hook events (ADR-012); nil when the log holds none, so the
 	// doctor's output is unchanged for a session that never ran a hook.
 	Hooks *HookStats
+	// ServedBy lists the candidates that served the session, with the turns and usage of each, in
+	// the order they first served; nil unless the log holds a provider.failover (ADR-014 section 5).
+	ServedBy []ServedCandidate
 }
 
 // HookStats is what the event log records about lifecycle hooks (ADR-012,
