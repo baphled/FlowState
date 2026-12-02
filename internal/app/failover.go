@@ -591,6 +591,53 @@ func (f *failoverStreamer) requestFor(idx int, req *provider.ChatRequest) *provi
 	return &r
 }
 
+// servingReaderOf is the decorator's ServingReader, or nil for a streamer that is not the decorator (a run with no
+// failover key). The reader belongs to the shared decorator and holds nothing of the run: it reads the run's state
+// from the context at each call.
+func servingReaderOf(s Streamer) ServingReader {
+	f, ok := s.(*failoverStreamer)
+	if !ok {
+		return nil
+	}
+	return f.serving
+}
+
+// serving is the run's serving candidate as the context's failover state holds it now: the head's undecorated
+// streamer and the request's own model ("") before any switch, else the sticky fallback's resolved provider and
+// model. It marks and clears no cooldown and queues no switch.
+func (f *failoverStreamer) serving(ctx context.Context) (Streamer, string, bool) {
+	idx := failoverStateFrom(ctx).stickyIndex()
+	if idx <= 0 {
+		return f.head, "", true
+	}
+	if idx >= len(f.chain.Candidates) {
+		return nil, "", true
+	}
+	s, ok := f.streamerFor(idx)
+	if !ok {
+		return nil, "", true
+	}
+	return s, f.chain.Candidates[idx].Model, true
+}
+
+// LastServing is the candidate the session's log last recorded as serving (the `to` of its last provider.failover),
+// and false when the log holds none. A recorded value that is not provider/model is an error.
+func LastServing(ctx context.Context, st *Store, sessionID string) (FailoverCandidate, bool, error) {
+	events, err := st.Replay(ctx, sessionID)
+	if err != nil {
+		return FailoverCandidate{}, false, err
+	}
+	last := readFailoverRecord(events).last
+	if last == "" {
+		return FailoverCandidate{}, false, nil
+	}
+	name, model, ok := strings.Cut(last, "/")
+	if !ok || name == "" || model == "" {
+		return FailoverCandidate{}, false, fmt.Errorf("the recorded serving candidate is not provider/model")
+	}
+	return FailoverCandidate{Provider: name, Model: model}, true, nil
+}
+
 // candidatesFor is the chain as one request sees it: candidate 0 on the request's
 // model, which is the child's profile model for a delegated child (the decorator is
 // shared and never mutated, FO3b), so its cooldown key is tableKey(provider, request

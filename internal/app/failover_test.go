@@ -1737,3 +1737,191 @@ var _ = Describe("A run cancelled as its request fails", func() {
 		Expect(got).To(BeEmpty())
 	})
 })
+
+// summaryRequests are the requests of reqs that are summarising calls.
+func summaryRequests(reqs []provider.ChatRequest) []provider.ChatRequest {
+	var out []provider.ChatRequest
+	for _, r := range reqs {
+		if len(r.Messages) > 0 && r.Messages[0].Content == compactSystemPrompt {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+// compactingLoop is the rig's decorator driving a loop whose window is 1000 tokens and whose second turn reports a
+// context over the line, so the third request is preceded by a compaction.
+func (r *failoverRig) compactingLoop() ExecLoopConfig {
+	return r.compacting(r.loop())
+}
+
+// compacting gives cfg the window of compactingLoop and the reader the run's constructor sets from its streamer.
+func (r *failoverRig) compacting(cfg ExecLoopConfig) ExecLoopConfig {
+	cfg.MaxTurns = 8
+	cfg.Compaction = CompactionConfig{ContextWindow: intPtr(1000), Reserve: intPtr(100), KeepRecent: intPtr(1)}
+	cfg.Serving = servingReaderOf(cfg.Streamer)
+	return cfg
+}
+
+// summaryAfterTurns scripts a candidate: two tool turns, the summary, then the final answer.
+func summaryAfterTurns(summary []provider.StreamEvent) [][]provider.StreamEvent {
+	return [][]provider.StreamEvent{usedTurn("c1", 1, 100), usedTurn("c2", 1, 950), summary, doneTurn()}
+}
+
+var _ = Describe("The compaction summary of a failed-over run (ADR-014 section 5)", func() {
+	Describe("a run that failed over to the second candidate", func() {
+		var r *failoverRig
+		var cfg ExecLoopConfig
+		BeforeEach(func() {
+			r = newFailoverRig(rateLimited(), summaryAfterTurns(summaryTurn("the summary")), chainFallback)
+			cfg = r.compactingLoop()
+			mustRunLoop(cfg)
+		})
+
+		It("requests the summary from the second candidate's streamer", func() {
+			Expect(summaryRequests(r.tail.reqs)).To(HaveLen(1))
+		})
+		It("sends the summary request with the second candidate's model", func() {
+			Expect(summaryRequests(r.tail.reqs)[0].Model).To(Equal("claude-sonnet-5-5"))
+		})
+		It("does not ask the head for the summary", func() { Expect(summaryRequests(r.head.reqs)).To(BeEmpty()) })
+		It("names the summarising model in context.compacted", func() {
+			Expect(logPayloads(cfg.Store, cfg.Session.ID, TypeContextCompacted)[0]["model"]).To(Equal("claude-sonnet-5-5"))
+		})
+		It("sends the summary through the undecorated streamer, so it neither retries nor marks a cooldown", func() {
+			Expect(r.log).To(Equal([]string{"mark:scripted/scripted-model", "sleep", "sleep", "sleep"}))
+		})
+	})
+
+	Describe("a run that failed over whose summariser then fails", func() {
+		var r *failoverRig
+		var cfg ExecLoopConfig
+		BeforeEach(func() {
+			r = newFailoverRig(rateLimited(), summaryAfterTurns(secretFailure), chainFallback)
+			cfg = r.compactingLoop()
+		})
+
+		It("makes one summary call, with no retry (fails if the summary goes through the decorator)", func() {
+			mustRunLoop(cfg)
+			Expect(summaryRequests(r.tail.reqs)).To(HaveLen(1))
+		})
+		It("leaves the cooldown stores as the failed head left them", func() {
+			mustRunLoop(cfg)
+			Expect(r.log).To(Equal([]string{"mark:scripted/scripted-model", "sleep", "sleep", "sleep"}))
+		})
+		It("appends no second provider.failover", func() {
+			mustRunLoop(cfg)
+			Expect(logPayloads(cfg.Store, cfg.Session.ID, TypeProviderFailover)).To(HaveLen(1))
+		})
+		It("ends no run: the summariser's failure is not terminal", func() {
+			Expect(runLoop(cfg)).To(Succeed())
+		})
+		It("appends no compaction", func() {
+			mustRunLoop(cfg)
+			Expect(logPayloads(cfg.Store, cfg.Session.ID, TypeContextCompacted)).To(BeEmpty())
+		})
+		It("copies none of the failure text into the log", func() {
+			mustRunLoop(cfg)
+			var all []string
+			for _, e := range must(cfg.Store.Replay(context.Background(), cfg.Session.ID)) {
+				all = append(all, e.PayloadJSON)
+			}
+			Expect(strings.Join(all, "\n")).NotTo(ContainSubstring("sk-live-12345"))
+		})
+		It("stops the trigger for the rest of the run: one summary call only", func() {
+			r.tail.scripts = append(summaryAfterTurns(secretFailure)[:3], usedTurn("c3", 1, 960), usedTurn("c4", 1, 970), doneTurn())
+			mustRunLoop(cfg)
+			Expect(summaryRequests(r.tail.reqs)).To(HaveLen(1))
+		})
+	})
+
+	Describe("a keyed run that has not failed over, whose summary's first event is a 429", func() {
+		var r *failoverRig
+		var cfg ExecLoopConfig
+		BeforeEach(func() {
+			r = newFailoverRig(summaryAfterTurns(failFirst(provider.ClassRateLimit, 429)), nil, chainFallback)
+			cfg = r.compactingLoop()
+			mustRunLoop(cfg)
+		})
+
+		It("makes exactly one summary call to the head's undecorated streamer", func() {
+			Expect(summaryRequests(r.head.reqs)).To(HaveLen(1))
+		})
+		It("retries nothing: the decorator's backoff never ran", func() { Expect(r.sleeps).To(BeEmpty()) })
+		It("marks no cooldown", func() { Expect(r.log).To(BeEmpty()) })
+		It("does not hop: no provider.failover and the fallback is not asked", func() {
+			Expect(r.tail.calls()).To(BeZero())
+		})
+		It("appends no provider.failover", func() {
+			Expect(logPayloads(cfg.Store, cfg.Session.ID, TypeProviderFailover)).To(BeEmpty())
+		})
+	})
+
+	Describe("a keyed run that has not failed over, whose summary succeeds", func() {
+		It("records the head's own model in context.compacted", func() {
+			r := newFailoverRig(summaryAfterTurns(summaryTurn("s")), nil, chainFallback)
+			cfg := r.compactingLoop()
+			mustRunLoop(cfg)
+			Expect(logPayloads(cfg.Store, cfg.Session.ID, TypeContextCompacted)[0]["model"]).To(Equal("scripted-model"))
+		})
+	})
+
+	Describe("a resumed run whose log last recorded the fallback", func() {
+		It("starts at the head: the summary is requested from it", func() {
+			r := newFailoverRig(summaryAfterTurns(summaryTurn("s")), okScripts(), chainFallback)
+			cfg := r.compacting(r.loop(served(chainFallback)))
+			mustRunLoop(cfg)
+			Expect(summaryRequests(r.head.reqs)).To(HaveLen(1))
+		})
+	})
+
+	Describe("the serving reader", func() {
+		It("is nil for a streamer that is not the decorator", func() {
+			Expect(servingReaderOf(&failoverFake{})).To(BeNil())
+		})
+
+		It("reads no cooldown and queues no switch", func() {
+			r := newFailoverRig(okScripts(), okScripts(), chainFallback)
+			r.build()
+			state := &failoverState{}
+			_, _, _ = servingReaderOf(r.streamer)(stateCtx(state))
+			Expect(state.switches).To(BeEmpty())
+		})
+
+		It("yields no streamer for a serving candidate that no longer resolves", func() {
+			r := newFailoverRig(okScripts(), okScripts(), chainFallback)
+			r.missing = true
+			r.build()
+			state := &failoverState{sticky: 1}
+			s, _, ok := servingReaderOf(r.streamer)(stateCtx(state))
+			Expect(s == nil && ok).To(BeTrue())
+		})
+
+		It("yields no streamer for a sticky index outside the chain", func() {
+			r := newFailoverRig(okScripts(), okScripts(), chainFallback)
+			r.build()
+			s, _, _ := servingReaderOf(r.streamer)(stateCtx(&failoverState{sticky: 9}))
+			Expect(s).To(BeNil())
+		})
+	})
+})
+
+var _ = Describe("LastServing", func() {
+	It("reads none from a log without a switch", func() {
+		cfg := loopOn(&execLoopStreamer{})
+		_, found, err := LastServing(context.Background(), cfg.Store, cfg.Session.ID)
+		Expect(err == nil && !found).To(BeTrue())
+	})
+
+	It("reads the last recorded switch's candidate", func() {
+		cfg := loopOn(&execLoopStreamer{}, served(chainFallback), served("openai/gpt-5"))
+		cand, _, _ := LastServing(context.Background(), cfg.Store, cfg.Session.ID)
+		Expect(cand).To(Equal(FailoverCandidate{Provider: "openai", Model: "gpt-5"}))
+	})
+
+	It("refuses a recorded value that is not provider/model", func() {
+		cfg := loopOn(&execLoopStreamer{}, served("no-slash"))
+		_, _, err := LastServing(context.Background(), cfg.Store, cfg.Session.ID)
+		Expect(err).To(HaveOccurred())
+	})
+})

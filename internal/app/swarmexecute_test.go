@@ -1241,3 +1241,17 @@ var _ = Describe("An executed swarm cancelled inside the retry backoff (ADR-014 
 		Expect(b.head.failed() + b.tail.calls()).To(BeZero())
 	})
 })
+
+var _ = Describe("the swarm coordinator's serving reader (ADR-014 section 5)", func() {
+	It("carries the decorator's reader in the coordinator's loop config", func() {
+		sib := newSiblings(nil)
+		loop := coordinatorLoopConfig(nil, &store.Session{}, agent.Profile{}, ExecuteSwarmConfig{Streamer: sib.streamer}, nil, nil, 1)
+		s, _, _ := loop.Serving(stateCtx(&failoverState{}))
+		Expect(s).To(BeIdenticalTo(Streamer(sib.byModel)))
+	})
+
+	It("leaves the reader nil when the streamer is not the decorator", func() {
+		loop := coordinatorLoopConfig(nil, &store.Session{}, agent.Profile{}, ExecuteSwarmConfig{Streamer: &execLoopStreamer{}}, nil, nil, 1)
+		Expect(loop.Serving).To(BeNil())
+	})
+})

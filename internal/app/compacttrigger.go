@@ -1,6 +1,7 @@
 package app
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -109,11 +110,26 @@ func (c *compactRun) before(ctx context.Context, cfg *ExecLoopConfig,
 
 // compactOnce runs one compaction under the loop lease with the line as the ceiling on tokens_after.
 func compactOnce(ctx context.Context, cfg *ExecLoopConfig, reason string, overhead, limit int) (*CompactionResult, error) {
+	streamer, model := summariserOf(ctx, cfg)
 	return Compact(ctx, cfg.Store, cfg.Session.ID, CompactOptions{
-		Streamer: cfg.Streamer, Model: cfg.Session.ModelID, Reason: reason,
+		Streamer: streamer, Model: model, Reason: reason,
 		KeepRecent: cfg.Compaction.Resolved().KeepRecent, OverheadTokens: overhead, MaxTokensAfter: limit,
 		Lease: execCompactLease(cfg),
 	})
+}
+
+// summariserOf is the streamer and model that write the summary: the serving candidate's undecorated streamer
+// when the run has a decorator (never the decorator itself, so a summary never retries or fails over), else the
+// run's own streamer and the session's model. The reader is called at each compaction, so a switch mid-run is seen.
+func summariserOf(ctx context.Context, cfg *ExecLoopConfig) (provider.Streamer, string) {
+	if cfg.Serving == nil {
+		return cfg.Streamer, cfg.Session.ModelID
+	}
+	streamer, model, ok := cfg.Serving(ctx)
+	if !ok {
+		return cfg.Streamer, cfg.Session.ModelID
+	}
+	return streamer, cmp.Or(model, cfg.Session.ModelID)
 }
 
 // rebuild replaces the history with the log's rebuild after a compaction and takes the event's

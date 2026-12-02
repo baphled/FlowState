@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -223,4 +224,92 @@ var _ = Describe("session compact of a crashed session", func() {
 		runCompact(id)
 		Expect(loggedTypesBeforeFirst(dbFor(), id, "context.compacted")).To(ContainElement("session.interrupted"))
 	})
+})
+
+// withProviders swaps the resolver for one that answers by provider name and refuses any other.
+func withProviders(byName map[string]provider.Provider) {
+	old := providerResolver
+	providerResolver = func(name string) (provider.Provider, error) {
+		if p, ok := byName[name]; ok {
+			return p, nil
+		}
+		return nil, errors.New("unknown provider " + name)
+	}
+	DeferCleanup(func() { providerResolver = old })
+}
+
+// seedFailedOver seeds a session on z.ai/glm-5.3 whose log records one provider.failover per entry of to.
+func seedFailedOver(to ...string) string {
+	return seedCrashSession(dbFor(), func(w *store.EventWriter) {
+		bigTurns(w, 4)
+		from := "z.ai/glm-5.3"
+		for _, t := range to {
+			_, err := w.Append(context.Background(), "engine", "provider.failover",
+				map[string]any{"from": from, "to": t, "reason": "rate_limit", "code": "429", "attempt": 4})
+			must(err)
+			from = t
+		}
+	})
+}
+
+var _ = Describe("session compact of a failed-over session", func() {
+	var head, second, third *recordingStreamer
+
+	BeforeEach(func() {
+		head = &recordingStreamer{scriptedStreamer: scriptedStreamer{events: compactSummary("HEAD SUMMARY")}}
+		second = &recordingStreamer{scriptedStreamer: scriptedStreamer{events: compactSummary("SECOND SUMMARY")}}
+		third = &recordingStreamer{scriptedStreamer: scriptedStreamer{events: compactSummary("THIRD SUMMARY")}}
+		withProviders(map[string]provider.Provider{"z.ai": head, "anthropic": second, "openai": third, "plain": plainProvider{}})
+	})
+
+	Context("when the log records one switch", func() {
+		var res result
+		BeforeEach(func() {
+			res = runCompact(seedFailedOver("anthropic/claude-sonnet-5-5"))
+		})
+
+		It("exits 0", func() { Expect(res.exit).To(Equal(0)) })
+		It("asks the serving candidate for the summary", func() { Expect(second.reqs).To(HaveLen(1)) })
+		It("sends the summary request with the serving candidate's model", func() {
+			Expect(second.reqs[0].Model).To(Equal("claude-sonnet-5-5"))
+		})
+		It("does not ask the head", func() { Expect(head.reqs).To(BeEmpty()) })
+		It("reports the serving candidate's model", func() {
+			var out map[string]any
+			must(json.Unmarshal([]byte(res.stdout), &out))
+			Expect(out["model"]).To(Equal("claude-sonnet-5-5"))
+		})
+	})
+
+	Context("when the log records switches A to B and B to C", func() {
+		BeforeEach(func() {
+			runCompact(seedFailedOver("anthropic/claude-sonnet-5-5", "openai/gpt-5"))
+		})
+
+		It("asks the last serving candidate, not the earlier one", func() { Expect(third.reqs).To(HaveLen(1)) })
+		It("does not ask the earlier fallback", func() { Expect(second.reqs).To(BeEmpty()) })
+	})
+
+	for _, bad := range []struct{ name, to string }{
+		{"one that no longer resolves", "gone/model-x"}, {"one that does not stream", "plain/model-x"},
+		{"a value that is not provider/model", "no-slash"}, {"a value with no model", "anthropic/"},
+		{"a value with no provider", "/claude-sonnet-5-5"},
+	} {
+		Context("when the recorded candidate is "+bad.name, func() {
+			var id string
+			var res result
+			var before []string
+			BeforeEach(func() {
+				id = seedFailedOver(bad.to)
+				before = loggedTypesBeforeFirst(dbFor(), id, "no-such-type")
+				res = runCompact(id)
+			})
+
+			It("exits 3, as an unresolvable session provider does", func() { Expect(res.exit).To(Equal(3)) })
+			It("does not fall back to the head", func() { Expect(head.reqs).To(BeEmpty()) })
+			It("writes nothing", func() {
+				Expect(loggedTypesBeforeFirst(dbFor(), id, "no-such-type")).To(Equal(before))
+			})
+		})
+	}
 })

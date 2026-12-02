@@ -68,7 +68,18 @@ type ExecLoopConfig struct {
 	// and the coordinator) are what a hook's stdin document tells it about the run.
 	Workdir, Agent string
 	Depth          int
+	// Serving, when non-nil, names the streamer and model that write the run's compaction summary: the
+	// serving candidate's own, undecorated streamer (ADR-014 section 5). It is nil for a run with no failover
+	// decorator, whose summary goes through Streamer and the session's model. A child's or the coordinator's
+	// loop copies the reader, never a value read from it.
+	Serving ServingReader
 }
+
+// ServingReader reads, at the moment of the call, the run's serving candidate from the failover state in ctx: its
+// undecorated streamer and its model ("" is the request's own model, the head's). It never retries, fails over or
+// touches a cooldown. The streamer is nil when the serving candidate no longer resolves; the summary then fails
+// as a configuration error and is not sent anywhere else.
+type ServingReader func(ctx context.Context) (provider.Streamer, string, bool)
 
 // compactRun is the run-scoped state of the automatic trigger (ADR-010 "When"): the baseline
 // of the context size and whether a compaction has already failed in this run.
