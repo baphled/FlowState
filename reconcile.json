@@ -1,5 +1,5 @@
 {
-  "activation_ref": "",
+  "activation_ref": "dropbox:/FlowState/Metadata/attempts/2026-12-02-sdlc-activate1/activation.json",
   "integration_branch": "next",
   "plan_approval_public_key": "6fb1f441896777336a174db186520ca585e29d95968851c708a19c667a2f8f15",
   "pr_only_contexts": [

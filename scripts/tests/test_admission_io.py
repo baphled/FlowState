@@ -11,7 +11,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 from scripts.admission_io import (  # noqa: E402
-    AdmissionError, Dropbox, GitHub, execute as admission_execute, validate_agent_review,
+    AdmissionError, Dropbox, GitHub, SUCCESS, execute as admission_execute, validate_agent_review,
     metadata_reference, validate_record, verify_candidate,
 )
 from scripts.admission_metadata import AdmissionPending  # noqa: E402
@@ -362,6 +362,37 @@ class PublishedStatus(unittest.TestCase):
         gh = FakeGitHub()
         execute({"pull_request": {"number": 225}}, gh, FakeDropbox())
         self.assertEqual([state for _, state, _ in gh.statuses], ["pending", "success"])
+
+
+class ExtraChecksTest(unittest.TestCase):
+    """`extra_checks`: the gate `execute()` runs after every check and before success."""
+
+    def admitted(self, gh, dropbox, extra_checks):
+        admission_execute({"pull_request": {"number": 225}}, gh, dropbox, FakePublisher(gh), public(REVIEW_PRIVATE),
+                          public(EXECUTION_PRIVATE), lambda: 150, ("Build",), extra_checks)
+
+    def test_the_injected_check_runs_last_sees_the_reader_and_names_its_tip_in_the_success(self):
+        seen, dropbox, gh, reads = [], FakeDropbox(), FakeGitHub(), []
+        gh.check_runs = lambda sha, page: reads.append(sha) or FakeGitHub.check_runs(gh, sha, page)
+        def gate(head, github, reader):
+            seen.append((head, github is gh, reader is dropbox, [state for _, state, _ in gh.statuses], gh.calls, reads))
+            return "a" * 40
+        self.admitted(gh, dropbox, gate)
+        self.assertEqual(seen, [(HEAD, True, True, ["pending"], 2, [HEAD])])  # after the PR re-read and the required checks
+        self.assertEqual(gh.statuses[-1], (HEAD, "success", SUCCESS + " (tip " + "a" * 40 + ")"))
+
+    def test_without_a_check_the_success_is_unchanged_and_a_raised_check_refuses_after_the_marker(self):
+        gh = FakeGitHub()
+        execute({"pull_request": {"number": 225}}, gh, FakeDropbox())
+        self.assertEqual(gh.statuses[-1], (HEAD, "success", SUCCESS))
+        for error, state in ((AdmissionError("gate refused"), "failure"), (AdmissionPending("waiting"), "pending")):
+            with self.subTest(state=state):
+                gh = FakeGitHub()
+                def gate(head, github, dropbox):
+                    raise error
+                with self.assertRaises(type(error)):
+                    self.admitted(gh, FakeDropbox(), gate)
+                self.assertEqual([state for _, state, _ in gh.statuses], ["pending", state])
 
 
 class AdapterContract(unittest.TestCase):

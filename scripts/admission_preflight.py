@@ -1,7 +1,8 @@
 """Read-only commit evidence and exact-head PR preflight using admission validators.
 
 Run as python3 -B -m scripts.admission_preflight from the checkout root.
-No mode publishes statuses, signs reviews or grants merge authorisation.
+No mode publishes statuses, signs reviews or grants merge authorisation. The ready phase runs the
+reconciliation gate for the head first, through the same verb as the pre-push hook (WIRING1.2).
 """
 import argparse
 import os
@@ -19,10 +20,16 @@ from scripts.admission_local_dropbox import LocalDropbox, sha256_under, verify_r
 from scripts.admission_metadata import AdmissionError, metadata_reference
 from scripts.admission_review import agent_review_reference
 from scripts.admission_transport import strict_json
+from scripts.reconcile_changes import GitSource
+from scripts.reconcile_gate import PRIVATE, _sync_root
+from scripts.reconcile_wiring import UNBOUND, packet_id
 from scripts.review_execution import validate_review_scope
 
 CONFIG = os.path.expanduser('~/.config/flowstate/admission.json')
 ACTIVE = '/FlowState/Metadata/ACTIVE.json'
+GATE_TIMEOUT = 300
+TOKEN_VARIABLES = ('GITHUB_TOKEN', 'GH_TOKEN')
+NO_TOKEN = 'no GITHUB_TOKEN, GH_TOKEN or gh login; set one'
 
 
 def commit_preflight(base, head, records):
@@ -59,8 +66,53 @@ def live_evidence_preflight(base, head, records, root):
         verify_live(records.record(metadata_reference(commit['commit']['message'])), root)
 
 
-def ready_preflight(number, base, head, github, records, review_key, execution_key, clock):
-    """Recheck live PR/evidence/Build and authenticate review without a publisher."""
+def api_token(environ=os.environ):
+    """The API token as D-SDLC-12 states: GITHUB_TOKEN, else GH_TOKEN, else `gh auth token`; empty when there is none."""
+    for name in TOKEN_VARIABLES:
+        if environ.get(name):
+            return environ[name]
+    try:
+        done = subprocess.run(['gh', 'auth', 'token'], capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return ''
+    return done.stdout.strip() if done.returncode == 0 else ''
+
+
+def head_packet(head):
+    """The head's packet id through `reconcile_wiring.packet_id` alone, bound as the gate binds it: the message from the
+    checkout's repository and the record from the private configuration's Dropbox root. Any failure is `unbound`."""
+    try:
+        return packet_id(GitSource(os.getcwd()).commit_message(head), _sync_root(PRIVATE))
+    except Exception:  # no checkout, no such commit or no private setting: nothing to bind, and the gate names it
+        return UNBOUND
+
+
+def gate(checkpoint, packet, candidate, timeout=None):
+    """Run `base_checkers.py run-gate` for one candidate from the checkout root, the verb the pre-push hook runs.
+    The gate child is `python3` on PATH, so this interpreter's directory (it has cryptography; the ready phase needed
+    it) goes first, and the API token reaches this command alone (D-SDLC-12). A refused or unusable gate, a timeout
+    and an unrunnable verb are AdmissionErrors naming no token; the gate's own diagnostic has already gone to stderr."""
+    token, timeout = api_token(), timeout or GATE_TIMEOUT
+    if not token:
+        raise AdmissionError(NO_TOKEN)
+    command = [sys.executable, '-B', 'scripts/base_checkers.py', 'run-gate', '--checkpoint', checkpoint,
+               '--packet', packet, '--candidate', candidate]
+    env = dict(os.environ, GH_TOKEN=token,
+               PATH=os.path.dirname(sys.executable) + os.pathsep + (os.environ.get('PATH') or os.defpath))
+    try:
+        done = subprocess.run(command, env=env, stdin=subprocess.DEVNULL, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise AdmissionError(f'the reconciliation gate did not finish within {timeout} seconds') from None
+    except OSError as error:
+        raise AdmissionError('the reconciliation gate could not run: ' + str(error)) from error
+    if done.returncode:
+        raise AdmissionError(f'the reconciliation gate exited {done.returncode} for {candidate}')
+
+
+def ready_preflight(number, base, head, github, records, review_key, execution_key, clock, gate_timeout=None):
+    """Recheck live PR/evidence/Build and authenticate review without a publisher; the reconciliation gate judges
+    the head first, in the preflight checkpoint (merge_script context) through the hook's verb."""
+    gate('preflight', head_packet(head), head, gate_timeout)
     pr = github.pr(number)
     initial = candidate_snapshot(pr)
     if pr.get('number') != number or (pr.get('base') or {}).get('sha') != base:
