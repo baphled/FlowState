@@ -2048,3 +2048,49 @@ var _ = Describe("Session run-level hooks (ADR-012 packet 4a)", func() {
 		})
 	})
 })
+
+var _ = Describe("Session run failover wiring", func() {
+	const keyed = `{"default_provider":"z.ai","default_model":"glm-5.3","failover_retries":0}`
+	const unkeyed = `{"default_provider":"z.ai","default_model":"glm-5.3"}`
+
+	// runWith creates a session and runs it, both under the given config, with the given loop flags.
+	runWith := func(cfg string, p provider.Provider, loopFlags ...string) result {
+		path := writeConfigFixture(cfg)
+		created := runCLINew("--config", path, "--task", "greet")
+		if created.exit != 0 {
+			panic("session new failed: " + created.stderr)
+		}
+		withProvider(p)
+		argv := append([]string{"session", "run", "--db", dbFor(), "--config", path}, loopFlags...)
+		return runArgv(append(argv, decodeNew(created.stdout).ID))
+	}
+	closedStream := func() provider.Provider { return &scriptedStreamer{} }
+	answer := func() provider.Provider {
+		return &scriptedStreamer{events: []provider.StreamEvent{{Content: "hi"}, {Kind: provider.StreamEventFinish, FinishReason: "stop"}}}
+	}
+
+	It("leaves a text-only run with no failover key unchanged: a zero-event close still completes", func() {
+		Expect(runWith(unkeyed, closedStream()).exit).To(Equal(0))
+	})
+
+	It("leaves a loop run with no failover key unchanged: a zero-event close still completes", func() {
+		Expect(runWith(unkeyed, closedStream(), "--allow", "echo").exit).To(Equal(0))
+	})
+
+	It("treats a text-only zero-event close as a provider failure when a tuning key is set", func() {
+		Expect(runWith(keyed, closedStream()).exit).To(Equal(3))
+	})
+
+	It("treats a loop zero-event close as a provider failure when a tuning key is set", func() {
+		Expect(runWith(keyed, closedStream(), "--allow", "echo").exit).To(Equal(3))
+	})
+
+	It("still completes a keyed text-only run whose provider answers", func() {
+		Expect(runWith(keyed, answer()).exit).To(Equal(0))
+	})
+
+	It("returns a typed failure unchanged as the run's provider error", func() {
+		failing := &scriptedStreamer{events: []provider.StreamEvent{{Err: provider.NewFailure(provider.ClassQuota, 402, errors.New("spent"))}}}
+		Expect(runWith(keyed, failing).exit).To(Equal(3))
+	})
+})
