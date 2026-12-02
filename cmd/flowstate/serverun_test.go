@@ -901,3 +901,102 @@ var _ = Describe("Serve with failover tuning in its configuration", func() {
 		Expect(serveReq(http.MethodPost, base+"/sessions/"+id+"/run", "").StatusCode).To(Equal(http.StatusOK))
 	})
 })
+
+var _ = Describe("Serve run through the failover seam", func() {
+	var log *chainLog
+
+	BeforeEach(func() { log = &chainLog{} })
+
+	Context("booted with a chain whose head is rate limited", func() {
+		var (
+			status int
+			body   string
+			state  string
+		)
+		BeforeEach(func() {
+			var cfg string
+			cfg, state = chainConfig(1)
+			withChain(log, chainProviders(log, rateLimited(), answers()))
+			var id string
+			base, stop := serveBootAt(filepath.Join(GinkgoT().TempDir(), "serve.db"), func(st *app.Store) {
+				sess, err := app.CreateSession(context.Background(), st, "z.ai", "glm-5.3", app.DefaultHarness, "3f7a", "greet")
+				must(err)
+				id = sess.ID
+			}, "--config", cfg)
+			defer func() { mustExit(stop()) }()
+			res := serveReq(http.MethodPost, base+"/sessions/"+id+"/run", "")
+			data, err := io.ReadAll(res.Body)
+			must(err)
+			status, body = res.StatusCode, string(data)
+		})
+
+		It("answers 200", func() { Expect(status).To(Equal(http.StatusOK)) })
+		It("waits through the injected sleep once", func() { Expect(log.slept()).To(Equal(1)) })
+		It("hops to the fallback", func() { Expect(log.to("anthropic")).To(HaveLen(1)) })
+		It("sends the fallback only its own credential", func() { Expect(log.to("anthropic")[0].credential).To(Equal("fallback-key")) })
+		It("leaves the secret out of the stream", func() { Expect(body).NotTo(ContainSubstring("sk-live-12345")) })
+		It("leaves the state path out of the stream", func() { Expect(body).NotTo(ContainSubstring(state)) })
+	})
+
+	Context("a request on a chain", func() {
+		var (
+			st    *app.Store
+			sess  *app.Session
+			fl    *flags
+			state string
+		)
+
+		BeforeEach(func() {
+			db := filepath.Join(GinkgoT().TempDir(), "serve.db")
+			var err error
+			st, err = app.OpenStore(db)
+			must(err)
+			DeferCleanup(func() { _ = st.Close() })
+			sess, err = app.CreateSession(context.Background(), st, "z.ai", "glm-5.3", app.DefaultHarness, "3f7a", "greet")
+			must(err)
+			state = filepath.Join(GinkgoT().TempDir(), "health.json")
+			retries := 1
+			fl = &flags{db: db, dbSet: true, config: cliConfig{DefaultProvider: "z.ai", DefaultModel: "glm-5.3",
+				FailoverChain: []string{"anthropic/claude-sonnet-5-5"}, FailoverRetries: &retries, FailoverStatePath: state}}
+		})
+
+		Context("cancelled inside the backoff", func() {
+			var err error
+			BeforeEach(func() {
+				withChain(log, chainProviders(log, rateLimited(), answers()))
+				ctx, cancel := context.WithCancel(context.Background())
+				DeferCleanup(cancel)
+				log.onSleep = cancel
+				_, err = serveRun(ctx, st, fl, sess.ID, server.RunOptions{})
+			})
+
+			It("ends session_cancelled", func() { Expect(err).To(MatchError(app.ErrSessionCancelled)) })
+			It("is not a provider error", func() { Expect(errors.Is(err, app.ErrProvider)).To(BeFalse()) })
+			It("sends no request to the fallback", func() { Expect(log.to("anthropic")).To(BeEmpty()) })
+			It("keeps the head's cooldown", func() { Expect(cooldownKeys(state)).To(ContainElement("z.ai/glm-5.3")) })
+			It("records no provider.error", func() {
+				events, rerr := st.Replay(context.Background(), sess.ID)
+				must(rerr)
+				types := []string{}
+				for _, e := range events {
+					types = append(types, e.Type)
+				}
+				Expect(types).NotTo(ContainElement("provider.error"))
+			})
+		})
+
+		Context("with every candidate failing", func() {
+			var reply runReply
+			BeforeEach(func() {
+				fl.config.FailoverRetries = new(int)
+				withChain(log, chainProviders(log, rateLimited(), rateLimited()))
+				reply = postRun(servePorts(st, fl), sess.ID, "")
+			})
+
+			It("answers 502 provider_error", func() {
+				Expect(reply.verdict()).To(Equal(runVerdict{status: http.StatusBadGateway, code: "provider_error"}))
+			})
+			It("keeps the state path out of the error body", func() { Expect(reply.message).NotTo(ContainSubstring(state)) })
+		})
+	})
+})

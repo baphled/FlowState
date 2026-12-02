@@ -11,7 +11,6 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"slices"
 	"sort"
 	"strings"
 	"unicode"
@@ -155,13 +154,11 @@ var failoverKeyNames = []string{"failover_chain", "failover_retries", "failover_
 
 // failoverSurfaceOpen reports whether a surface accepts one failover_* key, the
 // single place to change per surface and key group (ADR-014 packets 5a, 5b).
-// Packet 5a accepts the tuning keys and the state path on surfaceSession, which
-// every `session <subcommand>` shares, on surfaceServe and on surfaceSwarm; the
-// chain and every other surface refuse until packet 5b lifts the chain gate.
-func failoverSurfaceOpen(surface, key string) bool {
-	return (surface == surfaceSession || surface == surfaceServe || surface == surfaceSwarm) &&
-		slices.Contains([]string{"failover_retries", "failover_base_delay_ms",
-			"failover_max_delay_ms", "failover_cooldown_seconds", "failover_quota_cooldown_minutes", "failover_state_path"}, key)
+// The session surface, which every `session <subcommand>` shares, serve and
+// swarm run --execute accept every key group, the chain included; the top-level
+// replay, skills and store info surfaces refuse every key.
+func failoverSurfaceOpen(surface, _ string) bool {
+	return surface == surfaceSession || surface == surfaceServe || surface == surfaceSwarm
 }
 
 // failoverKeys is the cliConfig's failover_* keys as the app builder takes them.
@@ -230,6 +227,10 @@ func checkFailover(fl *flags, surface string) error {
 	return nil
 }
 
+// failoverDeps is the clock, sleep, jitter and cooldown store every decorator is built with. It is zero in
+// production, which selects the real ones; specs replace it and restore it with DeferCleanup, as providerResolver is.
+var failoverDeps app.FailoverDeps
+
 // decorateFailover wraps s in the failover decorator when the invocation sets a
 // failover_* key and returns s untouched with none, so a run without the keys is
 // byte for byte today's (ADR-014 D1). surface and fl give the run's shape to D9:
@@ -239,7 +240,7 @@ func decorateFailover(s app.Streamer, surface string, identity app.FailoverCandi
 	if !app.FailoverKeysSet(fl.config.failoverKeys()) {
 		return s, nil
 	}
-	return app.NewFailoverStreamer(s, failoverRequest(fl, surface, identity), app.FailoverDeps{})
+	return app.NewFailoverStreamer(s, failoverRequest(fl, surface, identity), failoverDeps)
 }
 
 // failoverRequest is the chain builder's input for an invocation; validation

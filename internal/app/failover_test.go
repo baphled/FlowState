@@ -510,6 +510,28 @@ var _ = Describe("The failover decorator cooldowns", func() {
 		Expect(r.tail.calls()).To(Equal(1))
 	})
 
+	Context("three candidates cooling to the same instant", func() {
+		const third = "anthropic/claude-opus-5"
+		var r *failoverRig
+
+		BeforeEach(func() {
+			r = newFailoverRig([][]provider.StreamEvent{failFirst(provider.ClassQuota, 402)}, [][]provider.StreamEvent{serveOK()}, chainFallback, third)
+			until := r.now.Add(time.Minute)
+			for _, key := range []string{"z.ai/glm-5.3", chainFallback, third} {
+				r.store.Mark(key, until)
+			}
+			r.stream(failoverCtx, closeReq)
+		})
+
+		It("starts on the first in chain order", func() {
+			Expect(r.head.calls()).To(Equal(1))
+		})
+
+		It("hops to the second, not the last, after the head fails", func() {
+			Expect(r.tail.reqs[0].Model).To(Equal("claude-sonnet-5-5"))
+		})
+	})
+
 	It("reads the store again for every request", func() {
 		r := newFailoverRig([][]provider.StreamEvent{serveOK()}, [][]provider.StreamEvent{serveOK()}, chainFallback)
 		r.stream(failoverCtx, closeReq)
@@ -1491,16 +1513,25 @@ func (s *siblings) race(models ...string) {
 }
 
 var _ = Describe("The failover cooldown key of a child", func() {
+	// Each key assertion reads the store after the one request it names has returned: no spec relies on a
+	// sibling's success to leave a key set or cleared.
 	It("cools candidate 0 under the request's model", func() {
 		s := newSiblings(map[string][]provider.StreamEvent{"m1": failFirst(provider.ClassRateLimit, 429)})
-		s.race("m1", "m2")
+		s.request(&failoverState{}, "m1")
 		Expect(s.store.Read(time.Unix(1_000_000, 0))).To(HaveKey("z.ai/m1"))
 	})
 
 	It("does not cool the chain's own head model for a child's request", func() {
 		s := newSiblings(map[string][]provider.StreamEvent{"m1": failFirst(provider.ClassRateLimit, 429)})
-		s.race("m1", "m2")
+		s.request(&failoverState{}, "m1")
 		Expect(s.store.Read(time.Unix(1_000_000, 0))).NotTo(HaveKey("z.ai/glm-5.3"))
+	})
+
+	It("keeps a failed sibling's key when another model's request succeeds after it", func() {
+		s := newSiblings(map[string][]provider.StreamEvent{"m1": failFirst(provider.ClassRateLimit, 429)})
+		s.request(&failoverState{}, "m1")
+		s.request(&failoverState{}, "m2")
+		Expect(s.store.Read(time.Unix(1_000_000, 0))).To(HaveKey("z.ai/m1"))
 	})
 
 	It("leaves a sibling on another model of the same provider unparked", func() {

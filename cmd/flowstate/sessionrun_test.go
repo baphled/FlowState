@@ -13,7 +13,9 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
+	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -2092,5 +2094,327 @@ var _ = Describe("Session run failover wiring", func() {
 	It("returns a typed failure unchanged as the run's provider error", func() {
 		failing := &scriptedStreamer{events: []provider.StreamEvent{{Err: provider.NewFailure(provider.ClassQuota, 402, errors.New("spent"))}}}
 		Expect(runWith(keyed, failing).exit).To(Equal(3))
+	})
+})
+
+// chainCall is one request a chainProvider saw.
+type chainCall struct{ provider, credential, model string }
+
+// chainLog records the requests of every chainProvider of a spec, and the waits the decorator asked for, in order.
+type chainLog struct {
+	mu      sync.Mutex
+	calls   []chainCall
+	waits   []time.Duration
+	onSleep func() // runs inside the injected sleep, as a cancel arriving during the backoff does
+}
+
+func (l *chainLog) record(c chainCall) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.calls = append(l.calls, c)
+}
+
+// sleep is the failoverDeps seam of a spec: it records the wait and returns at once, with the run's error when it ended.
+func (l *chainLog) sleep(ctx context.Context, d time.Duration) error {
+	l.mu.Lock()
+	l.waits = append(l.waits, d)
+	l.mu.Unlock()
+	if l.onSleep != nil {
+		l.onSleep()
+	}
+	return ctx.Err()
+}
+
+// to is the requests one provider saw.
+func (l *chainLog) to(name string) []chainCall {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	var out []chainCall
+	for _, c := range l.calls {
+		if c.provider == name {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+// slept is how many waits the decorator asked the injected sleep for.
+func (l *chainLog) slept() int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return len(l.waits)
+}
+
+// chainProvider is a streaming provider that holds its own credential and replays its script on every request.
+type chainProvider struct {
+	scriptedStreamer
+	name, credential string
+	log              *chainLog
+}
+
+func (p *chainProvider) Name() string { return p.name }
+
+func (p *chainProvider) Stream(ctx context.Context, req *provider.ChatRequest) <-chan provider.StreamEvent {
+	p.log.record(chainCall{provider: p.name, credential: p.credential, model: req.Model})
+	return p.scriptedStreamer.Stream(ctx, req)
+}
+
+// rateLimited is a script whose only event is a 429 whose text holds a secret the run must never repeat.
+func rateLimited() []provider.StreamEvent {
+	return []provider.StreamEvent{{Err: provider.NewFailure(provider.ClassRateLimit, 429,
+		errors.New("slow down: Authorization: Bearer sk-live-12345"))}}
+}
+
+// answers is a script that streams one delta and finishes.
+func answers() []provider.StreamEvent {
+	return []provider.StreamEvent{{Content: "hi"}, {Kind: provider.StreamEventFinish, FinishReason: "stop"}}
+}
+
+// withChain installs a resolver and the failoverDeps seam that records its sleeps and never waits; resolve answers
+// each provider name the chain asks for, and both are restored after the spec.
+func withChain(log *chainLog, resolve func(name string) (provider.Provider, error)) {
+	oldResolver, oldDeps := providerResolver, failoverDeps
+	providerResolver = resolve
+	failoverDeps = app.FailoverDeps{Sleep: log.sleep, Rand: func() float64 { return 0 }}
+	DeferCleanup(func() { providerResolver, failoverDeps = oldResolver, oldDeps })
+}
+
+// chainProviders is the resolver of a chain from z.ai to anthropic, each provider with a credential of its own; a
+// fallback of nil or an error given in place of anthropic's provider is what the resolver answers for it.
+func chainProviders(log *chainLog, head, fallback []provider.StreamEvent) func(string) (provider.Provider, error) {
+	known := map[string]provider.Provider{
+		"z.ai":      &chainProvider{scriptedStreamer: scriptedStreamer{events: head}, name: "z.ai", credential: "head-key", log: log},
+		"anthropic": &chainProvider{scriptedStreamer: scriptedStreamer{events: fallback}, name: "anthropic", credential: "fallback-key", log: log},
+	}
+	return func(name string) (provider.Provider, error) {
+		if p, ok := known[name]; ok {
+			return p, nil
+		}
+		return nil, fmt.Errorf("unknown provider %s", name)
+	}
+}
+
+// chainConfig writes an explicit --config for a session on z.ai/glm-5.3 with one fallback, the given retries and a
+// state file of its own, and returns the path of the config and of the state file.
+func chainConfig(retries int) (cfg, state string) {
+	state = filepath.Join(GinkgoT().TempDir(), "health.json")
+	return chainConfigAt(state, retries), state
+}
+
+// chainConfigAt is chainConfig with the state file at the given path.
+func chainConfigAt(state string, retries int) string {
+	raw, err := json.Marshal(map[string]any{"default_provider": "z.ai", "default_model": "glm-5.3",
+		"failover_chain": []string{"anthropic/claude-sonnet-5-5"}, "failover_retries": retries, "failover_state_path": state})
+	if err != nil {
+		panic(err)
+	}
+	return writeConfigFixture(string(raw))
+}
+
+// runChain creates a session under the config and runs it through the real command.
+func runChain(cfg string) result {
+	created := runCLINew("--config", cfg, "--task", "greet")
+	if created.exit != 0 {
+		panic("session new failed: " + created.stderr)
+	}
+	return runArgv([]string{"session", "run", "--db", dbFor(), "--config", cfg, decodeNew(created.stdout).ID})
+}
+
+// terminalFailure is how a run that exhausted its chain ended: its exit, contract code, attempts entries and whether
+// they leaked the secret.
+type terminalFailure struct {
+	exit     int
+	code     string
+	attempts int
+	leaked   bool
+}
+
+// attemptsOf is the attempts entries of the provider.error event a run printed.
+func attemptsOf(stdout string) []any {
+	for _, l := range lines(stdout) {
+		var e struct {
+			Type    string `json:"type"`
+			Payload struct {
+				Attempts []any `json:"attempts"`
+			} `json:"payload"`
+		}
+		if err := json.Unmarshal([]byte(l), &e); err != nil {
+			panic(err)
+		}
+		if e.Type == "provider.error" {
+			return e.Payload.Attempts
+		}
+	}
+	return nil
+}
+
+// processStderr runs fn with the process's own stderr captured: the cooldown store reports an unusable file there,
+// not on the command's stderr.
+func processStderr(fn func()) string {
+	old := os.Stderr
+	r, w, err := os.Pipe()
+	must(err)
+	os.Stderr = w
+	done := make(chan string, 1)
+	go func() {
+		b, _ := io.ReadAll(r)
+		done <- string(b)
+	}()
+	fn()
+	os.Stderr = old
+	must(w.Close())
+	return <-done
+}
+
+// cooldownKeys is the keys of the cooldown file; a missing file has none.
+func cooldownKeys(state string) []string {
+	raw, err := os.ReadFile(state)
+	if err != nil {
+		return nil
+	}
+	var doc map[string]int64
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		panic(err)
+	}
+	keys := make([]string, 0, len(doc))
+	for k := range doc {
+		keys = append(keys, k)
+	}
+	return keys
+}
+
+var _ = Describe("Session run on a failover chain", func() {
+	var (
+		log   *chainLog
+		cfg   string
+		state string
+	)
+
+	// resolveWith installs the chain's resolver with the given scripts for the head and the fallback.
+	resolveWith := func(headScript, fallbackScript []provider.StreamEvent) {
+		withChain(log, chainProviders(log, headScript, fallbackScript))
+	}
+
+	BeforeEach(func() {
+		log = &chainLog{}
+		cfg, state = chainConfig(1)
+	})
+
+	Context("whose head is rate limited", func() {
+		var run result
+		BeforeEach(func() {
+			resolveWith(rateLimited(), answers())
+			run = runChain(cfg)
+		})
+
+		It("completes on the fallback", func() { Expect(run.exit).To(BeZero()) })
+		It("waits through the injected sleep once", func() { Expect(log.slept()).To(Equal(1)) })
+		It("tries the head twice before it hops", func() { Expect(log.to("z.ai")).To(HaveLen(2)) })
+		It("sends the hop to the fallback once", func() { Expect(log.to("anthropic")).To(HaveLen(1)) })
+		It("sends the fallback only its own credential", func() { Expect(log.to("anthropic")[0].credential).To(Equal("fallback-key")) })
+		It("records the switch in the log", func() { Expect(stdoutEventTypes(run.stdout)).To(ContainElement("provider.failover")) })
+		It("cools the head in the shared file", func() { Expect(cooldownKeys(state)).To(ContainElement("z.ai/glm-5.3")) })
+		It("leaves the secret out of stdout", func() { Expect(run.stdout).NotTo(ContainSubstring("sk-live-12345")) })
+		It("leaves the secret out of stderr", func() { Expect(run.stderr).NotTo(ContainSubstring("sk-live-12345")) })
+		It("leaves the secret out of the cooldown file", func() {
+			raw, err := os.ReadFile(state)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(string(raw)).NotTo(ContainSubstring("sk-live-12345"))
+		})
+		It("leaves the state path out of stdout", func() { Expect(run.stdout).NotTo(ContainSubstring(state)) })
+	})
+
+	It("starts a second session on the fallback once the first marked the head in the shared file", func() {
+		resolveWith(rateLimited(), answers())
+		runChain(cfg)
+		before := len(log.to("z.ai"))
+		runChain(cfg)
+		Expect(log.to("z.ai")).To(HaveLen(before))
+	})
+
+	DescribeTable("ends a failed hop as the terminal provider_error with one attempt and no panic",
+		func(fallback provider.Provider, fallbackErr error) {
+			resolve := chainProviders(log, rateLimited(), answers())
+			withChain(log, func(name string) (provider.Provider, error) {
+				if name == "anthropic" {
+					return fallback, fallbackErr
+				}
+				return resolve(name)
+			})
+			run := runChain(chainConfigAt(state, 0))
+			attempts := attemptsOf(run.stdout)
+			Expect(terminalFailure{run.exit, stderrCode(run.stderr), len(attempts), strings.Contains(fmt.Sprint(attempts), "sk-live-12345")}).
+				To(Equal(terminalFailure{exit: 3, code: "provider_error", attempts: 1}))
+		},
+		Entry("a resolver error", nil, errors.New("no credential")),
+		Entry("a nil provider", nil, nil),
+		Entry("a provider that does not stream", plainProvider{}, nil),
+	)
+
+	Context("whose head fails after its first delta", func() {
+		var run result
+		BeforeEach(func() {
+			resolveWith([]provider.StreamEvent{{Content: "partial"}, rateLimited()[0]}, answers())
+			run = runChain(cfg)
+		})
+
+		It("is terminal as a provider error", func() { Expect(run.exit).To(Equal(3)) })
+		It("never calls the fallback", func() { Expect(log.to("anthropic")).To(BeEmpty()) })
+		It("never retries the head", func() { Expect(log.to("z.ai")).To(HaveLen(1)) })
+		It("never waits", func() { Expect(log.slept()).To(BeZero()) })
+		It("still marks the head", func() { Expect(cooldownKeys(state)).To(ContainElement("z.ai/glm-5.3")) })
+	})
+
+	Context("whose state file cannot be used", func() {
+		var run result
+		var notice string
+		BeforeEach(func() {
+			parent := filepath.Join(GinkgoT().TempDir(), "file")
+			must(os.WriteFile(parent, []byte("x"), 0o600))
+			state = filepath.Join(parent, "health.json") // a regular file as the parent: no chmod, so it holds on Windows
+			resolveWith(answers(), answers())
+			notice = processStderr(func() { run = runChain(chainConfigAt(state, 1)) })
+		})
+
+		It("lets the run complete on the head", func() { Expect(run.exit).To(BeZero()) })
+		It("prints one stderr line saying the file is not used", func() {
+			Expect(strings.Count(notice, "failover cooldown file not used")).To(Equal(1))
+		})
+	})
+
+	Context("cancelled inside the backoff", func() {
+		var exit int
+		var id string
+		BeforeEach(func() {
+			resolveWith(rateLimited(), answers())
+			id = decodeNew(runCLINew("--config", cfg, "--task", "greet").stdout).ID
+			ctx, cancel := context.WithCancel(context.Background())
+			DeferCleanup(cancel)
+			log.onSleep = cancel
+			exit = runQuiet(ctx, []string{"session", "run", "--db", dbFor(), "--config", cfg, id})
+		})
+
+		It("exits 130", func() { Expect(exit).To(Equal(exitSigint)) })
+		It("sends no request to the fallback", func() { Expect(log.to("anthropic")).To(BeEmpty()) })
+		It("records no provider.error", func() { Expect(runCLIEvents(id).stdout).NotTo(ContainSubstring("provider.error")) })
+		It("keeps the head's cooldown", func() { Expect(cooldownKeys(state)).To(ContainElement("z.ai/glm-5.3")) })
+	})
+
+	It("leaves a run with no failover key on the undecorated streamer", func() {
+		s := &scriptedStreamer{}
+		got, err := failoverStreamer(s, &app.Session{Provider: "z.ai", ModelID: "glm-5.3"}, &flags{})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(got).To(BeIdenticalTo(s))
+	})
+
+	Context("with no failover key", func() {
+		var run result
+		BeforeEach(func() {
+			resolveWith(answers(), answers())
+			run = runChain(writeConfigFixture(`{"default_provider":"z.ai","default_model":"glm-5.3"}`))
+		})
+
+		It("writes no failover event", func() { Expect(stdoutEventTypes(run.stdout)).NotTo(ContainElement("provider.failover")) })
+		It("never waits", func() { Expect(log.slept()).To(BeZero()) })
 	})
 })
