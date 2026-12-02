@@ -2,7 +2,7 @@
 id: adr-provider-failover
 title: ADR - Provider Failover
 type: adr
-status: proposed
+status: accepted
 adr_group: Go CLI
 created: 2026-11-28
 modified: 2026-11-28T14:00
@@ -31,7 +31,7 @@ aliases:
 
 ## Status
 
-**Proposed** — 2026-11-28. Decision only: no code changes with this ADR. Code facts were read in the
+**Accepted** — 2026-11-28. Decision only: no code changes with this ADR. Code facts were read in the
 `docs/adr-provider-failover` worktree on base `c5a38581` (`origin/next`; later heads differ in docs only) and re-cited
 by
 grep. Pi facts come from Pi's
