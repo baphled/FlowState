@@ -61,7 +61,10 @@ func serveRun(ctx context.Context, st *app.Store, fl *flags, id string, opts ser
 	}
 	defer func() { _ = lease.Release(context.WithoutCancel(ctx)) }()
 	if rerr := app.RecoverCrashedSession(ctx, st, id); rerr != nil {
-		return nil, recoveryFailure(rerr)
+		if app.ErrorCode(rerr) == app.CodeReplayMismatch { // a corrupt log answers as it always has
+			return nil, rerr
+		}
+		return nil, fmt.Errorf("crash recovery: %w", rerr) // a store fault keeps its own class (500 internal)
 	}
 	hk, herr := app.BeginRootRunHooks(ctx, st, sess, rootHooksRequest(&runFl, lease))
 	if herr != nil {
@@ -73,7 +76,7 @@ func serveRun(ctx context.Context, st *app.Store, fl *flags, id string, opts ser
 		}
 	}
 	if _, derr := app.DrainSteeringMessages(ctx, st, sess.ID); derr != nil {
-		return nil, fmt.Errorf("%w: steering drain: %v", app.ErrConfigInvalid, derr)
+		return nil, fmt.Errorf("steering drain: %w", derr)
 	}
 	budget, berr := app.ResolveRunBudget(ctx, st, sess, runFl.budget)
 	if berr != nil {
@@ -96,6 +99,10 @@ func serveRunTurn(ctx context.Context, st *app.Store, sess *app.Session, lease a
 	s, ok := p.(app.Streamer)
 	if !ok {
 		return nil, providerFailure(fmt.Errorf("provider %s does not support streaming turns", sess.Provider))
+	}
+	s, ferr := decorateFailover(s, surfaceServe, app.FailoverCandidate{Provider: sess.Provider, Model: sess.ModelID}, runFl)
+	if ferr != nil { // D9 is judged for this request: its max_turns decides whether it has a tool surface
+		return nil, ferr
 	}
 	res, terr := hk.Around(ctx, func() (*app.TurnResult, error) { return runTurnOrLoop(ctx, st, sess, s, runFl, lease, hk) })
 	if terr == nil && res != nil && res.BudgetExceeded {

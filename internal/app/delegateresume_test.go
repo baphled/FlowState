@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strconv"
 	"strings"
+	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -38,11 +39,16 @@ func (f *delegateFixture) seedChild(parent *store.Session, turns int64) *store.S
 
 // seedChildID is seedChild with the child's id given.
 func (f *delegateFixture) seedChildID(parent *store.Session, id string, turns int64) *store.Session {
+	return f.seedChildModel(parent, id, "parent-model", turns)
+}
+
+// seedChildModel is seedChildID with the model the child recorded when it started given.
+func (f *delegateFixture) seedChildModel(parent *store.Session, id, modelID string, turns int64) *store.Session {
 	ctx := context.Background()
 	check(f.st.SetBudgetPool(ctx, parent.ID, delegateParentPool))
 	check(ReserveChildBudget(ctx, f.st, parent.ID, id, int64(f.profile.MaxTurns)))
 	child := must(openChildSession(ctx, f.st, childSpec{
-		id: id, parentID: parent.ID, provider: "scripted", modelID: "parent-model", harness: "harness",
+		id: id, parentID: parent.ID, provider: "scripted", modelID: modelID, harness: "harness",
 		configSHA: "sha", task: "review the change", profile: profileRef(f.profile),
 	}))
 	script := make([][]provider.StreamEvent, turns)
@@ -506,5 +512,100 @@ var _ = Describe("ResumeDelegatedChild under a judged handle", func() {
 		DeferCleanup(func() { _ = held.Release(context.Background()) })
 		_, _ = ResumeDelegatedChild(ctx, f.resumeRequest(id, ""))
 		Expect(held.Fence(ctx)).To(Succeed())
+	})
+})
+
+var _ = Describe("ResumeDelegatedChild on a failover chain (ADR-014 D12)", func() {
+	var ctx context.Context
+	BeforeEach(func() { ctx = context.Background() })
+
+	// chain is a resume request over a decorator whose head glm-5-turbo has a 200000 window and whose fallback glm-4.7
+	// has 204800, for a child that recorded the model given.
+	chain := func(model string, compaction CompactionConfig) (*delegateFixture, *store.Session, DelegateResumeRequest) {
+		f := newDelegateFixture(finishText("resumed ok"))
+		zai := &failoverFake{name: "z.ai", scripts: okScripts()}
+		streamer, err := NewFailoverStreamer(zai, FailoverRequest{
+			Identity: FailoverCandidate{Provider: "z.ai", Model: "glm-5-turbo"},
+			Keys:     FailoverKeys{Chain: []string{"z.ai/glm-4.7"}},
+			Resolve:  func(string) (provider.Provider, error) { return zai, nil },
+		}, FailoverDeps{Store: &memoryCooldownStore{expires: map[string]time.Time{}}})
+		check(err)
+		child := f.seedChildModel(f.parent, must(session.NewID()), model, 2)
+		rr := f.resumeRequest(child.ID, "")
+		rr.Streamer, rr.Compaction = streamer, compaction
+		return f, child, rr
+	}
+
+	Describe("a child whose recorded model has a larger window than a fallback's", func() {
+		It("is refused config_invalid", func() {
+			_, _, rr := chain("glm-5.2", CompactionConfig{})
+			_, err := ResumeDelegatedChild(ctx, rr)
+			Expect(errors.Is(err, ErrConfigInvalid)).To(BeTrue(), "got %v", err)
+		})
+
+		It("names the model in the refusal", func() {
+			_, _, rr := chain("glm-5.2", CompactionConfig{})
+			_, err := ResumeDelegatedChild(ctx, rr)
+			Expect(err).To(MatchError(ContainSubstring("glm-5.2")))
+		})
+
+		It("appends no event to the child's log", func() {
+			f, child, rr := chain("glm-5.2", CompactionConfig{})
+			before := len(must(f.st.Replay(ctx, child.ID)))
+			_, _ = ResumeDelegatedChild(ctx, rr)
+			Expect(must(f.st.Replay(ctx, child.ID))).To(HaveLen(before))
+		})
+
+		It("leaves the pool's remaining units as they were", func() {
+			f, _, rr := chain("glm-5.2", CompactionConfig{})
+			before := f.pool.Remaining()
+			_, _ = ResumeDelegatedChild(ctx, rr)
+			Expect(f.pool.Remaining()).To(Equal(before))
+		})
+
+		It("leaves the child's reservation uncharged", func() {
+			f, child, rr := chain("glm-5.2", CompactionConfig{})
+			_, _ = ResumeDelegatedChild(ctx, rr)
+			Expect(f.reservation(child.ID).Consumed).To(BeZero())
+		})
+
+		It("starts no run on the decorator", func() {
+			f, _, rr := chain("glm-5.2", CompactionConfig{})
+			_, _ = ResumeDelegatedChild(ctx, rr)
+			Expect(f.events(f.parent.ID, TypeDelegationStarted)).To(BeEmpty())
+		})
+
+		It("releases the lease so that a resume that passes D12 acquires it", func() {
+			f, child, rr := chain("glm-5.2", CompactionConfig{})
+			_, _ = ResumeDelegatedChild(ctx, rr)
+			plain := f.resumeRequest(child.ID, "")
+			Expect(must(ResumeDelegatedChild(ctx, plain)).Status).To(Equal(DelegateStatusCompleted))
+		})
+	})
+
+	It("resumes a child whose window is not above the fallback's", func() {
+		_, _, rr := chain("glm-4.7", CompactionConfig{})
+		Expect(must(ResumeDelegatedChild(ctx, rr)).Status).To(Equal(DelegateStatusCompleted))
+	})
+
+	It("resumes when a configured window makes the comparison vacuous", func() {
+		_, _, rr := chain("glm-5.2", CompactionConfig{ContextWindow: intp(1000)})
+		Expect(must(ResumeDelegatedChild(ctx, rr)).Status).To(Equal(DelegateStatusCompleted))
+	})
+
+	It("resumes a child whose recorded model is not in the table and checks nothing", func() {
+		_, _, rr := chain("no-such-model", CompactionConfig{})
+		Expect(must(ResumeDelegatedChild(ctx, rr)).Status).To(Equal(DelegateStatusCompleted))
+	})
+
+	It("resumes a child that recorded no model and checks nothing", func() {
+		_, _, rr := chain("", CompactionConfig{})
+		Expect(must(ResumeDelegatedChild(ctx, rr)).Status).To(Equal(DelegateStatusCompleted))
+	})
+
+	It("checks nothing under a streamer that is not the decorator", func() {
+		f := newDelegateFixture(finishText("resumed ok"))
+		child := f.seedChildModel(f.parent, must(session.NewID()), "glm-5.2", 2)
+		Expect(must(ResumeDelegatedChild(ctx, f.resumeRequest(child.ID, ""))).Status).To(Equal(DelegateStatusCompleted))
 	})
 })

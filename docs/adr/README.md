@@ -48,7 +48,7 @@ The Go CLI's architecture decision records, in the vault template. The prototype
 | 011 | [[ADR - Session Lease Ownership and Liveness]] | every log writer holds a per-run-owner exec lease; a lease is taken over only when a kernel-released lock file shows its holder, on the same machine, dead; unjudgeable rows are refused until `session unlock --force`; recovery runs only after ownership |
 | 012 | [[ADR - Lifecycle Hooks and System One Decisions]] | a closed, versioned list of engine hook points; argv command hooks and local System One decision hooks; allow, deny, rewrite arguments, add fenced context; every invocation recorded and replayed as data, never re-run; project hooks only on `--hooks project\|both`; fail-closed by default for gates |
 | 013 | [[ADR - Skills and Their Enforcement]] | Agent Skills directories loaded through a confined `skill.load` tool, offered per profile in a bounded request-time block; `requires_skills` is checked by the engine against a `skill.loaded` log event; skill files are never executed |
-| 014 | [[ADR - Provider Failover]] | proposed: ordered `provider/model` chain from explicit config only (never the ambient file); classified errors, bounded jittered retry then switch, only before the first stream event; `provider.failover` event, cooldown file as a hint, replay never re-asks; the subscription route is refused with tools at validation |
+| 014 | [[ADR - Provider Failover]] | accepted: ordered `provider/model` chain from explicit config only (never the ambient file); classified errors, bounded jittered retry then switch, only before the first stream event; `provider.failover` event, cooldown file as a hint, replay never re-asks; the subscription route is refused with tools at validation |
 
 ## Reading order
 

@@ -16,11 +16,12 @@ var ErrReservationUnsettled = errors.New("reservation_unsettled")
 // statusByCode maps the error-code set onto HTTP statuses (ADR-011 D11 added session_busy and
 // ADR-012 D7 hook_refused and hook_stop to the set in specs/CLI-AND-API-CONTRACT.md §2, which is
 // outside the repository, as ADR-013 D10 adds skill_required, a failed-terminal limit code like
-// max_turns; internal is
+// max_turns; config_invalid is a request the server's configuration refuses, such as a per-request
+// failover refusal (ADR-014 D9), and answers 400; internal is
 // explicit so the writeError guard resolves without a silent
 // fallback arm.
 var statusByCode = map[string]int{
-	"usage": http.StatusBadRequest, "session_not_found": http.StatusNotFound,
+	"usage": http.StatusBadRequest, "config_invalid": http.StatusBadRequest, "session_not_found": http.StatusNotFound,
 	"session_terminal": http.StatusConflict, "session_busy": http.StatusConflict, "session_cancelled": http.StatusConflict,
 	"budget_exceeded": http.StatusConflict, "max_turns": http.StatusConflict, "output_truncated": http.StatusConflict,
 	"skill_required": http.StatusConflict, "hook_stop": http.StatusConflict, "hook_refused": http.StatusUnprocessableEntity, "receipt_invalid": http.StatusUnprocessableEntity,

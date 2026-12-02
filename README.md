@@ -40,7 +40,8 @@ govern how it is changed. There is no TUI yet: the command line and the HTTP API
 **Not built yet:** the receipts-only `swarm run` does not execute provider turns for its children (it creates,
 budgets and gates them; `swarm run --execute` is the path that runs them).
 Hooks and skills are partly built (see [Hook scope](#hook-scope) and [Skills settings](#skills-settings));
-MCP, provider failover and a frontend are outstanding. Nothing here is claimed to be production ready; see
+MCP and a frontend are outstanding. Provider failover is built (see
+[the failover guide](docs/guides/PROVIDER-FAILOVER.md)). Nothing here is claimed to be production ready; see
 [the architecture overview](docs/architecture/OVERVIEW.md) for the exact current behaviour.
 
 ## Quick start
@@ -836,6 +837,7 @@ storage, providers and tools, so the rest of the code does not depend on a parti
 | `internal/tool` | The tool port, the built-in tools and the permission and loop policy |
 | `internal/agent` | Agent profile files: strict parsing and filesystem loading |
 | `internal/skill` | Skill directories: strict parsing and loading on `os.OpenRoot`, with diagnostics |
+| `internal/providerhealth` | The provider cooldown file: a locked, size-capped hint shared by runs, never part of the log |
 | `internal/swarm` | Manifests, packet admission, gates, receipts |
 | `internal/metadata` | Writes acceptance receipts into the external metadata root |
 | `internal/oauth` | Token handling for provider authentication |
@@ -884,6 +886,7 @@ python3 -B scripts/security_gate.py --base "$BASE_SHA" --scanner bin/tools/gosec
 
 - [Architecture overview](docs/architecture/OVERVIEW.md): the current behaviour of every surface
 - [Lifecycle hooks guide](docs/guides/LIFECYCLE-HOOKS.md): hook files, points, the stdin and exit contract, safety
+- [Provider failover guide](docs/guides/PROVIDER-FAILOVER.md): the chain, retries, cooldown file, events, limits
 - [Architecture decision records](docs/adr/README.md)
 - [Pull request budgets](docs/development/PR-BUDGETS.md), [review handoff](docs/development/REVIEW-HANDOFF.md) and the
   [delivery process](docs/development/DELIVERY-PROCESS.md)

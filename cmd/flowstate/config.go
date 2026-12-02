@@ -11,7 +11,6 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"slices"
 	"sort"
 	"strings"
 	"unicode"
@@ -154,13 +153,12 @@ var failoverKeyNames = []string{"failover_chain", "failover_retries", "failover_
 	"failover_cooldown_seconds", "failover_quota_cooldown_minutes", "failover_state_path"}
 
 // failoverSurfaceOpen reports whether a surface accepts one failover_* key, the
-// single place to change per surface and key group (ADR-014 packets 3c, 5a, 5b).
-// Packet 3b accepts the tuning keys on surfaceSession, which every
-// `session <subcommand>` shares; the chain, the state path and every other
-// surface refuse.
-func failoverSurfaceOpen(surface, key string) bool {
-	return surface == surfaceSession && slices.Contains([]string{"failover_retries", "failover_base_delay_ms",
-		"failover_max_delay_ms", "failover_cooldown_seconds", "failover_quota_cooldown_minutes"}, key)
+// single place to change per surface and key group (ADR-014 packets 5a, 5b).
+// The session surface, which every `session <subcommand>` shares, serve and
+// swarm run --execute accept every key group, the chain included; the top-level
+// replay, skills and store info surfaces refuse every key.
+func failoverSurfaceOpen(surface, _ string) bool {
+	return surface == surfaceSession || surface == surfaceServe || surface == surfaceSwarm
 }
 
 // failoverKeys is the cliConfig's failover_* keys as the app builder takes them.
@@ -227,6 +225,22 @@ func checkFailover(fl *flags, surface string) error {
 		return fmt.Errorf("%w: %s is set but failover is not yet wired on %s", app.ErrConfigInvalid, key, surface)
 	}
 	return nil
+}
+
+// failoverDeps is the clock, sleep, jitter and cooldown store every decorator is built with. It is zero in
+// production, which selects the real ones; specs replace it and restore it with DeferCleanup, as providerResolver is.
+var failoverDeps app.FailoverDeps
+
+// decorateFailover wraps s in the failover decorator when the invocation sets a
+// failover_* key and returns s untouched with none, so a run without the keys is
+// byte for byte today's (ADR-014 D1). surface and fl give the run's shape to D9:
+// a swarm, or a run with a tool surface, refuses the subscription route in the
+// chain. Callers on serve pass the run's own flags, so D9 is judged per request.
+func decorateFailover(s app.Streamer, surface string, identity app.FailoverCandidate, fl *flags) (app.Streamer, error) {
+	if !app.FailoverKeysSet(fl.config.failoverKeys()) {
+		return s, nil
+	}
+	return app.NewFailoverStreamer(s, failoverRequest(fl, surface, identity), failoverDeps)
 }
 
 // failoverRequest is the chain builder's input for an invocation; validation

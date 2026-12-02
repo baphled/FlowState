@@ -140,6 +140,9 @@ func planDelegation(ctx context.Context, req *DelegateRequest) (*delegatePlan, *
 	if m := req.Profile.Model; m != "" && m != agent.InheritModel {
 		modelID = m // sent as ChatRequest.Model, which every provider passes through
 	}
+	if err := checkChildFailover(req.Streamer, modelID, req.Profile.ContextWindow, req.Compaction); err != nil {
+		return nil, nil, err
+	}
 	req.bindPacket(req.Task)
 	if err := checkChildCreation(ctx, req.Store, req.Parent.ID, req.Parent.Provider, modelID, req.Task); err != nil {
 		return nil, nil, err
@@ -343,7 +346,7 @@ func delegateLoopConfig(ctx context.Context, req *DelegateRequest, run *delegate
 		MaxTurns: grant, SystemPrompt: req.Profile.Body, Offer: run.offered,
 		Compaction: req.Compaction, ProfileWindow: req.Profile.ContextWindow,
 		Hooks: emptyHookSet(req.Hooks), Workdir: run.workdir, Agent: req.Profile.Name, Depth: max(len(chain), 1),
-		Skills: newSessionSkills(req.Profile.RequiresSkills),
+		Skills: newSessionSkills(req.Profile.RequiresSkills), Serving: servingReaderOf(req.Streamer),
 	}
 	if run.lease != nil {
 		cfg.Lease = run.lease

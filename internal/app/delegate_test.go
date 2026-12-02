@@ -1360,3 +1360,64 @@ var _ = Describe("The protected hook trees below the root (ADR-012 D20)", func()
 		})
 	})
 })
+
+// stateCtx is a context carrying state as a run's failover state.
+func stateCtx(state *failoverState) context.Context {
+	return context.WithValue(context.Background(), failoverStateKey{}, state)
+}
+
+var _ = Describe("The serving reader of a delegated child (ADR-014 section 5)", func() {
+	var sib *siblings
+	var cfg ExecLoopConfig
+	BeforeEach(func() {
+		sib = newSiblings(map[string][]provider.StreamEvent{"m1": failFirst(provider.ClassRateLimit, 429)})
+		var err error
+		cfg, err = delegateLoopConfig(context.Background(), &DelegateRequest{Streamer: sib.streamer},
+			&delegateRun{child: &store.Session{}, grant: 1}, nil)
+		check(err)
+	})
+
+	It("copies the decorator's reader into the child's loop", func() { Expect(cfg.Serving).NotTo(BeNil()) })
+
+	It("reads the head's undecorated streamer before any failover", func() {
+		s, _, _ := cfg.Serving(stateCtx(&failoverState{}))
+		Expect(s).To(BeIdenticalTo(Streamer(sib.byModel)))
+	})
+
+	It("reads the candidate serving at call time, not the one serving when the loop was built", func() {
+		state := &failoverState{}
+		sib.request(state, "m1")
+		s, _, _ := cfg.Serving(stateCtx(state))
+		Expect(s).To(BeIdenticalTo(Streamer(sib.tail)))
+	})
+
+	It("reads the fallback's own model after a failover", func() {
+		state := &failoverState{}
+		sib.request(state, "m1")
+		_, model, _ := cfg.Serving(stateCtx(state))
+		Expect(model).To(Equal("claude-sonnet-5-5"))
+	})
+
+	It("leaves the child's loop without a reader when its streamer is not the decorator", func() {
+		plain, err := delegateLoopConfig(context.Background(), &DelegateRequest{Streamer: &execLoopStreamer{}},
+			&delegateRun{child: &store.Session{}, grant: 1}, nil)
+		check(err)
+		Expect(plain.Serving).To(BeNil())
+	})
+
+	It("reads the serving candidate of each of two children compacting in parallel, each on its own state", func() {
+		served := make([]Streamer, 2)
+		var wg sync.WaitGroup
+		for i := range served {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				state := &failoverState{}
+				sib.request(state, "m1")
+				served[i], _, _ = cfg.Serving(stateCtx(state))
+			}()
+		}
+		wg.Wait()
+		Expect(served).To(Equal([]Streamer{sib.tail, sib.tail}))
+	})
+})

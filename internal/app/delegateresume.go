@@ -141,6 +141,10 @@ func planResume(ctx context.Context, req *DelegateRequest, rr DelegateResumeRequ
 		return nil, nil, err
 	}
 	req.Profile = profile
+	// D12 is re-checked for the model the child recorded, as at child start, before anything is written.
+	if ferr := checkChildFailover(req.Streamer, child.ModelID, profile.ContextWindow, req.Compaction); ferr != nil {
+		return nil, nil, ferr
+	}
 	task, err := firstTurnTask(ctx, req.Store, child.ID)
 	if err != nil {
 		return nil, nil, err

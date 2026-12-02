@@ -423,14 +423,10 @@ func noteTruncation(res *app.TurnResult, stderr *os.File) {
 // failoverStreamer wraps s in the failover decorator when the invocation sets a
 // failover_* key; with none it returns s untouched, so a run without the keys is
 // byte for byte today's (ADR-014 D1). Both run paths receive the result: the
-// loop and the text-only turn. The decorator needs the whole key set (packet
-// 3c adds the state path to the same constructor).
+// loop and the text-only turn. It builds the decorator through decorateFailover,
+// so session run shares the failoverDeps seam with serve and swarm.
 func failoverStreamer(s app.Streamer, sess *app.Session, fl *flags) (app.Streamer, error) {
-	if !app.FailoverKeysSet(fl.config.failoverKeys()) {
-		return s, nil
-	}
-	return app.NewFailoverStreamer(s, failoverRequest(fl, surfaceSession,
-		app.FailoverCandidate{Provider: sess.Provider, Model: sess.ModelID}), app.FailoverDeps{})
+	return decorateFailover(s, surfaceSession, app.FailoverCandidate{Provider: sess.Provider, Model: sess.ModelID}, fl)
 }
 
 // runTurnOrLoop selects the execution surface for one run: a

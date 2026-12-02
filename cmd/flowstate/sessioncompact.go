@@ -11,7 +11,8 @@ import (
 
 // cmdCompact implements `flowstate session compact <id> [--instructions text]`: one manual
 // context compaction (ADR-010). The summary is written by the session's own provider and
-// model, so --provider and --model are refused, as is every flag that does not apply (exit 2).
+// model, or by the last recorded serving candidate of a failed-over session (ADR-014 section 5), through its
+// undecorated streamer, so --provider and --model are refused, as is every flag that does not apply (exit 2).
 // It takes the lease through the judged acquire (`compact:<uuid>`); a live holder or an
 // unjudgeable (legacy or other-machine) row is refused with nothing written; a crashed judged
 // `run:`/`compact:` row of this machine is taken over; it runs crash recovery under the lease.
@@ -41,17 +42,12 @@ func cmdCompact(ctx context.Context, st *app.Store, id string, fl *flags, stdout
 	if err != nil {
 		return compactExit(ctx, err, stderr)
 	}
-	p, perr := providerResolver(sess.Provider)
+	s, model, perr := compactStreamer(ctx, st, sess)
 	if perr != nil {
 		writeError(stderr, providerFailure(perr))
 		return exitProviderError
 	}
-	s, ok := p.(app.Streamer)
-	if !ok {
-		writeError(stderr, providerFailure(fmt.Errorf("provider %s does not support streaming turns", sess.Provider)))
-		return exitProviderError
-	}
-	res, err := app.CompactSession(ctx, st, id, app.CompactOptions{Streamer: s, Instructions: fl.instructions})
+	res, err := app.CompactSession(ctx, st, id, app.CompactOptions{Streamer: s, Model: model, Instructions: fl.instructions})
 	if err != nil {
 		return compactExit(ctx, err, stderr)
 	}
@@ -63,6 +59,29 @@ func cmdCompact(ctx context.Context, st *app.Store, id string, fl *flags, stdout
 		return exitCodeFor(err)
 	}
 	return exitOK
+}
+
+// compactStreamer is the undecorated streamer and model that write a manual summary: the session's own, or, once a
+// failover was recorded, the last recorded serving candidate (ADR-014 section 5), never the head in its place. A
+// candidate that is malformed, does not resolve or does not stream is refused like an unresolvable session provider.
+func compactStreamer(ctx context.Context, st *app.Store, sess *app.Session) (app.Streamer, string, error) {
+	name, model := sess.Provider, ""
+	cand, found, err := app.LastServing(ctx, st, sess.ID)
+	if err != nil {
+		return nil, "", err
+	}
+	if found {
+		name, model = cand.Provider, cand.Model
+	}
+	p, err := providerResolver(name)
+	if err != nil {
+		return nil, "", err
+	}
+	s, ok := p.(app.Streamer)
+	if !ok {
+		return nil, "", fmt.Errorf("provider %s does not support streaming turns", name)
+	}
+	return s, model, nil
 }
 
 // inapplicableCompactFlag names the first flag given that `session compact` does not take, in a

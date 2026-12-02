@@ -89,10 +89,7 @@ func runExecTurns(ctx context.Context, cfg *ExecLoopConfig) (*ExecLoopResult, er
 		return nil, fmt.Errorf("%w: %v", ErrUsage, err)
 	}
 	res, history, meter := &ExecLoopResult{}, []provider.Message{}, &compactRun{}
-	if err := replayInto(ctx, cfg.Store, cfg.Session.ID, &history); err != nil {
-		return nil, err
-	}
-	if err := cfg.Skills.seedLog(ctx, cfg.Store, cfg.Session.ID); err != nil { // nil when nothing is required
+	if ctx, err = prepareExecRun(ctx, cfg, &history); err != nil {
 		return nil, err
 	}
 	for res.Turns < cfg.MaxTurns {
@@ -133,6 +130,37 @@ func runExecTurns(ctx context.Context, cfg *ExecLoopConfig) (*ExecLoopResult, er
 		}
 	}
 	return res, nil
+}
+
+// prepareExecRun replays the session into history, seeds the skill log and begins the run's failover state.
+func prepareExecRun(ctx context.Context, cfg *ExecLoopConfig, history *[]provider.Message) (context.Context, error) {
+	if err := replayInto(ctx, cfg.Store, cfg.Session.ID, history); err != nil {
+		return ctx, err
+	}
+	if err := cfg.Skills.seedLog(ctx, cfg.Store, cfg.Session.ID); err != nil { // nil when nothing is required
+		return ctx, err
+	}
+	return beginExecFailover(ctx, cfg) // one failover state per run, replacing any inherited one
+}
+
+// beginExecFailover attaches the run's own failover state to the context and
+// appends the failover events that precede its first request. A child runs on
+// its parent's context, so the state is always replaced, never inherited.
+func beginExecFailover(ctx context.Context, cfg *ExecLoopConfig) (context.Context, error) {
+	events, err := cfg.Store.Replay(ctx, cfg.Session.ID)
+	if err != nil {
+		return ctx, err
+	}
+	ctx, entry := startFailover(ctx, cfg.Streamer, FailoverCandidate{Provider: cfg.Session.Provider, Model: cfg.Session.ModelID}, events)
+	if len(entry) == 0 {
+		return ctx, nil
+	}
+	w, err := cfg.Store.NewEventWriter(ctx, cfg.Session.ID)
+	if err != nil {
+		return ctx, err
+	}
+	defer func() { _ = w.Close() }()
+	return ctx, appendFailoverEvents(ctx, w, entry)
 }
 
 // recordTurn folds a finished provider turn into the run's result: the turn count, the final
@@ -207,7 +235,11 @@ func reserveExecBudget(ctx context.Context, cfg *ExecLoopConfig) (stop bool, err
 // leaves the status untouched. The result always wraps ErrProvider
 // and cause, plus the persistence failure when there is one.
 func failExecTurn(ctx context.Context, w EventWriter, st SessionRepo, sessionID string, cause error) error {
-	if _, aerr := w.Append(ctx, session.ActorEngine, "provider.error", map[string]any{"error": cause.Error(), "terminal": true}); aerr != nil {
+	payload := map[string]any{"error": cause.Error(), "terminal": true}
+	if attempts := failoverStateFrom(ctx).attemptsPayload(); len(attempts) > 0 {
+		payload["attempts"] = attempts
+	}
+	if _, aerr := w.Append(ctx, session.ActorEngine, "provider.error", payload); aerr != nil {
 		return fmt.Errorf("%w: %w: record provider error: %w", ErrProvider, cause, aerr)
 	}
 	if uerr := st.UpdateSessionStatus(ctx, sessionID, "failed"); uerr != nil {
@@ -230,28 +262,48 @@ func runExecTurn(ctx context.Context, cfg ExecLoopConfig, definitions []provider
 	var turn execTurn
 	req := &provider.ChatRequest{Tools: definitions, Messages: withSystemPrompt(cfg.systemPrompt(), history), Model: cfg.Session.ModelID,
 		MaxTokens: ResolveMaxOutput(cfg.Session.Provider, cfg.Session.ModelID, cfg.MaxTokens)}
+	fo, first := failoverStateFrom(ctx), true
 	for ev := range cfg.Streamer.Stream(ctx, req) {
-		switch {
-		case ev.Err != nil && recoverable && errors.Is(ev.Err, provider.ErrContextOverflow):
-			return execTurn{}, markExecOverflow(ctx, w, ev.Err)
-		case ev.Err != nil:
-			return execTurn{}, failExecTurn(ctx, w, cfg.Store, cfg.Session.ID, ev.Err)
-		case ev.Kind == provider.StreamEventToolCall && ev.ToolCall != nil:
-			turn.Calls = append(turn.Calls, *ev.ToolCall)
-		case ev.Kind == provider.StreamEventFinish:
-			turn.FinishReason = ev.FinishReason
-			turn.Usage = ev.Usage
-		case ev.Kind == provider.StreamEventText || ev.Kind == "":
-			if _, aerr := w.Append(ctx, session.ActorEngine, "assistant.delta", map[string]any{"delta": ev.Content}); aerr != nil {
-				return execTurn{}, aerr
+		if first { // the switch queue is drained once, before the first event or error is consumed
+			first = false
+			if ferr := fo.record(ctx, w); ferr != nil {
+				return execTurn{}, ferr
 			}
-			turn.Content += ev.Content
+		}
+		if err := applyExecEvent(ctx, w, &cfg, ev, recoverable, &turn); err != nil {
+			return execTurn{}, err
+		}
+	}
+	if first { // a stream that ended with no event
+		if ferr := fo.record(ctx, w); ferr != nil {
+			return execTurn{}, ferr
 		}
 	}
 	if _, aerr := w.Append(ctx, session.ActorEngine, "assistant.message", assistantMessagePayload(turn.Content, turn.Usage)); aerr != nil {
 		return execTurn{}, aerr
 	}
 	return turn, nil
+}
+
+// applyExecEvent folds one stream event into turn, recording its events through w.
+func applyExecEvent(ctx context.Context, w EventWriter, cfg *ExecLoopConfig, ev provider.StreamEvent, recoverable bool, turn *execTurn) error {
+	switch {
+	case ev.Err != nil && recoverable && errors.Is(ev.Err, provider.ErrContextOverflow):
+		return markExecOverflow(ctx, w, ev.Err)
+	case ev.Err != nil:
+		return failExecTurn(ctx, w, cfg.Store, cfg.Session.ID, ev.Err)
+	case ev.Kind == provider.StreamEventToolCall && ev.ToolCall != nil:
+		turn.Calls = append(turn.Calls, *ev.ToolCall)
+	case ev.Kind == provider.StreamEventFinish:
+		turn.FinishReason = ev.FinishReason
+		turn.Usage = ev.Usage
+	case ev.Kind == provider.StreamEventText || ev.Kind == "":
+		if _, aerr := w.Append(ctx, session.ActorEngine, "assistant.delta", map[string]any{"delta": ev.Content}); aerr != nil {
+			return aerr
+		}
+		turn.Content += ev.Content
+	}
+	return nil
 }
 
 // withSystemPrompt returns the request messages: a role-system message first

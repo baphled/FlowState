@@ -640,3 +640,97 @@ var _ = Describe("Session doctor context window", func() {
 		Expect(validateAgainst("session-doctor", firstLine(r.stdout))).To(Succeed())
 	})
 })
+
+// failedOverDoctorSession creates a session whose log holds one assistant turn with usage and, when failover is set,
+// a provider.failover to z.ai/glm-5.3 before a second one, panicking on setup errors.
+func failedOverDoctorSession(failover bool) string {
+	created := runCLINew("--provider", "z.ai", "--model", "glm-5.3", "--task", "served-by probe")
+	if created.exit != 0 {
+		panic("session new failed: " + created.stderr)
+	}
+	id := decodeNew(created.stdout).ID
+	st, oerr := app.OpenStore(dbFor())
+	if oerr != nil {
+		panic(oerr)
+	}
+	w, werr := st.NewEventWriter(context.Background(), id)
+	if werr != nil {
+		panic(werr)
+	}
+	events := []map[string]any{{"content": "a", "usage": map[string]any{"input_tokens": 5, "output_tokens": 1}}}
+	if failover {
+		events = append(events, map[string]any{"from": "z.ai/glm-5.3", "to": "anthropic/claude-sonnet-5-5", "reason": "rate_limit",
+			"code": "429", "attempt": 4}, map[string]any{"content": "b", "usage": map[string]any{"input_tokens": 7, "output_tokens": 2}})
+	}
+	for _, p := range events {
+		typ := "assistant.message"
+		if p["to"] != nil {
+			typ = "provider.failover"
+		}
+		if _, aerr := w.Append(context.Background(), "engine", typ, p); aerr != nil {
+			panic(aerr)
+		}
+	}
+	if cerr := w.Close(); cerr != nil {
+		panic(cerr)
+	}
+	if serr := st.Close(); serr != nil {
+		panic(serr)
+	}
+	return id
+}
+
+// recordLine encodes a doctor record as the JSON line the CLI prints, panicking on a setup error.
+func recordLine(rec map[string]any) string {
+	raw, err := json.Marshal(rec)
+	if err != nil {
+		panic(err)
+	}
+	return string(raw)
+}
+
+var _ = Describe("Session doctor served by", func() {
+	It("prints the candidates that served a failed-over session with their usage", func() {
+		_, rec := doctorRecord(failedOverDoctorSession(true))
+		Expect(rec["served_by"]).To(Equal([]any{
+			map[string]any{"candidate": "z.ai/glm-5.3", "turns": float64(1), "usage_turns": float64(1), "input_tokens": float64(5),
+				"output_tokens": float64(1), "cache_read_tokens": float64(0), "cache_write_tokens": float64(0)},
+			map[string]any{"candidate": "anthropic/claude-sonnet-5-5", "turns": float64(1), "usage_turns": float64(1), "input_tokens": float64(7),
+				"output_tokens": float64(2), "cache_read_tokens": float64(0), "cache_write_tokens": float64(0)},
+		}))
+	})
+
+	It("prints no served_by for a session that did not fail over", func() {
+		_, rec := doctorRecord(failedOverDoctorSession(false))
+		Expect(rec).NotTo(HaveKey("served_by"))
+	})
+
+	It("validates the failed-over diagnosis against the schema", func() {
+		r, _ := doctorRecord(failedOverDoctorSession(true))
+		Expect(validateAgainst("session-doctor", firstLine(r.stdout))).To(Succeed())
+	})
+
+	It("validates the diagnosis of a session that did not fail over against the schema", func() {
+		r, _ := doctorRecord(failedOverDoctorSession(false))
+		Expect(validateAgainst("session-doctor", firstLine(r.stdout))).To(Succeed())
+	})
+
+	DescribeTable("rejects a served_by entry that is malformed",
+		func(mutate func(entry map[string]any)) {
+			_, rec := doctorRecord(failedOverDoctorSession(true))
+			mutate(rec["served_by"].([]any)[0].(map[string]any))
+			Expect(validateAgainst("session-doctor", recordLine(rec))).NotTo(Succeed())
+		},
+		Entry("with an unknown key", func(e map[string]any) { e["extra"] = 1 }),
+		Entry("with a missing key", func(e map[string]any) { delete(e, "usage_turns") }),
+		Entry("with a null count", func(e map[string]any) { e["input_tokens"] = nil }),
+		Entry("with a negative count", func(e map[string]any) { e["turns"] = -1 }),
+		Entry("with a non-string candidate", func(e map[string]any) { e["candidate"] = 7 }),
+	)
+
+	It("rejects an empty served_by list", func() {
+		_, rec := doctorRecord(failedOverDoctorSession(true))
+		rec["served_by"] = []any{}
+		Expect(validateAgainst("session-doctor", recordLine(rec))).NotTo(Succeed())
+	})
+})

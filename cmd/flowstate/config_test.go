@@ -4,8 +4,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"go/parser"
+	"go/token"
 	"os"
 	"path/filepath"
+	"strings"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -628,53 +631,81 @@ var _ = Describe("The failover surface check", func() {
 			Expect(checkFailover(fl, surface)).To(MatchError(ContainSubstring("failover_retries is set but failover is not yet wired on " + surface)))
 		},
 		Entry("replay", surfaceReplay),
-		Entry("serve", surfaceServe),
-		Entry("swarm", surfaceSwarm),
 		Entry("skills", surfaceSkills),
 		Entry("store info", surfaceStore),
 	)
 
-	DescribeTable("accepts each tuning key on the session surface",
-		func(set func(*cliConfig)) {
+	DescribeTable("accepts each tuning key on the session, serve and swarm surfaces",
+		func(surface string, set func(*cliConfig)) {
 			set(&fl.config)
-			Expect(checkFailover(fl, surfaceSession)).To(Succeed())
+			Expect(checkFailover(fl, surface)).To(Succeed())
 		},
-		Entry("failover_retries", func(c *cliConfig) { c.FailoverRetries = new(int) }),
-		Entry("failover_base_delay_ms", func(c *cliConfig) { c.FailoverBaseDelayMS = intPtr(5) }),
-		Entry("failover_max_delay_ms", func(c *cliConfig) { c.FailoverMaxDelayMS = intPtr(5000) }),
-		Entry("failover_cooldown_seconds", func(c *cliConfig) { c.FailoverCooldownSeconds = intPtr(5) }),
-		Entry("failover_quota_cooldown_minutes", func(c *cliConfig) { c.FailoverQuotaCooldownMinutes = intPtr(5) }),
+		Entry("session failover_retries", surfaceSession, func(c *cliConfig) { c.FailoverRetries = new(int) }),
+		Entry("session failover_base_delay_ms", surfaceSession, func(c *cliConfig) { c.FailoverBaseDelayMS = intPtr(5) }),
+		Entry("session failover_max_delay_ms", surfaceSession, func(c *cliConfig) { c.FailoverMaxDelayMS = intPtr(5000) }),
+		Entry("session failover_cooldown_seconds", surfaceSession, func(c *cliConfig) { c.FailoverCooldownSeconds = intPtr(5) }),
+		Entry("session failover_quota_cooldown_minutes", surfaceSession, func(c *cliConfig) { c.FailoverQuotaCooldownMinutes = intPtr(5) }),
+		Entry("serve failover_retries", surfaceServe, func(c *cliConfig) { c.FailoverRetries = new(int) }),
+		Entry("serve failover_base_delay_ms", surfaceServe, func(c *cliConfig) { c.FailoverBaseDelayMS = intPtr(5) }),
+		Entry("serve failover_max_delay_ms", surfaceServe, func(c *cliConfig) { c.FailoverMaxDelayMS = intPtr(5000) }),
+		Entry("serve failover_cooldown_seconds", surfaceServe, func(c *cliConfig) { c.FailoverCooldownSeconds = intPtr(5) }),
+		Entry("serve failover_quota_cooldown_minutes", surfaceServe, func(c *cliConfig) { c.FailoverQuotaCooldownMinutes = intPtr(5) }),
+		Entry("swarm failover_retries", surfaceSwarm, func(c *cliConfig) { c.FailoverRetries = new(int) }),
+		Entry("swarm failover_base_delay_ms", surfaceSwarm, func(c *cliConfig) { c.FailoverBaseDelayMS = intPtr(5) }),
+		Entry("swarm failover_max_delay_ms", surfaceSwarm, func(c *cliConfig) { c.FailoverMaxDelayMS = intPtr(5000) }),
+		Entry("swarm failover_cooldown_seconds", surfaceSwarm, func(c *cliConfig) { c.FailoverCooldownSeconds = intPtr(5) }),
+		Entry("swarm failover_quota_cooldown_minutes", surfaceSwarm, func(c *cliConfig) { c.FailoverQuotaCooldownMinutes = intPtr(5) }),
 	)
 
-	DescribeTable("refuses every tuning key on serve and swarm",
+	DescribeTable("accepts the state path on the session, serve and swarm surfaces",
 		func(surface string) {
-			fl.config.FailoverCooldownSeconds = intPtr(5)
-			Expect(checkFailover(fl, surface)).To(MatchError(ContainSubstring("failover_cooldown_seconds is set but failover is not yet wired on " + surface)))
+			fl.config.FailoverStatePath = filepath.Join(GinkgoT().TempDir(), "health.json")
+			Expect(checkFailover(fl, surface)).To(Succeed())
 		},
+		Entry("session", surfaceSession),
 		Entry("serve", surfaceServe),
 		Entry("swarm", surfaceSwarm),
 	)
 
-	It("refuses the state path on the session surface, naming it", func() {
-		fl.config.FailoverStatePath = filepath.Join(GinkgoT().TempDir(), "health.json")
-		Expect(checkFailover(fl, surfaceSession)).To(MatchError(ContainSubstring("failover_state_path is set but failover is not yet wired on session")))
-	})
+	DescribeTable("accepts a non-empty chain on session, serve and swarm",
+		func(surface string) {
+			fl.config.FailoverChain = []string{"z.ai/glm-5.2"}
+			Expect(checkFailover(fl, surface)).To(Succeed())
+		},
+		Entry("session", surfaceSession),
+		Entry("serve", surfaceServe),
+		Entry("swarm", surfaceSwarm),
+	)
 
-	It("refuses a chain on the session surface even with an accepted tuning key beside it", func() {
-		fl.config.FailoverRetries = new(int)
+	DescribeTable("refuses a non-empty chain on the closed surfaces, naming it",
+		func(surface string) {
+			fl.config.FailoverChain = []string{"z.ai/glm-5.2"}
+			Expect(checkFailover(fl, surface)).To(MatchError(ContainSubstring("failover_chain is set but failover is not yet wired on " + surface)))
+		},
+		Entry("replay", surfaceReplay),
+		Entry("skills", surfaceSkills),
+		Entry("store info", surfaceStore),
+	)
+
+	DescribeTable("refuses the state path on every other surface, naming it",
+		func(surface string) {
+			fl.config.FailoverStatePath = filepath.Join(GinkgoT().TempDir(), "health.json")
+			Expect(checkFailover(fl, surface)).To(MatchError(ContainSubstring("failover_state_path is set but failover is not yet wired on " + surface)))
+		},
+		Entry("replay", surfaceReplay),
+		Entry("skills", surfaceSkills),
+		Entry("store info", surfaceStore),
+	)
+
+	It("refuses a chain on a closed surface as config_invalid", func() {
 		fl.config.FailoverChain = []string{"z.ai/glm-5.2"}
-		Expect(checkFailover(fl, surfaceSession)).To(MatchError(ContainSubstring("failover_chain is set but failover is not yet wired on session")))
+		Expect(errors.Is(checkFailover(fl, surfaceReplay), app.ErrConfigInvalid)).To(BeTrue())
 	})
 
-	It("refuses a chain as config_invalid", func() {
-		fl.config.FailoverChain = []string{"z.ai/glm-5.2"}
-		Expect(errors.Is(checkFailover(fl, surfaceSession), app.ErrConfigInvalid)).To(BeTrue())
-	})
-
-	It("refuses a pinned run too, because the surface is not wired", func() {
+	It("accepts a pinned run, which the chain only decorates", func() {
 		fl.provider = "z.ai"
 		fl.config.FailoverChain = []string{"z.ai/glm-5.2"}
-		Expect(checkFailover(fl, surfaceSession)).To(MatchError(ContainSubstring("not yet wired")))
+		Expect(checkFailover(fl, surfaceSession)).To(Succeed())
 	})
 
 	It("refuses a tool run with the subscription route in the chain, naming the candidate", func() {
@@ -692,7 +723,7 @@ var _ = Describe("The failover surface check", func() {
 		fl.workdir = "/w"
 		fl.model = "glm-4.7"
 		fl.config.FailoverChain = []string{"anthropic/claude-sonnet-5-5"}
-		Expect(checkFailover(fl, surfaceSession)).To(MatchError(ContainSubstring("not yet wired")))
+		Expect(checkFailover(fl, surfaceSession)).To(Succeed())
 	})
 
 	It("refuses a smaller window, naming the candidate", func() {
@@ -706,18 +737,26 @@ var _ = Describe("The failover surface check", func() {
 		fl.config.Compaction = app.CompactionConfig{ContextWindow: &window}
 		fl.config.DefaultModel = "glm-5.2"
 		fl.config.FailoverChain = []string{"z.ai/glm-5-turbo"}
-		Expect(checkFailover(fl, surfaceSession)).To(MatchError(ContainSubstring("not yet wired")))
+		Expect(checkFailover(fl, surfaceSession)).To(Succeed())
 	})
 
-	It("exits 4 through session new with an explicit config carrying a chain", func() {
+	It("accepts an explicit config carrying a chain through session new", func() {
 		path := writeConfigFixture(`{"default_provider":"z.ai","default_model":"glm-4.7","failover_chain":["z.ai/glm-5.2"]}`)
-		Expect(runCLINew("--config", path, "--task", "t").exit).To(Equal(4))
+		Expect(runCLINew("--config", path, "--task", "t").exit).To(BeZero())
 	})
 
-	It("names the key on stderr through session new", func() {
+	// closedCommand runs a command of a closed surface under an explicit config carrying a chain.
+	closedCommand := func(argv ...string) result {
 		path := writeConfigFixture(`{"default_provider":"z.ai","default_model":"glm-4.7","failover_chain":["z.ai/glm-5.2"]}`)
-		Expect(runCLINew("--config", path, "--task", "t").stderr).To(ContainSubstring("failover_chain is set but failover is not yet wired on session"))
-	})
+		return runArgv(append(argv, "--config", path))
+	}
+
+	DescribeTable("exits 4 when an explicit config carrying a chain reaches a closed command",
+		func(argv ...string) { Expect(closedCommand(argv...).exit).To(Equal(exitConfigInvalid)) },
+		Entry("replay", "replay", "s1"),
+		Entry("skills", "skills", "list"),
+		Entry("store info", "store", "info", "--db", "unused.db"),
+	)
 
 	It("still runs a session new with an explicit config and no failover key", func() {
 		path := writeConfigFixture(`{"default_provider":"z.ai","default_model":"glm-4.7"}`)
@@ -726,3 +765,31 @@ var _ = Describe("The failover surface check", func() {
 })
 
 func intPtr(n int) *int { return &n }
+
+// Every spec runs with an empty user cache directory, so a run that sets a
+// failover key never reads or writes the developer's real cooldown file.
+var _ = BeforeEach(func() {
+	for _, env := range []string{"XDG_CACHE_HOME", "LocalAppData"} {
+		GinkgoT().Setenv(env, GinkgoT().TempDir())
+	}
+})
+
+var _ = Describe("The command package and the cooldown file", func() {
+	It("never imports the provider health adapter", func() {
+		files, err := filepath.Glob("*.go")
+		if err != nil {
+			panic(err)
+		}
+		var imports []string
+		for _, name := range files {
+			f, perr := parser.ParseFile(token.NewFileSet(), name, nil, parser.ImportsOnly)
+			if perr != nil {
+				panic(perr)
+			}
+			for _, imp := range f.Imports {
+				imports = append(imports, strings.Trim(imp.Path.Value, `"`))
+			}
+		}
+		Expect(imports).NotTo(ContainElement(ContainSubstring("providerhealth")))
+	})
+})
