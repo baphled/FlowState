@@ -2,6 +2,35 @@
 
 All notable changes to the FlowState project will be documented in this file.
 
+## [1.16.0](https://github.com/baphled/FlowState/compare/v1.15.0...v1.16.0) (2026-12-02)
+
+### Features
+
+* **build:** add branch-protection payloads for the release tool ([#542](https://github.com/baphled/FlowState/issues/542)) ([9f327ee](https://github.com/baphled/FlowState/commit/9f327ee0ae01146a8e0354bb4153687c18677b7d))
+* **build:** add release git helpers for the no-ff merge and push ([#544](https://github.com/baphled/FlowState/issues/544)) ([624a8bd](https://github.com/baphled/FlowState/commit/624a8bd6e6689ab2c50b1505e0f24205bb07c917))
+* **build:** add the release command line, run wait and dry-run ([#547](https://github.com/baphled/FlowState/issues/547)) ([0b04c48](https://github.com/baphled/FlowState/commit/0b04c48d2dcc990f61364c9ed8a927b09712cbf9))
+* **build:** add the release cut orchestration core ([#546](https://github.com/baphled/FlowState/issues/546)) ([e70d963](https://github.com/baphled/FlowState/commit/e70d963441d32760d14a1de80c2af8d3197c5882))
+* **build:** add the release evidence record helper ([#543](https://github.com/baphled/FlowState/issues/543)) ([f866d15](https://github.com/baphled/FlowState/commit/f866d15c7ec1062947ee2c1f1d584abfccec2dee))
+* **build:** add the release github transport adapter ([#545](https://github.com/baphled/FlowState/issues/545)) ([239c664](https://github.com/baphled/FlowState/commit/239c66403b1151fb6138134d24837bcf7da220dd))
+* **build:** register the provider health package as an owned area ([#536](https://github.com/baphled/FlowState/issues/536)) ([76a3461](https://github.com/baphled/FlowState/commit/76a3461ce2a239588732e6ce5021cc34ec7df3c5))
+* **build:** wire the release make targets and protect the release scripts ([#548](https://github.com/baphled/FlowState/issues/548)) ([fee6b38](https://github.com/baphled/FlowState/commit/fee6b3826b8e63f3b0d4aee5c4bd382b6eeb3373))
+* **config:** validate failover keys and refuse them on every surface ([#541](https://github.com/baphled/FlowState/issues/541)) ([2318110](https://github.com/baphled/FlowState/commit/23181101e3357ca2cec1d621e69c0d994bca34a1))
+* **provider:** classify provider errors with a typed failure ([#537](https://github.com/baphled/FlowState/issues/537)) ([a82c7c6](https://github.com/baphled/FlowState/commit/a82c7c6b257ea51af17fa10818743722833e13d7))
+* **provider:** retry a failing provider through a failover decorator ([#554](https://github.com/baphled/FlowState/issues/554)) ([7fefcc7](https://github.com/baphled/FlowState/commit/7fefcc7ace930b5bb7fd95d5668dfaf990a6526a))
+* **session:** accept provider failover events when loading history ([#539](https://github.com/baphled/FlowState/issues/539)) ([a5273c8](https://github.com/baphled/FlowState/commit/a5273c81bb5bb765a9ec2c1c65d00db6e583604b))
+
+### Bug Fixes
+
+* **build:** let a release skip contexts that only exist on pull requests ([#556](https://github.com/baphled/FlowState/issues/556)) ([ab69619](https://github.com/baphled/FlowState/commit/ab69619bae3aadf9503238a515f97f74b6109838))
+* **build:** let make session-start run for a session with no packet ([#552](https://github.com/baphled/FlowState/issues/552)) ([7aa3298](https://github.com/baphled/FlowState/commit/7aa3298a10e6765b2f7a86c31fc627212f3ae7eb))
+* **build:** verify dependencies against its own plan and honour commit-less approval ([#527](https://github.com/baphled/FlowState/issues/527)) ([56df691](https://github.com/baphled/FlowState/commit/56df6911a9b6c3c0930543868d92a831c59b8910))
+* **ci:** run each spec once per test job and no tests in lint ([#551](https://github.com/baphled/FlowState/issues/551)) ([23a55bd](https://github.com/baphled/FlowState/commit/23a55bdce92411525d46a327702142727d702f75))
+* **ci:** run every gate test suite on pull requests to next ([#549](https://github.com/baphled/FlowState/issues/549)) ([849dfac](https://github.com/baphled/FlowState/commit/849dfac9c60cb4e1e75865206577081ee14e0a92))
+* **ci:** run the macos tests on pushes to next and nightly, not on pull requests ([#550](https://github.com/baphled/FlowState/issues/550)) ([eac9c19](https://github.com/baphled/FlowState/commit/eac9c19f2bbb9d99d139b4a062ddca4880c4e0f9))
+* **provider:** fail a z.ai stream that ends without its terminator ([#538](https://github.com/baphled/FlowState/issues/538)) ([0c8466b](https://github.com/baphled/FlowState/commit/0c8466b182232fdf6be281cad1c3977e559b328f))
+* **provider:** keep failover cooldowns consistent across stores and aliases ([#555](https://github.com/baphled/FlowState/issues/555)) ([ae40055](https://github.com/baphled/FlowState/commit/ae40055f22dc5aee30f2cb37340b716643e0f8ad))
+* **tests:** stop a late-cancel spec context panicking after its store closes ([#535](https://github.com/baphled/FlowState/issues/535)) ([dc83d5a](https://github.com/baphled/FlowState/commit/dc83d5abf4c4af4226c3f396b90ee7347205bb3b))
+
 ## [1.15.0](https://github.com/baphled/FlowState/compare/v1.14.0...v1.15.0) (2026-11-30)
 
 ### Features
