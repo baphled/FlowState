@@ -155,12 +155,11 @@ var failoverKeyNames = []string{"failover_chain", "failover_retries", "failover_
 
 // failoverSurfaceOpen reports whether a surface accepts one failover_* key, the
 // single place to change per surface and key group (ADR-014 packets 3c, 5a, 5b).
-// Packet 3b accepts the tuning keys on surfaceSession, which every
-// `session <subcommand>` shares; the chain, the state path and every other
-// surface refuse.
+// Packet 3c accepts the tuning keys and the state path on surfaceSession, which
+// every `session <subcommand>` shares; the chain and every other surface refuse.
 func failoverSurfaceOpen(surface, key string) bool {
 	return surface == surfaceSession && slices.Contains([]string{"failover_retries", "failover_base_delay_ms",
-		"failover_max_delay_ms", "failover_cooldown_seconds", "failover_quota_cooldown_minutes"}, key)
+		"failover_max_delay_ms", "failover_cooldown_seconds", "failover_quota_cooldown_minutes", "failover_state_path"}, key)
 }
 
 // failoverKeys is the cliConfig's failover_* keys as the app builder takes them.

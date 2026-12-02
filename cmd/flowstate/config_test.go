@@ -4,8 +4,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"go/parser"
+	"go/token"
 	"os"
 	"path/filepath"
+	"strings"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -655,10 +658,22 @@ var _ = Describe("The failover surface check", func() {
 		Entry("swarm", surfaceSwarm),
 	)
 
-	It("refuses the state path on the session surface, naming it", func() {
+	It("accepts the state path on the session surface", func() {
 		fl.config.FailoverStatePath = filepath.Join(GinkgoT().TempDir(), "health.json")
-		Expect(checkFailover(fl, surfaceSession)).To(MatchError(ContainSubstring("failover_state_path is set but failover is not yet wired on session")))
+		Expect(checkFailover(fl, surfaceSession)).To(Succeed())
 	})
+
+	DescribeTable("refuses the state path on every other surface, naming it",
+		func(surface string) {
+			fl.config.FailoverStatePath = filepath.Join(GinkgoT().TempDir(), "health.json")
+			Expect(checkFailover(fl, surface)).To(MatchError(ContainSubstring("failover_state_path is set but failover is not yet wired on " + surface)))
+		},
+		Entry("replay", surfaceReplay),
+		Entry("serve", surfaceServe),
+		Entry("swarm", surfaceSwarm),
+		Entry("skills", surfaceSkills),
+		Entry("store info", surfaceStore),
+	)
 
 	It("refuses a chain on the session surface even with an accepted tuning key beside it", func() {
 		fl.config.FailoverRetries = new(int)
@@ -726,3 +741,31 @@ var _ = Describe("The failover surface check", func() {
 })
 
 func intPtr(n int) *int { return &n }
+
+// Every spec runs with an empty user cache directory, so a run that sets a
+// failover key never reads or writes the developer's real cooldown file.
+var _ = BeforeEach(func() {
+	for _, env := range []string{"XDG_CACHE_HOME", "LocalAppData"} {
+		GinkgoT().Setenv(env, GinkgoT().TempDir())
+	}
+})
+
+var _ = Describe("The command package and the cooldown file", func() {
+	It("never imports the provider health adapter", func() {
+		files, err := filepath.Glob("*.go")
+		if err != nil {
+			panic(err)
+		}
+		var imports []string
+		for _, name := range files {
+			f, perr := parser.ParseFile(token.NewFileSet(), name, nil, parser.ImportsOnly)
+			if perr != nil {
+				panic(perr)
+			}
+			for _, imp := range f.Imports {
+				imports = append(imports, strings.Trim(imp.Path.Value, `"`))
+			}
+		}
+		Expect(imports).NotTo(ContainElement(ContainSubstring("providerhealth")))
+	})
+})

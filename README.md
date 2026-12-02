@@ -836,6 +836,7 @@ storage, providers and tools, so the rest of the code does not depend on a parti
 | `internal/tool` | The tool port, the built-in tools and the permission and loop policy |
 | `internal/agent` | Agent profile files: strict parsing and filesystem loading |
 | `internal/skill` | Skill directories: strict parsing and loading on `os.OpenRoot`, with diagnostics |
+| `internal/providerhealth` | The provider cooldown file: a locked, size-capped hint shared by runs, never part of the log |
 | `internal/swarm` | Manifests, packet admission, gates, receipts |
 | `internal/metadata` | Writes acceptance receipts into the external metadata root |
 | `internal/oauth` | Token handling for provider authentication |
