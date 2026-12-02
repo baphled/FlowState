@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -353,20 +354,24 @@ func (f *failoverStreamer) Stream(ctx context.Context, req *provider.ChatRequest
 // run serves the request from the starting candidate and hops down the chain
 // while the failure allows it.
 func (f *failoverStreamer) run(ctx context.Context, st *failoverState, req *provider.ChatRequest, out chan<- provider.StreamEvent) {
-	idx := f.startIndex(ctx, st)
+	cands := f.candidatesFor(req)
+	idx := f.startIndex(ctx, st, cands)
 	for {
-		a, attempts := f.serve(ctx, st, idx, req)
+		a, attempts := f.serve(ctx, st, cands, idx, req)
 		if a.err == nil {
-			f.forward(ctx, st, idx, a, out)
+			f.forward(ctx, st, cands[idx], idx, a, out)
+			return
+		}
+		if ctx.Err() != nil { // a cancelled run delivers no error: the loop ends it session_cancelled, not provider_error
 			return
 		}
 		class := ClassOf(a.err)
-		next := f.choose(st, idx+1)
-		if !hops(class) || next < 0 || ctx.Err() != nil {
+		next := f.choose(st, cands, idx+1)
+		if !hops(class) || next < 0 {
 			emit(ctx, out, a.first)
 			return
 		}
-		sw := FailoverSwitch{From: candidateKey(f.chain.Candidates[idx]), To: candidateKey(f.chain.Candidates[next]),
+		sw := FailoverSwitch{From: candidateKey(cands[idx]), To: candidateKey(cands[next]),
 			Reason: string(class), Attempt: attempts}
 		if fail := failureOf(a.err); fail != nil && fail.Status > 0 {
 			sw.Code = strconv.Itoa(fail.Status)
@@ -389,8 +394,9 @@ func retries(c provider.Class) bool {
 
 // serve requests one candidate until an event arrives or the failure is final
 // for it, and returns the requests made.
-func (f *failoverStreamer) serve(ctx context.Context, st *failoverState, idx int, req *provider.ChatRequest) (failoverAttempt, int) {
-	cand := f.chain.Candidates[idx]
+func (f *failoverStreamer) serve(ctx context.Context, st *failoverState, cands []FailoverCandidate, idx int,
+	req *provider.ChatRequest) (failoverAttempt, int) {
+	cand := cands[idx]
 	s, ok := f.streamerFor(idx)
 	if !ok {
 		err := provider.NewFailure(provider.ClassTransport, 0, fmt.Errorf("provider %s is unavailable", cand.Provider))
@@ -517,7 +523,8 @@ func orDuration(d, fallback time.Duration) time.Duration {
 
 // forward sends a live stream on. The candidate becomes sticky; a stream that
 // ends without an error clears its cooldowns.
-func (f *failoverStreamer) forward(ctx context.Context, st *failoverState, idx int, a failoverAttempt, out chan<- provider.StreamEvent) {
+func (f *failoverStreamer) forward(ctx context.Context, st *failoverState, c FailoverCandidate, idx int, a failoverAttempt,
+	out chan<- provider.StreamEvent) {
 	if a.closed {
 		return
 	}
@@ -525,7 +532,7 @@ func (f *failoverStreamer) forward(ctx context.Context, st *failoverState, idx i
 	if !emit(ctx, out, a.first) {
 		return
 	}
-	c, failed := f.chain.Candidates[idx], false
+	failed := false
 	for ev := range a.rest {
 		if ev.Err != nil && !failed && expiry(f.cooling(st, f.deps.Now()), c, f.deps.Now()).IsZero() {
 			f.mark(st, c, ev.Err) // a late typed failure cools the candidate once, unless already cooling
@@ -584,6 +591,35 @@ func (f *failoverStreamer) requestFor(idx int, req *provider.ChatRequest) *provi
 	return &r
 }
 
+// candidatesFor is the chain as one request sees it: candidate 0 on the request's
+// model, which is the child's profile model for a delegated child (the decorator is
+// shared and never mutated, FO3b), so its cooldown key is tableKey(provider, request
+// model) while its provider-wide key stays tableKey(provider, "*"). The fallbacks keep
+// their own models. A request without a model keeps the chain's head.
+func (f *failoverStreamer) candidatesFor(req *provider.ChatRequest) []FailoverCandidate {
+	cands := slices.Clone(f.chain.Candidates)
+	if req.Model != "" {
+		cands[0].Model = req.Model
+	}
+	return cands
+}
+
+// checkChildFailover re-checks the window rule (D12) at child start for the model a
+// child's profile replaces candidate 0 with: the head's window is then the replaced
+// model's, and a fallback below it is config_invalid for this child. A streamer that
+// is not the decorator, a pinned run and a one-candidate chain have nothing to check.
+func checkChildFailover(s Streamer, model string, profileWindow int, compaction CompactionConfig) error {
+	f, ok := s.(*failoverStreamer)
+	if !ok || f.chain.Pinned || len(f.chain.Candidates) < 2 {
+		return nil
+	}
+	cands := f.candidatesFor(&provider.ChatRequest{Model: model})
+	if err := checkFailoverWindows(FailoverRequest{Compaction: compaction, ProfileWindow: profileWindow}, cands); err != nil {
+		return fmt.Errorf("child model %s: %w", model, err)
+	}
+	return nil
+}
+
 // cooling is every unexpired cooldown: the store's and this run's.
 func (f *failoverStreamer) cooling(st *failoverState, now time.Time) map[string]time.Time {
 	out := f.deps.Store.Read(now)
@@ -616,25 +652,25 @@ func expiry(cool map[string]time.Time, c FailoverCandidate, now time.Time) time.
 // log last recorded queues a switch from it, "cooling" when the head is cooling
 // and "resume" otherwise. Later requests keep the sticky candidate unless it
 // cools; the move off it is queued as a "cooling" switch.
-func (f *failoverStreamer) startIndex(ctx context.Context, st *failoverState) int {
+func (f *failoverStreamer) startIndex(ctx context.Context, st *failoverState, cands []FailoverCandidate) int {
 	now := f.deps.Now()
 	first, sticky, cool := st.begin(), st.stickyIndex(), f.cooling(st, now)
-	if !first && expiry(cool, f.chain.Candidates[sticky], now).IsZero() {
+	if !first && expiry(cool, cands[sticky], now).IsZero() {
 		return sticky
 	}
-	chosen := f.choose(st, 0)
+	chosen := f.choose(st, cands, 0)
 	if chosen < 0 || ctx.Err() != nil {
 		return sticky
 	}
-	from, reason := candidateKey(f.chain.Candidates[sticky]), "cooling"
+	from, reason := candidateKey(cands[sticky]), "cooling"
 	if first {
-		from = st.lastServing(candidateKey(f.chain.Candidates[0]))
-		if expiry(cool, f.chain.Candidates[0], now).IsZero() {
+		from = st.lastServing(candidateKey(cands[0]))
+		if expiry(cool, cands[0], now).IsZero() {
 			reason = "resume"
 		}
 	}
 	st.setSticky(chosen)
-	if to := candidateKey(f.chain.Candidates[chosen]); to != from {
+	if to := candidateKey(cands[chosen]); to != from {
 		st.push(FailoverSwitch{From: from, To: to, Reason: reason})
 	}
 	return chosen
@@ -642,15 +678,15 @@ func (f *failoverStreamer) startIndex(ctx context.Context, st *failoverState) in
 
 // choose is the first resolvable non-cooling candidate from index from, else
 // the one with the earliest expiry (a hint, never a gate); -1 if none resolves.
-func (f *failoverStreamer) choose(st *failoverState, from int) int {
+func (f *failoverStreamer) choose(st *failoverState, cands []FailoverCandidate, from int) int {
 	now := f.deps.Now()
 	cool := f.cooling(st, now)
 	chosen, earliest := -1, time.Time{}
-	for i := from; i < len(f.chain.Candidates); i++ {
+	for i := from; i < len(cands); i++ {
 		if _, ok := f.streamerFor(i); !ok {
 			continue
 		}
-		until := expiry(cool, f.chain.Candidates[i], now)
+		until := expiry(cool, cands[i], now)
 		if until.IsZero() {
 			return i
 		}

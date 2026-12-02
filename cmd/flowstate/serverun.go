@@ -97,6 +97,10 @@ func serveRunTurn(ctx context.Context, st *app.Store, sess *app.Session, lease a
 	if !ok {
 		return nil, providerFailure(fmt.Errorf("provider %s does not support streaming turns", sess.Provider))
 	}
+	s, ferr := decorateFailover(s, surfaceServe, app.FailoverCandidate{Provider: sess.Provider, Model: sess.ModelID}, runFl)
+	if ferr != nil { // D9 is judged for this request: its max_turns decides whether it has a tool surface
+		return nil, ferr
+	}
 	res, terr := hk.Around(ctx, func() (*app.TurnResult, error) { return runTurnOrLoop(ctx, st, sess, s, runFl, lease, hk) })
 	if terr == nil && res != nil && res.BudgetExceeded {
 		return nil, fmt.Errorf("%w: budget of %d exceeded after %d tokens; session paused",

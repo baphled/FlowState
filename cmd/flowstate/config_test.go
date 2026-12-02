@@ -631,37 +631,51 @@ var _ = Describe("The failover surface check", func() {
 			Expect(checkFailover(fl, surface)).To(MatchError(ContainSubstring("failover_retries is set but failover is not yet wired on " + surface)))
 		},
 		Entry("replay", surfaceReplay),
-		Entry("serve", surfaceServe),
-		Entry("swarm", surfaceSwarm),
 		Entry("skills", surfaceSkills),
 		Entry("store info", surfaceStore),
 	)
 
-	DescribeTable("accepts each tuning key on the session surface",
-		func(set func(*cliConfig)) {
+	DescribeTable("accepts each tuning key on the session, serve and swarm surfaces",
+		func(surface string, set func(*cliConfig)) {
 			set(&fl.config)
-			Expect(checkFailover(fl, surfaceSession)).To(Succeed())
+			Expect(checkFailover(fl, surface)).To(Succeed())
 		},
-		Entry("failover_retries", func(c *cliConfig) { c.FailoverRetries = new(int) }),
-		Entry("failover_base_delay_ms", func(c *cliConfig) { c.FailoverBaseDelayMS = intPtr(5) }),
-		Entry("failover_max_delay_ms", func(c *cliConfig) { c.FailoverMaxDelayMS = intPtr(5000) }),
-		Entry("failover_cooldown_seconds", func(c *cliConfig) { c.FailoverCooldownSeconds = intPtr(5) }),
-		Entry("failover_quota_cooldown_minutes", func(c *cliConfig) { c.FailoverQuotaCooldownMinutes = intPtr(5) }),
+		Entry("session failover_retries", surfaceSession, func(c *cliConfig) { c.FailoverRetries = new(int) }),
+		Entry("session failover_base_delay_ms", surfaceSession, func(c *cliConfig) { c.FailoverBaseDelayMS = intPtr(5) }),
+		Entry("session failover_max_delay_ms", surfaceSession, func(c *cliConfig) { c.FailoverMaxDelayMS = intPtr(5000) }),
+		Entry("session failover_cooldown_seconds", surfaceSession, func(c *cliConfig) { c.FailoverCooldownSeconds = intPtr(5) }),
+		Entry("session failover_quota_cooldown_minutes", surfaceSession, func(c *cliConfig) { c.FailoverQuotaCooldownMinutes = intPtr(5) }),
+		Entry("serve failover_retries", surfaceServe, func(c *cliConfig) { c.FailoverRetries = new(int) }),
+		Entry("serve failover_base_delay_ms", surfaceServe, func(c *cliConfig) { c.FailoverBaseDelayMS = intPtr(5) }),
+		Entry("serve failover_max_delay_ms", surfaceServe, func(c *cliConfig) { c.FailoverMaxDelayMS = intPtr(5000) }),
+		Entry("serve failover_cooldown_seconds", surfaceServe, func(c *cliConfig) { c.FailoverCooldownSeconds = intPtr(5) }),
+		Entry("serve failover_quota_cooldown_minutes", surfaceServe, func(c *cliConfig) { c.FailoverQuotaCooldownMinutes = intPtr(5) }),
+		Entry("swarm failover_retries", surfaceSwarm, func(c *cliConfig) { c.FailoverRetries = new(int) }),
+		Entry("swarm failover_base_delay_ms", surfaceSwarm, func(c *cliConfig) { c.FailoverBaseDelayMS = intPtr(5) }),
+		Entry("swarm failover_max_delay_ms", surfaceSwarm, func(c *cliConfig) { c.FailoverMaxDelayMS = intPtr(5000) }),
+		Entry("swarm failover_cooldown_seconds", surfaceSwarm, func(c *cliConfig) { c.FailoverCooldownSeconds = intPtr(5) }),
+		Entry("swarm failover_quota_cooldown_minutes", surfaceSwarm, func(c *cliConfig) { c.FailoverQuotaCooldownMinutes = intPtr(5) }),
 	)
 
-	DescribeTable("refuses every tuning key on serve and swarm",
+	DescribeTable("accepts the state path on the session, serve and swarm surfaces",
 		func(surface string) {
-			fl.config.FailoverCooldownSeconds = intPtr(5)
-			Expect(checkFailover(fl, surface)).To(MatchError(ContainSubstring("failover_cooldown_seconds is set but failover is not yet wired on " + surface)))
+			fl.config.FailoverStatePath = filepath.Join(GinkgoT().TempDir(), "health.json")
+			Expect(checkFailover(fl, surface)).To(Succeed())
 		},
+		Entry("session", surfaceSession),
 		Entry("serve", surfaceServe),
 		Entry("swarm", surfaceSwarm),
 	)
 
-	It("accepts the state path on the session surface", func() {
-		fl.config.FailoverStatePath = filepath.Join(GinkgoT().TempDir(), "health.json")
-		Expect(checkFailover(fl, surfaceSession)).To(Succeed())
-	})
+	DescribeTable("refuses a non-empty chain on session, serve and swarm, naming it",
+		func(surface string) {
+			fl.config.FailoverChain = []string{"z.ai/glm-5.2"}
+			Expect(checkFailover(fl, surface)).To(MatchError(ContainSubstring("failover_chain is set but failover is not yet wired on " + surface)))
+		},
+		Entry("session", surfaceSession),
+		Entry("serve", surfaceServe),
+		Entry("swarm", surfaceSwarm),
+	)
 
 	DescribeTable("refuses the state path on every other surface, naming it",
 		func(surface string) {
@@ -669,8 +683,6 @@ var _ = Describe("The failover surface check", func() {
 			Expect(checkFailover(fl, surface)).To(MatchError(ContainSubstring("failover_state_path is set but failover is not yet wired on " + surface)))
 		},
 		Entry("replay", surfaceReplay),
-		Entry("serve", surfaceServe),
-		Entry("swarm", surfaceSwarm),
 		Entry("skills", surfaceSkills),
 		Entry("store info", surfaceStore),
 	)

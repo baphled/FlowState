@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -99,6 +100,7 @@ type failoverRig struct {
 	sleeps     []time.Duration
 	log        []string
 	sleepErr   error
+	onSleep    func() // runs inside the injected sleep, before it returns sleepErr
 	now        time.Time
 	rand       float64
 	identity   FailoverCandidate
@@ -161,6 +163,9 @@ func (r *failoverRig) build() {
 		Sleep: func(_ context.Context, d time.Duration) error {
 			r.log = append(r.log, "sleep")
 			r.sleeps = append(r.sleeps, d)
+			if r.onSleep != nil {
+				r.onSleep()
+			}
 			return r.sleepErr
 		},
 	})
@@ -1389,5 +1394,346 @@ var _ = Describe("sleepContext", func() {
 		done := make(chan error, 1)
 		go func() { done <- sleepContext(ctx, time.Hour) }()
 		Eventually(done).WithTimeout(5 * time.Second).WithPolling(10 * time.Millisecond).Should(Receive(MatchError(context.Canceled)))
+	})
+})
+
+// childModelFake serves by the request's model: a model in fail gets the scripted failure on every request, any
+// other model streams OK. It records the models it was asked for, and is safe for parallel children.
+type childModelFake struct {
+	mu     sync.Mutex
+	fail   map[string][]provider.StreamEvent
+	models []string
+}
+
+func (f *childModelFake) Name() string     { return "z.ai" }
+func (f *childModelFake) Models() []string { return nil }
+func (f *childModelFake) Chat(context.Context, *provider.ChatRequest) (*provider.ChatResponse, error) {
+	return &provider.ChatResponse{}, nil
+}
+
+func (f *childModelFake) Stream(_ context.Context, req *provider.ChatRequest) <-chan provider.StreamEvent {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.models = append(f.models, req.Model)
+	script, failing := f.fail[req.Model]
+	if !failing {
+		script = serveOK()
+	}
+	out := make(chan provider.StreamEvent, len(script))
+	for _, e := range script {
+		out <- e
+	}
+	close(out)
+	return out
+}
+
+func (f *childModelFake) asked(model string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	n := 0
+	for _, m := range f.models {
+		if m == model {
+			n++
+		}
+	}
+	return n
+}
+
+// siblings is one shared decorator over a head that fails by model, a fallback, and the memory store the
+// children share. Each child runs on a state of its own, as RunExecLoop gives it.
+type siblings struct {
+	tail     *failoverFake
+	byModel  *childModelFake
+	store    *memoryCooldownStore
+	streamer Streamer
+}
+
+func newSiblings(fail map[string][]provider.StreamEvent) *siblings {
+	s := &siblings{
+		byModel: &childModelFake{fail: fail},
+		tail:    &failoverFake{name: "anthropic", scripts: okScripts()},
+		store:   &memoryCooldownStore{expires: map[string]time.Time{}},
+	}
+	zero := 0
+	streamer, err := NewFailoverStreamer(s.byModel, FailoverRequest{
+		Identity: FailoverCandidate{Provider: "z.ai", Model: "glm-5.3"},
+		Keys:     FailoverKeys{Chain: []string{chainFallback}, Retries: &zero},
+		Resolve:  func(string) (provider.Provider, error) { return s.tail, nil },
+	}, FailoverDeps{
+		Now:   func() time.Time { return time.Unix(1_000_000, 0) },
+		Sleep: func(context.Context, time.Duration) error { return nil },
+		Rand:  func() float64 { return 0.5 },
+		Store: s.store,
+	})
+	check(err)
+	s.streamer = streamer
+	return s
+}
+
+// request is one child's provider request on its own state.
+func (s *siblings) request(state *failoverState, model string) {
+	ctx := context.WithValue(context.Background(), failoverStateKey{}, state)
+	for range s.streamer.Stream(ctx, &provider.ChatRequest{Model: model}) { //nolint:revive // the stream is read to its end
+	}
+}
+
+// race runs one request per model in parallel, each on its own state, and returns when both are done.
+func (s *siblings) race(models ...string) {
+	var wg sync.WaitGroup
+	for _, m := range models {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			s.request(&failoverState{}, m)
+		}()
+	}
+	wg.Wait()
+}
+
+var _ = Describe("The failover cooldown key of a child", func() {
+	It("cools candidate 0 under the request's model", func() {
+		s := newSiblings(map[string][]provider.StreamEvent{"m1": failFirst(provider.ClassRateLimit, 429)})
+		s.race("m1", "m2")
+		Expect(s.store.Read(time.Unix(1_000_000, 0))).To(HaveKey("z.ai/m1"))
+	})
+
+	It("does not cool the chain's own head model for a child's request", func() {
+		s := newSiblings(map[string][]provider.StreamEvent{"m1": failFirst(provider.ClassRateLimit, 429)})
+		s.race("m1", "m2")
+		Expect(s.store.Read(time.Unix(1_000_000, 0))).NotTo(HaveKey("z.ai/glm-5.3"))
+	})
+
+	It("leaves a sibling on another model of the same provider unparked", func() {
+		s := newSiblings(map[string][]provider.StreamEvent{"m1": failFirst(provider.ClassRateLimit, 429)})
+		s.race("m1", "m2")
+		s.request(&failoverState{}, "m2")
+		Expect(s.byModel.asked("m2")).To(Equal(2))
+	})
+
+	It("parks a sibling on the same model, as the key is the request's", func() {
+		s := newSiblings(map[string][]provider.StreamEvent{"m1": failFirst(provider.ClassRateLimit, 429)})
+		s.race("m1")
+		s.request(&failoverState{}, "m1")
+		Expect(s.byModel.asked("m1")).To(Equal(1))
+	})
+
+	It("shares a persistent quota across the provider's models", func() {
+		s := newSiblings(map[string][]provider.StreamEvent{"m1": failFirst(provider.ClassQuota, 429)})
+		s.request(&failoverState{}, "m1") // in order: a success of m2 beside it would clear the provider-wide mark
+		s.request(&failoverState{}, "m2")
+		Expect(s.byModel.asked("m2")).To(BeZero())
+	})
+
+	It("keeps the fallback's own model on a child's switch", func() {
+		s := newSiblings(map[string][]provider.StreamEvent{"m1": failFirst(provider.ClassRateLimit, 429)})
+		s.race("m1")
+		Expect(s.tail.reqs[0].Model).To(Equal("claude-sonnet-5-5"))
+	})
+
+	It("keeps a sibling's state out of another child's switch queue", func() {
+		s := newSiblings(map[string][]provider.StreamEvent{"m1": failFirst(provider.ClassRateLimit, 429)})
+		other := &failoverState{}
+		s.request(&failoverState{}, "m1")
+		s.request(other, "m2")
+		Expect(other.switches).To(BeEmpty())
+	})
+})
+
+var _ = Describe("A cancel during retry backoff", func() {
+	// cancelling is a rig whose injected sleep cancels the run's context, as the production sleep's context ending does.
+	cancelling := func() (*failoverRig, context.Context) {
+		r := newFailoverRig(rateLimited(), okScripts(), chainFallback)
+		ctx, cancel := context.WithCancel(context.Background())
+		r.onSleep, r.sleepErr = cancel, context.Canceled
+		return r, ctx
+	}
+
+	Describe("on a loop run", func() {
+		run := func() (*failoverRig, ExecLoopConfig, error) {
+			r, ctx := cancelling()
+			cfg := r.loop()
+			_, err := RunExecLoop(ctx, cfg)
+			return r, cfg, finishExecLoopState(ctx, cfg.Store, cfg.Session, err)
+		}
+
+		It("ends session_cancelled", func() {
+			_, _, err := run()
+			Expect(err).To(MatchError(ErrSessionCancelled))
+		})
+
+		It("is not a provider error", func() {
+			_, _, err := run()
+			Expect(errors.Is(err, ErrProvider)).To(BeFalse())
+		})
+
+		It("records no provider.error", func() {
+			_, cfg, _ := run()
+			Expect(eventTypes(cfg.Store, cfg.Session.ID)).NotTo(ContainElement(TypeProviderError))
+		})
+
+		It("marks the session cancelled", func() {
+			_, cfg, _ := run()
+			Expect(must(cfg.Store.GetSession(context.Background(), cfg.Session.ID)).Status).To(Equal("cancelled"))
+		})
+
+		It("clears no cooldown", func() {
+			r, _, _ := run()
+			Expect(r.store.Read(r.now)).To(HaveKey(loopIdentity))
+		})
+
+		It("makes no request to the fallback", func() {
+			r, _, _ := run()
+			Expect(r.tail.calls()).To(BeZero())
+		})
+	})
+
+	Describe("on a text-only run", func() {
+		run := func() (*failoverRig, failoverTurnRun) {
+			r, ctx := cancelling()
+			r.identity = FailoverCandidate{Provider: "scripted", Model: "scripted-model"}
+			r.build()
+			return r, turnOn(ctx, r.streamer)
+		}
+
+		It("ends session_cancelled", func() {
+			_, t := run()
+			Expect(t.err).To(MatchError(ErrSessionCancelled))
+		})
+
+		It("is not a provider error", func() {
+			_, t := run()
+			Expect(errors.Is(t.err, ErrProvider)).To(BeFalse())
+		})
+
+		It("clears no cooldown", func() {
+			r, _ := run()
+			Expect(r.store.Read(r.now)).To(HaveKey(loopIdentity))
+		})
+	})
+
+	Describe("on a delegated child", func() {
+		run := func() (*failoverRig, DelegateResult) {
+			f := newDelegateFixture()
+			r, ctx := cancelling()
+			r.identity = FailoverCandidate{Provider: "scripted", Model: "parent-model"}
+			r.build()
+			req := f.request()
+			req.Streamer = r.streamer
+			res, err := RunDelegatedChild(ctx, req)
+			check(err)
+			return r, res
+		}
+
+		It("ends the child cancelled", func() {
+			_, res := run()
+			Expect(res.Status).To(Equal(DelegateStatusCancelled))
+		})
+
+		It("clears no cooldown", func() {
+			r, _ := run()
+			Expect(r.store.Read(r.now)).To(HaveKey("scripted/parent-model"))
+		})
+	})
+})
+
+var _ = Describe("A child whose profile replaces the model", func() {
+	// childChain is a decorator whose head glm-5-turbo has a 200000 window and whose fallback glm-4.7 has 204800.
+	childChain := func(compaction CompactionConfig) (*delegateFixture, DelegateRequest) {
+		f := newDelegateFixture(finishText("child done"))
+		zai := &failoverFake{name: "z.ai", scripts: okScripts()}
+		streamer, err := NewFailoverStreamer(zai, FailoverRequest{
+			Identity: FailoverCandidate{Provider: "z.ai", Model: "glm-5-turbo"},
+			Keys:     FailoverKeys{Chain: []string{"z.ai/glm-4.7"}},
+			Resolve:  func(string) (provider.Provider, error) { return zai, nil },
+		}, FailoverDeps{Store: &memoryCooldownStore{expires: map[string]time.Time{}}})
+		check(err)
+		req := f.request()
+		req.Streamer, req.Compaction = streamer, compaction
+		return f, req
+	}
+
+	It("is refused config_invalid at child start when its window exceeds a fallback's", func() {
+		_, req := childChain(CompactionConfig{})
+		req.Profile.Model = "glm-5.2"
+		_, err := RunDelegatedChild(context.Background(), req)
+		Expect(errors.Is(err, ErrConfigInvalid)).To(BeTrue(), "got %v", err)
+	})
+
+	It("creates no child session when refused", func() {
+		f, req := childChain(CompactionConfig{})
+		req.Profile.Model = "glm-5.2"
+		_, _ = RunDelegatedChild(context.Background(), req)
+		Expect(must(f.st.ListSessions(context.Background(), ""))).To(HaveLen(1))
+	})
+
+	It("starts when the replaced model's window is not above the fallback's", func() {
+		_, req := childChain(CompactionConfig{})
+		req.Profile.Model = "glm-4.7"
+		Expect(must(RunDelegatedChild(context.Background(), req)).Status).To(Equal(DelegateStatusCompleted))
+	})
+
+	It("starts when a configured window makes the comparison vacuous", func() {
+		_, req := childChain(CompactionConfig{ContextWindow: intp(1000)})
+		req.Profile.Model = "glm-5.2"
+		Expect(must(RunDelegatedChild(context.Background(), req)).Status).To(Equal(DelegateStatusCompleted))
+	})
+})
+
+var _ = Describe("The budget of a request that retries", func() {
+	// pooled runs the loop on a pool of 2 units with one unit a request, over a head that fails twice then serves.
+	pooled := func() *BudgetPool {
+		r := newFailoverRig([][]provider.StreamEvent{failFirst(provider.ClassRateLimit, 429), failFirst(provider.ClassRateLimit, 429), serveOK()}, nil)
+		cfg := r.loop()
+		cfg.Pool, cfg.TurnBudget = NewBudgetPool(2), 1
+		mustRunLoop(cfg)
+		return cfg.Pool
+	}
+
+	It("reserves one unit for the request, not one per retry", func() {
+		Expect(pooled().Remaining()).To(Equal(int64(1)))
+	})
+})
+
+// flipCancelCtx reports Canceled once late is set, though its Done channel stays open: the run was cancelled after
+// the decorator had read the failed attempt's first event and before it looked at the context.
+type flipCancelCtx struct {
+	context.Context
+	late *atomic.Bool
+}
+
+func (c flipCancelCtx) Err() error {
+	if c.late.Load() {
+		return context.Canceled
+	}
+	return c.Context.Err()
+}
+
+// cancelOnFailure fails the request with a 429 and cancels the run at the same moment.
+type cancelOnFailure struct{ late *atomic.Bool }
+
+func (cancelOnFailure) Name() string     { return "z.ai" }
+func (cancelOnFailure) Models() []string { return nil }
+func (cancelOnFailure) Chat(context.Context, *provider.ChatRequest) (*provider.ChatResponse, error) {
+	return &provider.ChatResponse{}, nil
+}
+
+func (c cancelOnFailure) Stream(context.Context, *provider.ChatRequest) <-chan provider.StreamEvent {
+	c.late.Store(true)
+	return streamOf(failFirst(provider.ClassRateLimit, 429)...)
+}
+
+var _ = Describe("A run cancelled as its request fails", func() {
+	It("delivers no provider error, so the loop ends it session_cancelled", func() {
+		late := &atomic.Bool{}
+		zero := 0
+		s, err := NewFailoverStreamer(cancelOnFailure{late: late}, FailoverRequest{
+			Identity: FailoverCandidate{Provider: "z.ai", Model: "glm-5.3"}, Keys: FailoverKeys{Retries: &zero},
+		}, FailoverDeps{Store: &memoryCooldownStore{expires: map[string]time.Time{}}})
+		check(err)
+		var got []provider.StreamEvent
+		for ev := range s.Stream(flipCancelCtx{Context: context.Background(), late: late}, &provider.ChatRequest{Model: "glm-5.3"}) {
+			got = append(got, ev)
+		}
+		Expect(got).To(BeEmpty())
 	})
 })
