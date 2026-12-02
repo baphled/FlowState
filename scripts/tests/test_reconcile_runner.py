@@ -1,10 +1,14 @@
 """Owning tests for scripts/reconcile_runner.py: the trusted runner's gate through `execute()`, the publisher and a scan."""
+import gc
+
 import contextlib
 import hashlib
 import io
 import itertools
 import json
 import os
+import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -139,6 +143,63 @@ except Exception as error:
 print(json.dumps(github.statuses))
 '''
 
+CONTEXT, TIPPED = "flowstate/merge-admission", SUCCESS + " (tip " + TIP + ")"
+GH_STUB = '''#!%s
+# The merge script's `gh`: every call is logged as one JSON argv line, then answered from GH_STUB_* (a PR view,
+# an api path ending in /status, one holding /branches/ or another commit path). A call holding GH_STUB_FAIL fails,
+# one holding GH_STUB_EMPTY prints nothing and one holding GH_STUB_SLEEP answers after a second, so a spec can
+# interrupt the script meanwhile; SIGINT is ignored, as a foreground call that survives Ctrl-C would.
+import json, os, signal, subprocess, sys, time
+signal.signal(signal.SIGINT, signal.SIG_IGN)
+argv = sys.argv[1:]
+with open(os.environ["GH_STUB_LOG"], "a") as log:
+    log.write(json.dumps(argv) + "\\n")
+joined = " ".join(argv)
+if os.environ.get("GH_STUB_SLEEP") and os.environ["GH_STUB_SLEEP"] in joined:
+    time.sleep(1)
+if os.environ.get("GH_STUB_FAIL") and os.environ["GH_STUB_FAIL"] in joined:
+    sys.exit("gh: stub refusal")
+if os.environ.get("GH_STUB_EMPTY") and os.environ["GH_STUB_EMPTY"] in joined:
+    sys.exit(0)
+if argv[:2] == ["pr", "merge"]:
+    sys.exit(int(os.environ.get("GH_STUB_MERGE_EXIT", "0")))
+if argv[0] == "pr":
+    answer = os.environ["GH_STUB_PR"]
+elif argv[1].endswith("/status"):
+    answer = os.environ["GH_STUB_STATUS"]
+elif "/branches/" in argv[1]:
+    answer = os.environ["GH_STUB_BRANCH"]
+else:
+    answer = os.environ["GH_STUB_COMMIT"]
+if "--jq" in argv:
+    answer = subprocess.run(["jq", "-r", argv[argv.index("--jq") + 1]], input=answer, capture_output=True, text=True, check=True).stdout
+sys.stdout.write(answer)
+'''
+BASH_STUB = '''#!%s
+# The `bash` make runs the merge script with: its argv is logged as one JSON line, then the real bash runs it.
+import json, os, sys
+with open(os.environ["BASH_STUB_LOG"], "a") as log:
+    log.write(json.dumps(sys.argv[1:]) + "\\n")
+REAL = %r
+os.execv(REAL, [REAL] + sys.argv[1:])
+'''
+GREP_STUB = '''#!%s
+# The merge script's `grep`: SIGINT is ignored, as a foreground check that survives Ctrl-C would; a call holding GREP_STUB_SLEEP is logged to GREP_STUB_LOG and answered a second later by the real grep.
+import os, signal, sys, time
+signal.signal(signal.SIGINT, signal.SIG_IGN)
+if os.environ.get("GREP_STUB_SLEEP") and os.environ["GREP_STUB_SLEEP"] in " ".join(sys.argv):
+    with open(os.environ["GREP_STUB_LOG"], "a") as log:
+        log.write(" ".join(sys.argv) + "\\n")
+    time.sleep(1)
+REAL = %r
+os.execv(REAL, [REAL] + sys.argv[1:])
+'''
+
+
+def admission_status(*rows, context=CONTEXT):
+    """A combined commit status document: `rows` newest first, each a `(state, description)` of the context."""
+    return {"state": rows[0][0], "statuses": [{"context": context, "state": state, "description": description} for state, description in rows]}
+
 
 class Api(FakeGitHub):
     """The runner's GitHub reader over one repository. `prs` maps a number to its PR, `message` is the head commit's
@@ -216,6 +277,7 @@ class GateTest(unittest.TestCase):
         """One `run_candidate` of PR 225 over the real publisher and the adapter; returns the statuses posted."""
         issuer, self.posted = issuing(protection())
         publisher = CandidatePublisher(ChangedStatusPublisher(issuer, published or PublishedRecords(), api), api.prs[225]["head"]["sha"])
+        gc.collect()  # finalizers from earlier suites must not land inside the captured stderr
         self.errors = io.StringIO()
         with mock.patch("sys.stderr", self.errors):
             self.admitted = run_candidate(225, api, publisher, self.settings_for(reader), lambda: 150, reconcile_runner.gate(self.install, self.cache))
@@ -285,7 +347,13 @@ class GateTest(unittest.TestCase):
                  "truncated tree": Api(truncated=[TREES[TIP]])}
         for name, api in cases.items():
             with self.subTest(name=name):
-                self.assertEqual(self.refused(self.cycle(api, self.reader())), ("failure", False))
+                api.hold = api.faults[0][1] if api.faults else None  # request drops the fault when it raises
+                try:
+                    self.assertEqual(self.refused(self.cycle(api, self.reader())), ("failure", False))
+                finally:
+                    held = getattr(api, "hold", None) or next((f for _, f in api.faults), None)
+                    if isinstance(held, HTTPError):
+                        held.close()
 
     def test_an_api_outage_on_one_candidate_publishes_failure_and_the_same_scan_still_evaluates_the_next_pr(self):
         for name, error in {"5xx": HTTPError("https://api.github.com", 503, "unavailable", None, io.BytesIO()),
@@ -293,8 +361,13 @@ class GateTest(unittest.TestCase):
             with self.subTest(name=name):
                 issuer, posted = issuing(protection())
                 api = Api(prs={225: pr(), 226: pr(number=226, body="")}, faults=[("/compare/", error)])
-                self.assertEqual(self.scan(api, issuer, posted, **fresh()), (False, ["pending", "failure", "pending"], WAITING))
-                self.assertEqual((api.faults, posted[1]), ([], ("failure", "reconcile refused: ReconcileError")))  # the adapter met the outage
+                api.hold = error  # Api.request drops the fault when it raises; keep a handle to close
+                try:
+                    self.assertEqual(self.scan(api, issuer, posted, **fresh()), (False, ["pending", "failure", "pending"], WAITING))
+                    self.assertEqual((api.faults, posted[1]), ([], ("failure", "reconcile refused: ReconcileError")))  # the adapter met the outage
+                finally:
+                    if isinstance(error, HTTPError):
+                        error.close()
 
     def test_an_adapter_exception_after_the_marker_leaves_failure_or_pending_and_an_interrupt_escapes_after_failure(self):
         cases = {KeyError(TOKEN): (["pending", "failure"], "reconcile refused: KeyError"),
@@ -375,6 +448,192 @@ class GateTest(unittest.TestCase):
         with mock.patch("scripts.admission_publish.read_spent", return_value=(STATUS_BUDGET, False)):
             admitted = run_candidate(225, api, publisher, self.settings_for(self.reader()), lambda: 150, reconcile_runner.gate(self.install, self.cache))
         self.assertEqual((admitted, posted, f"/compare/{TIP}...{HEAD}" in api.paths, self.cached()["outcome"]), (False, [("failure", EXHAUSTED)], True, "current"))
+
+
+class MergeScriptTest(unittest.TestCase):
+    """`scripts/merge_pr.sh` in a subprocess over the stub `gh` first on `PATH`: the tip the admission success records
+    must equal a fresh resolution of the base branch, or no merge runs."""
+
+    def setUp(self):
+        self.root = self.enterContext(tempfile.TemporaryDirectory())
+        self.bin, self.tmp, self.cwd = [Path(self.root, name) for name in ("bin", "tmp", "cwd")]
+        for path in (self.bin, self.tmp, self.cwd):
+            path.mkdir()
+        self.log = Path(self.root, "gh.log")
+        self.trailer = "Project-Metadata: dropbox:/FlowState/Metadata/attempts/wiring22-01/commit.json"
+        stub = self.bin / "gh"
+        stub.write_text(GH_STUB % sys.executable)
+        stub.chmod(0o755)
+
+    def environment(self, status=None, branch=None, head=HEAD, title="feat: wire the merge script", base="next", **faults):
+        """The script's environment: the stub first on `PATH`, `GH_REPO` set, `TMPDIR` the empty directory the cleanup
+        spec reads back, the PR targeting `base` at `head` with `title`, the admission status `status` (a success
+        naming TIP), the branch document `branch` (TIP) and `faults` as further stub variables."""
+        return {"PATH": f"{self.bin}:{os.environ['PATH']}", "GH_REPO": "example/flow", "TMPDIR": str(self.tmp), "GH_STUB_LOG": str(self.log),
+                "GH_STUB_PR": json.dumps({"state": "OPEN", "isDraft": False, "mergeable": "MERGEABLE", "baseRefName": base, "headRefOid": head, "title": title}),
+                "GH_STUB_STATUS": json.dumps(admission_status(("success", TIPPED)) if status is None else status),
+                "GH_STUB_BRANCH": json.dumps({"commit": {"sha": TIP}} if branch is None else branch),
+                "GH_STUB_COMMIT": json.dumps({"commit": {"message": "feat: wire the merge script\n\n" + self.trailer + "\n"}}), **faults}
+
+    def calls(self):
+        """Every stub call so far, as the argv it received."""
+        return [json.loads(line) for line in self.log.read_text().splitlines()] if self.log.exists() else []
+
+    def merges(self, calls):
+        return [call for call in calls if call[:2] == ["pr", "merge"]]
+
+    def merge(self, *arguments, **fixtures):
+        """One run of the script over the stub: (exit code, stdout, stderr, the stub calls)."""
+        done = subprocess.run([str(ROOT / "scripts/merge_pr.sh"), "--pr", "507", *arguments], cwd=self.cwd, env={**os.environ, **self.environment(**fixtures)},
+                              capture_output=True, text=True, timeout=60)
+        return done.returncode, done.stdout, done.stderr, self.calls()
+
+    def test_a_matching_tip_prints_the_command_on_a_dry_run_and_the_merge_takes_the_subject_and_the_one_trailer(self):
+        code, out, err, calls = self.merge("--dry-run")
+        self.assertEqual((code, err, calls[-1], self.merges(calls)), (0, "", ["api", "repos/example/flow/branches/next", "--jq", ".commit.sha"], []))
+        self.assertEqual(out, "gh pr merge 507 --squash --subject feat:\\ wire\\ the\\ merge\\ script\\ \\(#507\\) --body Project-Metadata:\\ dropbox:/FlowState/Metadata/attempts/wiring22-01/commit.json\n")
+        code, out, err, calls = self.merge()
+        self.assertEqual((code, out, err), (0, "", ""))
+        self.assertEqual(self.merges(calls), [["pr", "merge", "507", "--squash", "--subject", "feat: wire the merge script (#507)", "--body", self.trailer]])
+        code, out, err, calls = self.merge("--dry-run", "--base", "release/1.x", base="release/1.x")
+        self.assertEqual((code, calls[-1]), (0, ["api", "repos/example/flow/branches/release/1.x", "--jq", ".commit.sha"]))
+
+    def test_a_success_whose_recorded_tip_differs_from_the_fresh_tip_refuses_before_any_merge(self):
+        for arguments in ((), ("--dry-run",)):
+            with self.subTest(arguments=arguments):
+                code, out, err, calls = self.merge(*arguments, branch={"commit": {"sha": MOVED}})
+                self.assertNotEqual(code, 0)
+                self.assertEqual((self.merges(calls), "tip moved" in err, out), ([], True, ""))
+
+    def test_a_status_with_no_single_line_well_formed_tip_is_refused_before_any_merge(self):
+        cases = {"no tip (published before WIRING2.1)": admission_status(("success", SUCCESS)),
+                 "no description": admission_status(("success", None)),
+                 "39 characters": admission_status(("success", SUCCESS + " (tip " + "a" * 39 + ")")),
+                 "41 characters": admission_status(("success", SUCCESS + " (tip " + "a" * 41 + ")")),
+                 "upper-case hex": admission_status(("success", SUCCESS + " (tip " + TIP.upper() + ")")),
+                 "trailing text": admission_status(("success", TIPPED + " ok")),
+                 "tip on a second line": admission_status(("success", SUCCESS + "\n(tip " + TIP + ")")),
+                 "text after the tip on a second line": admission_status(("success", TIPPED + "\nmore")),
+                 "a superseded success": admission_status(("failure", "reconcile material: WATCHED_PATH_CHANGED"), ("success", TIPPED)),
+                 "another source's context": admission_status(("success", TIPPED), context=CONTEXT + "-ci"),
+                 "a success without a tip over a success with one": admission_status(("success", SUCCESS), ("success", TIPPED)),
+                 "a description ending in a newline": admission_status(("success", TIPPED + "\n"))}
+        for name, status in cases.items():
+            with self.subTest(name=name):
+                code, out, err, calls = self.merge(status=status)
+                self.assertNotEqual(code, 0)
+                self.assertEqual((self.merges(calls), [c for c in calls if "/branches/" in " ".join(c)], out), ([], [], ""))  # refused before the fresh read
+
+    def test_a_failed_empty_or_malformed_fresh_read_refuses_and_a_failing_merge_exits_non_zero_claiming_nothing(self):
+        reads = {"reads " + name: ({"branch": {"commit": {"sha": sha}}}, "is not a 40-character") for name, sha in (("null", None), ("zz", "zz"), ("upper-case hex", TIP.upper()), ("a newline", "\n" + TIP), ("a trailing newline", TIP + "\n"))}
+        cases = {"gh fails": ({"GH_STUB_FAIL": "/branches/"}, "cannot read the tip"), "prints nothing": ({"GH_STUB_EMPTY": "/branches/"}, "is not a 40-character"), **reads}
+        for name, (fixtures, reason) in cases.items():
+            with self.subTest(name=name):
+                code, out, err, calls = self.merge("--dry-run", **fixtures)
+                self.assertNotEqual(code, 0)
+                self.assertEqual((self.merges(calls), reason in err, out), ([], True, ""))
+        sha = "not-a-sha-" + "x" * 70 + "tail"
+        code, out, err, calls = self.merge("--dry-run", branch={"commit": {"sha": sha}})
+        self.assertEqual((code, self.merges(calls), sha[:80] in err, "tail" in err), (1, [], True, False))  # the value's first 80 characters
+        code, out, err, calls = self.merge(GH_STUB_MERGE_EXIT="3")
+        self.assertEqual((code, "merged" in (out + err).lower()), (3, False))
+        self.assertEqual(self.merges(calls), [["pr", "merge", "507", "--squash", "--subject", "feat: wire the merge script (#507)", "--body", self.trailer]])
+
+    def test_an_invalid_base_or_head_is_refused_before_any_api_call_and_shell_metacharacters_run_nothing(self):
+        for base in ("--x", "a..b", "a b", "x.lock", "", "a/", "a//b", "next;touch PWNED"):
+            with self.subTest(base=base):
+                code, out, err, calls = self.merge("--dry-run", "--base", base)
+                self.assertEqual((code, calls), (1, []))
+        for head in ("zz", "a" * 39, "A" * 40, HEAD + "\nx", HEAD + "\n", "null"):
+            with self.subTest(head=head):
+                code, out, err, calls = self.merge("--dry-run", head=head)
+                self.assertNotEqual(code, 0)
+                self.assertEqual([call for call in calls if "api" in call], [])
+        evil = "$(touch PWNED)"
+        code, out, err, calls = self.merge("--dry-run", status=admission_status(("success", SUCCESS + " (tip " + evil + ")")))
+        self.assertEqual((code, self.merges(calls)), (1, []))
+        code, out, err, calls = self.merge("--dry-run", title="feat: " + evil)
+        self.assertEqual((code, "touch\\ PWNED" in out), (0, True))  # printed %q-quoted, never run
+        code, out, err, calls = self.merge(title="feat: " + evil)
+        self.assertEqual((code, self.merges(calls)[-1][4:6]), (0, ["--subject", "feat: " + evil + " (#507)"]))
+        self.assertFalse(Path(self.cwd, "PWNED").exists())
+
+    def test_sigint_during_the_checks_exits_non_zero_before_the_merge(self):
+        for delivery in ("process group", "script alone"):
+            with self.subTest(delivery=delivery):
+                self.log.unlink(missing_ok=True)
+                process = subprocess.Popen([str(ROOT / "scripts/merge_pr.sh"), "--pr", "507"], cwd=self.cwd, env={**os.environ, **self.environment(GH_STUB_SLEEP="/branches/")},
+                                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
+                deadline = time.time() + 10  # the branch lookup sleeps a second once its call is logged
+                while not any("/branches/" in " ".join(call) for call in self.calls()) and process.poll() is None and time.time() < deadline:
+                    time.sleep(0.01)
+                (os.killpg if delivery == "process group" else os.kill)(process.pid, signal.SIGINT)
+                out, err = process.communicate(timeout=30)
+                self.assertNotEqual(process.returncode, 0)
+                self.assertEqual((self.merges(self.calls()), out), ([], ""))
+
+    def interrupt(self, path, marker, **fixtures):
+        """Run the script and send SIGINT to it alone once a stub has logged a call holding `marker` in `path`, so the signal lands in that call's window: (exit code, stdout, stderr, the gh calls)."""
+        path.unlink(missing_ok=True)
+        process = subprocess.Popen([str(ROOT / "scripts/merge_pr.sh"), "--pr", "507"], cwd=self.cwd, env={**os.environ, **self.environment(**fixtures)},
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
+        deadline = time.time() + 10  # the delayed stub call sleeps a second once it is logged
+        while marker not in (path.read_text() if path.exists() else "") and process.poll() is None and time.time() < deadline:
+            time.sleep(0.01)
+        if process.poll() is None:  # a process that left the window without the marker fails the assertions below
+            os.kill(process.pid, signal.SIGINT)
+        out, err = process.communicate(timeout=30)
+        return process.returncode, out, err, self.calls()
+
+    def test_sigint_to_the_script_alone_while_a_foreground_check_survives_it_exits_non_zero_before_the_merge(self):
+        grep, seen = self.bin / "grep", Path(self.root, "grep.log")
+        grep.write_text(GREP_STUB % (sys.executable, shutil.which("grep")))
+        grep.chmod(0o755)
+        code, out, err, calls = self.interrupt(seen, "(feat|fix|docs", GREP_STUB_SLEEP="(feat|fix|docs", GREP_STUB_LOG=str(seen))
+        self.assertEqual((code, "interrupted" in err, self.merges(calls), out), (1, True, [], ""))
+
+    def test_a_sigint_the_merge_command_survives_completes_the_merge_and_is_not_reported_as_an_interrupt(self):
+        code, out, err, calls = self.interrupt(self.log, '"merge"', GH_STUB_SLEEP="pr merge")
+        self.assertEqual((code, out, err, self.merges(calls)), (0, "", "", [["pr", "merge", "507", "--squash", "--subject", "feat: wire the merge script (#507)", "--body", self.trailer]]))
+
+    def make_merge(self, *variables, **fixtures):
+        """One `make merge-pr` in the repository, the stub `gh` and a logging `bash` first on `PATH` under an empty HOME: (exit code, stdout, stderr, the script's argv, the gh calls)."""
+        bash, argv = self.bin / "bash", Path(self.root, "bash.log")
+        bash.write_text(BASH_STUB % (sys.executable, shutil.which("bash")))
+        bash.chmod(0o755)
+        argv.unlink(missing_ok=True)
+        home = Path(self.root, "home")
+        home.mkdir(exist_ok=True)
+        # A sub-make prints "Leaving directory" as its last stdout line (CI runs the suite through make
+        # check-reconciliation), so the inner make must not print directory changes and must not inherit the
+        # outer make's flags.
+        env = {k: v for k, v in os.environ.items() if k not in ("MAKELEVEL", "MAKEFLAGS", "MFLAGS")}
+        done = subprocess.run(["make", "--no-print-directory", "merge-pr", "PR=507", *variables], cwd=ROOT, capture_output=True, text=True, timeout=60,
+                              env={**env, **self.environment(BASH_STUB_LOG=str(argv), **fixtures), "HOME": str(home)})
+        script = json.loads(argv.read_text()) if argv.exists() else []  # make runs the script once
+        return done.returncode, done.stdout, done.stderr, script, self.calls()
+
+    def test_make_merge_pr_with_base_unset_sends_no_base_flag_so_the_script_applies_its_default(self):
+        cases = (("DRY_RUN=1",), "next", ["--pr", "507", "--dry-run"]), (("DRY_RUN=1", "BASE=release/1.x"), "release/1.x", ["--pr", "507", "--base", "release/1.x", "--dry-run"])
+        for variables, base, arguments in cases:
+            with self.subTest(variables=variables):
+                self.log.unlink(missing_ok=True)
+                code, out, err, script, calls = self.make_merge(*variables, base=base)
+                self.assertEqual((code, "usage" in err.lower(), script), (0, False, ["scripts/merge_pr.sh", *arguments]))
+                self.assertEqual((calls[0][:2], calls[-1], self.merges(calls)), (["pr", "view"], ["api", "repos/example/flow/branches/" + base, "--jq", ".commit.sha"], []))
+                # The dry-run print is pinned by substance, not by exact bytes: CI runs this suite through
+                # make, and quoting or directory lines may differ; the argv above is the pin for the defect.
+                self.assertTrue(out.rstrip("\n").splitlines()[-1].startswith("gh pr merge 507 --squash --subject "),
+                                "make output tail was: %r" % out[-160:])
+                plain = out.replace("\\", "")  # the print escapes per the shell's %q dialect
+                self.assertIn("(#507)", plain)
+                self.assertIn("Project-Metadata:", plain)
+                self.assertIn("dropbox:/FlowState/Metadata/attempts/wiring22-01/commit.json", out)
+
+    def test_the_script_leaves_no_temporary_file(self):
+        self.merge("--dry-run")
+        self.merge(branch={"commit": {"sha": MOVED}})
+        self.assertEqual((sorted(p.name for p in self.tmp.iterdir()), sorted(p.name for p in self.cwd.iterdir())), ([], []))
 
 
 class SourceTest(unittest.TestCase):

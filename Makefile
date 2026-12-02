@@ -39,7 +39,7 @@ check-release: ## Run the release automation test suites
 	python3 -B -m unittest discover -s scripts/tests -p 'test_release_*.py' -v
 
 merge-pr: ## Squash-merge an admitted PR carrying exactly one Project-Metadata trailer (PR=N [BASE=next] [DRY_RUN=1])
-	bash scripts/merge_pr.sh --pr "$(PR)" --base "$(BASE)" $(if $(DRY_RUN),--dry-run)
+	bash scripts/merge_pr.sh --pr "$(PR)" $(if $(BASE),--base "$(BASE)") $(if $(DRY_RUN),--dry-run)
 
 check-pr-size: ## Bound the complete committed PR diff (BASE_SHA=actual target)
 	python3 -B scripts/pr_size.py --base "$(BASE_SHA)" --head "$$(git rev-parse HEAD)"
