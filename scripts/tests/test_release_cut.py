@@ -8,6 +8,7 @@ violated, and the protection-affecting refusals assert that nothing was lifted o
 version is read from the fake ``chore(release)`` commit, never set.
 """
 import dataclasses
+import json
 import os
 import shutil
 import tempfile
@@ -16,7 +17,8 @@ from datetime import datetime, timezone
 
 from scripts.release_git import Result
 from scripts import release_record as rec
-from scripts.release_cut import (Context, ReleaseError, RestoreMismatch, ci_green, cut, has_releasable, restore)
+from scripts.release_cut import (Context, ReleaseError, RestoreMismatch, candidate_pr_only, ci_green, cut,
+                                  has_releasable, release_contexts, restore)
 
 CLOCK = datetime(2026, 11, 30, 18, 0, 0, tzinfo=timezone.utc)
 CANDIDATE = "a1b2c3d4" * 5  # 40 hex, the integration tip
@@ -126,6 +128,69 @@ class GuardSpec(unittest.TestCase):
         self.assertFalse(has_releasable(["docs: explain the BREAKING CHANGE policy"]))
 
 
+LIVE = ["Test (ubuntu-latest)", "Build", "flowstate/merge-admission"]
+
+
+class ReleaseContextsSpec(unittest.TestCase):
+    def test_only_the_exact_name_is_removed(self):
+        self.assertEqual(release_contexts(["Build", "Build (macos-latest)", "build"], ("Build",)),
+                         ["Build (macos-latest)", "build"])
+
+    def test_pr_only_contexts_are_removed_by_exact_name(self):
+        self.assertEqual(release_contexts(LIVE, ("flowstate/merge-admission",)), ["Test (ubuntu-latest)", "Build"])
+
+    def test_no_pr_only_contexts_leaves_the_protection_unchanged(self):
+        self.assertEqual(release_contexts(LIVE, ()), LIVE)
+
+    def test_a_pr_only_name_absent_from_protection_is_refused(self):
+        with self.assertRaises(ReleaseError) as caught:
+            release_contexts(["Build"], ("flowstate/merge-admission",))
+        self.assertIn("flowstate/merge-admission", str(caught.exception))
+
+    def test_a_prefix_case_variant_or_glob_never_excludes(self):
+        for name in ("flowstate/", "Flowstate/merge-admission", "flowstate/*"):
+            with self.subTest(name=name), self.assertRaises(ReleaseError):
+                release_contexts(LIVE, (name,))
+
+
+class CandidatePrOnlySpec(unittest.TestCase):
+    def _git(self, code=0, out="{}"):
+        calls = []
+
+        def git(args):
+            calls.append(args)
+            return Result(code, out, "")
+        git.calls = calls
+        return git
+
+    def _ctx(self, git):
+        return type("Ctx", (), {"git": staticmethod(git)})()
+
+    def _doc(self, **extra):
+        data = {"repo": "o/r", "remote": {"name": "origin", "url": "https://example.test/o/r.git"},
+                "integration_branch": "next", "release_branch": "main",
+                "resolve_modes": {c: ["api"] for c in ("hook", "ci", "runner", "merge_script")}}
+        data.update(extra)
+        return json.dumps(data)
+
+    def test_candidate_pr_only_contexts_are_read_from_the_candidate_tree(self):
+        git = self._git(out=self._doc(pr_only_contexts=["flowstate/merge-admission"]))
+        self.assertEqual(candidate_pr_only(self._ctx(git), CANDIDATE), ("flowstate/merge-admission",))
+        self.assertEqual(git.calls, [["show", CANDIDATE + ":reconcile.json"]])
+
+    def test_an_unreadable_candidate_config_is_a_release_error(self):
+        for git in (self._git(code=128), self._git(out="{not json"), self._git(out=self._doc(pr_only_contexts="x"))):
+            with self.subTest(out=git(["x"]).stdout), self.assertRaises(ReleaseError):
+                candidate_pr_only(self._ctx(git), CANDIDATE)
+
+    def test_a_non_sha_boundary_is_refused_before_git_show(self):
+        for bad in ("--output=x", "HEAD", CANDIDATE.upper(), "a" * 39, "a" * 41):
+            git = self._git()
+            with self.subTest(bad=bad), self.assertRaises(ReleaseError):
+                candidate_pr_only(self._ctx(git), bad)
+            self.assertEqual(git.calls, [])
+
+
 class _Staged(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
@@ -177,6 +242,14 @@ class CutHappySpec(_Staged):
         self.assertTrue(any(call[0] == "push" for call in git.calls))
 
 
+    def test_a_candidate_without_merge_admission_is_green_once_excluded(self):
+        transport, git = FakeTransport(), FakeGit()
+        required = release_contexts(["Build", "flowstate/merge-admission"], ("flowstate/merge-admission",))
+        final = cut(self._ctx(transport, git), CANDIDATE, required, ASSETS, lambda s: None)
+        self.assertEqual(len(transport.puts), 2)
+        self.assertTrue(final)
+
+
 class CutRefusalSpec(_Staged):
     def _refuses(self, transport, git, assets=ASSETS, error=Exception):
         with self.assertRaises(error):
@@ -204,6 +277,23 @@ class CutRefusalSpec(_Staged):
         transport.combined_status = lambda repo, sha: {"statuses": [{"context": "Build", "state": "failure"}]}
         with self.assertRaises(ReleaseError) as caught:
             cut(self._ctx(transport, FakeGit()), CANDIDATE, ["Build"], ASSETS, lambda s: None)
+        self.assertIn("Build", str(caught.exception))
+        self.assertEqual(transport.puts, [])
+
+    def test_excluding_every_context_is_refused_before_lift(self):
+        transport = FakeTransport()
+        required = release_contexts(["flowstate/merge-admission"], ("flowstate/merge-admission",))
+        with self.assertRaises(ReleaseError) as caught:
+            cut(self._ctx(transport, FakeGit()), CANDIDATE, required, ASSETS, lambda s: None)
+        self.assertIn("no required checks configured", str(caught.exception))
+        self.assertEqual(transport.puts, [])
+
+    def test_a_red_build_is_still_refused_after_exclusion(self):
+        transport = FakeTransport()
+        transport.combined_status = lambda repo, sha: {"statuses": [{"context": "Build", "state": "failure"}]}
+        required = release_contexts(["Build", "flowstate/merge-admission"], ("flowstate/merge-admission",))
+        with self.assertRaises(ReleaseError) as caught:
+            cut(self._ctx(transport, FakeGit()), CANDIDATE, required, ASSETS, lambda s: None)
         self.assertIn("Build", str(caught.exception))
         self.assertEqual(transport.puts, [])
 

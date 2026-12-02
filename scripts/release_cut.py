@@ -15,16 +15,19 @@ Every collaborator — the config, the transport, the git runner, the clock, the
 is injected through a ``Context``, so the whole flow is testable with fakes.
 """
 import dataclasses
+import json
 import re
 
 from scripts import release_git as rgit
 from scripts import release_protection as prot
 from scripts import release_record as rec
+from scripts.reconcile_config import ReconcileError, parse_config
 from scripts.reconcile_release import check_candidate, verify_after
 
 RELEASABLE = ("feat", "fix", "perf", "refactor")
 HEADER = re.compile(r"^([a-z]+)(\([^)]*\))?(!)?:")
 BREAKING = re.compile(r"^BREAKING[ -]CHANGE:", re.M)
+COMMIT_SHA = re.compile(r"[0-9a-f]{40}")
 BOT = re.compile(r"^chore\(release\): ([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?)")
 
 
@@ -57,6 +60,30 @@ def failing_checks(required, statuses, check_runs):
 def ci_green(required, statuses, check_runs):
     """True iff there is at least one required context and none of them is failing or missing."""
     return bool(required) and not failing_checks(required, statuses, check_runs)
+
+
+def release_contexts(protection, pr_only):
+    """``protection`` minus the exact ``pr_only`` names; a name absent from ``protection`` is refused.
+
+    An empty result is left to ``prepare``'s ``ci_green`` refusal, the single empty-set guard.
+    """
+    absent = [name for name in pr_only if name not in protection]
+    if absent:
+        raise ReleaseError("pr_only_contexts not in the integration protection: " + ", ".join(absent))
+    return [name for name in protection if name not in pr_only]
+
+
+def candidate_pr_only(ctx, candidate):
+    """The ``pr_only_contexts`` in the candidate's own ``reconcile.json``; any unreadable input is a ``ReleaseError``."""
+    if not COMMIT_SHA.fullmatch(candidate):
+        raise ReleaseError("candidate must be a 40-character lowercase hexadecimal SHA: " + candidate)
+    shown = ctx.git(["show", candidate + ":reconcile.json"])
+    if shown.returncode != 0:
+        raise ReleaseError("cannot read reconcile.json at the candidate: " + shown.stderr.strip())
+    try:
+        return parse_config(json.loads(shown.stdout)).pr_only_contexts
+    except (ValueError, ReconcileError) as error:
+        raise ReleaseError("candidate reconcile.json is invalid: " + str(error)) from error
 
 
 def _releasable(message):

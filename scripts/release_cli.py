@@ -22,7 +22,7 @@ from scripts import release_protection as prot
 from scripts import release_record as rec
 from scripts.reconcile_config import load_config
 from scripts.release_git import ReleaseGitError, git_runner
-from scripts.release_transport import Transport, gh_runner
+from scripts.release_transport import Transport, TransportError, gh_runner
 
 RELEASE_RUN = "Release"
 POLL_INTERVAL, POLL_TIMEOUT = 30, 2700
@@ -144,10 +144,11 @@ def main(argv=None):
             print("release-restore failed:", error, file=sys.stderr)
             return 2
         return 0
-    candidate = args.boundary or ctx.transport.api(ctx.config.repo, ctx.config.integration_branch)[1]
-    required = required_checks(ctx.transport, ctx.config.repo, ctx.config.integration_branch)
     assets = expected_assets(os.path.join(args.worktree, ".releaserc.json"))
     try:
+        candidate = args.boundary or ctx.transport.api(ctx.config.repo, ctx.config.integration_branch)[1]
+        live = required_checks(ctx.transport, ctx.config.repo, ctx.config.integration_branch)
+        required = rc.release_contexts(live, rc.candidate_pr_only(ctx, candidate))
         if args.dry_run:
             path = dry_run(ctx, candidate, required)
         else:
@@ -155,7 +156,8 @@ def main(argv=None):
     except rc.RestoreMismatch as error:
         print("RESTORE MISMATCH (exit 6):", error, file=sys.stderr)
         return 6
-    except (rc.ReleaseError, ReleaseGitError, prot.ProtectionError, rec.RecordError) as error:
+    except (rc.ReleaseError, ReleaseGitError, prot.ProtectionError, rec.RecordError,
+            TransportError) as error:
         print("release refused:", error, file=sys.stderr)
         return 2
     print("release record:", path)
