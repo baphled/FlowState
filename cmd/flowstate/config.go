@@ -105,7 +105,7 @@ func decodeConfig(data []byte, ambient bool) (cliConfig, error) {
 		return cliConfig{}, errAmbientSkills()
 	}
 	if ambient {
-		if key := cfg.firstFailoverKey(); key != "" {
+		if key := cfg.firstFailoverKey(nil); key != "" {
 			return cliConfig{}, errAmbientFailover(key)
 		}
 	}
@@ -153,14 +153,14 @@ const (
 var failoverKeyNames = []string{"failover_chain", "failover_retries", "failover_base_delay_ms", "failover_max_delay_ms",
 	"failover_cooldown_seconds", "failover_quota_cooldown_minutes", "failover_state_path"}
 
-// failoverSurfaceOpen reports whether a surface runs a failover chain. This is
-// the single place to change per surface: packets 3b, 3c, 5a and 5b open them
-// (ADR-014) by listing them in openSurfaces; in 3a every surface (surfaceSession,
-// surfaceReplay, surfaceServe, surfaceSwarm, surfaceSkills, surfaceStore)
-// refuses, so no run builds a chain.
-func failoverSurfaceOpen(surface string) bool {
-	openSurfaces := []string{}
-	return slices.Contains(openSurfaces, surface)
+// failoverSurfaceOpen reports whether a surface accepts one failover_* key, the
+// single place to change per surface and key group (ADR-014 packets 3c, 5a, 5b).
+// Packet 3b accepts the tuning keys on surfaceSession, which every
+// `session <subcommand>` shares; the chain, the state path and every other
+// surface refuse.
+func failoverSurfaceOpen(surface, key string) bool {
+	return surface == surfaceSession && slices.Contains([]string{"failover_retries", "failover_base_delay_ms",
+		"failover_max_delay_ms", "failover_cooldown_seconds", "failover_quota_cooldown_minutes"}, key)
 }
 
 // failoverKeys is the cliConfig's failover_* keys as the app builder takes them.
@@ -170,12 +170,13 @@ func (c cliConfig) failoverKeys() app.FailoverKeys {
 		QuotaCooldownMinutes: c.FailoverQuotaCooldownMinutes, StatePath: c.FailoverStatePath}
 }
 
-// firstFailoverKey names the first failover_* key the decoded config sets, or "".
-func (c cliConfig) firstFailoverKey() string {
+// firstFailoverKey names the first failover_* key the decoded config sets that
+// open (nil: none) does not accept, or "".
+func (c cliConfig) firstFailoverKey(open func(string) bool) string {
 	set := []bool{c.FailoverChain != nil, c.FailoverRetries != nil, c.FailoverBaseDelayMS != nil, c.FailoverMaxDelayMS != nil,
 		c.FailoverCooldownSeconds != nil, c.FailoverQuotaCooldownMinutes != nil, c.FailoverStatePath != ""}
 	for i, ok := range set {
-		if ok {
+		if ok && (open == nil || !open(failoverKeyNames[i])) {
 			return failoverKeyNames[i]
 		}
 	}
@@ -218,22 +219,28 @@ func checkFailover(fl *flags, surface string) error {
 	if !app.FailoverKeysSet(keys) {
 		return nil
 	}
-	_, err := app.BuildFailoverChain(app.FailoverRequest{
-		Identity:    app.FailoverCandidate{Provider: effectiveProvider(fl), Model: effectiveModel(fl)},
+	if _, err := app.BuildFailoverChain(failoverRequest(fl, surface,
+		app.FailoverCandidate{Provider: effectiveProvider(fl), Model: effectiveModel(fl)})); err != nil {
+		return err
+	}
+	if key := fl.config.firstFailoverKey(func(k string) bool { return failoverSurfaceOpen(surface, k) }); key != "" {
+		return fmt.Errorf("%w: %s is set but failover is not yet wired on %s", app.ErrConfigInvalid, key, surface)
+	}
+	return nil
+}
+
+// failoverRequest is the chain builder's input for an invocation; validation
+// and the decorator build from the same request.
+func failoverRequest(fl *flags, surface string, identity app.FailoverCandidate) app.FailoverRequest {
+	return app.FailoverRequest{
+		Identity:    identity,
 		Pinned:      fl.provider != "" || fl.model != "",
 		ToolSurface: hasToolSurface(fl),
 		Swarm:       surface == surfaceSwarm,
-		Keys:        keys,
+		Keys:        fl.config.failoverKeys(),
 		Compaction:  fl.config.Compaction,
 		Resolve:     providerResolver,
-	})
-	if err != nil {
-		return err
 	}
-	if failoverSurfaceOpen(surface) {
-		return nil
-	}
-	return fmt.Errorf("%w: %s is set but failover is not yet wired on %s", app.ErrConfigInvalid, fl.config.firstFailoverKey(), surface)
 }
 
 // rejectSecretKeys walks a decoded config document and rejects any

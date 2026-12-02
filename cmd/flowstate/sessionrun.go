@@ -316,6 +316,11 @@ func runSessionTurn(ctx context.Context, st *app.Store, sess *app.Session, lease
 		writeError(stderr, providerFailure(fmt.Errorf("provider %s does not support streaming turns", sess.Provider)))
 		return exitProviderError
 	}
+	s, ferr := failoverStreamer(s, sess, fl)
+	if ferr != nil {
+		writeError(stderr, ferr)
+		return exitConfigInvalid
+	}
 	res, terr := hk.Around(ctx, func() (*app.TurnResult, error) { return runTurnOrLoop(ctx, st, sess, s, fl, lease, hk) })
 	// Receipt hook: live self-test runs emit their attempt record as
 	// a post-turn side-effect of the same run path.
@@ -413,6 +418,19 @@ func noteTruncation(res *app.TurnResult, stderr *os.File) {
 	}
 	_, _ = fmt.Fprintf(stderr, "warning: the answer was cut off at the token limit; run `flowstate session doctor %s` "+
 		"to inspect it, or rerun with a higher --max-tokens\n", res.SessionID)
+}
+
+// failoverStreamer wraps s in the failover decorator when the invocation sets a
+// failover_* key; with none it returns s untouched, so a run without the keys is
+// byte for byte today's (ADR-014 D1). Both run paths receive the result: the
+// loop and the text-only turn. The decorator needs the whole key set (packet
+// 3c adds the state path to the same constructor).
+func failoverStreamer(s app.Streamer, sess *app.Session, fl *flags) (app.Streamer, error) {
+	if !app.FailoverKeysSet(fl.config.failoverKeys()) {
+		return s, nil
+	}
+	return app.NewFailoverStreamer(s, failoverRequest(fl, surfaceSession,
+		app.FailoverCandidate{Provider: sess.Provider, Model: sess.ModelID}), app.FailoverDeps{})
 }
 
 // runTurnOrLoop selects the execution surface for one run: a

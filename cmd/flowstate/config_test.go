@@ -627,13 +627,44 @@ var _ = Describe("The failover surface check", func() {
 			fl.config.FailoverRetries = new(int)
 			Expect(checkFailover(fl, surface)).To(MatchError(ContainSubstring("failover_retries is set but failover is not yet wired on " + surface)))
 		},
-		Entry("session", surfaceSession),
 		Entry("replay", surfaceReplay),
 		Entry("serve", surfaceServe),
 		Entry("swarm", surfaceSwarm),
 		Entry("skills", surfaceSkills),
 		Entry("store info", surfaceStore),
 	)
+
+	DescribeTable("accepts each tuning key on the session surface",
+		func(set func(*cliConfig)) {
+			set(&fl.config)
+			Expect(checkFailover(fl, surfaceSession)).To(Succeed())
+		},
+		Entry("failover_retries", func(c *cliConfig) { c.FailoverRetries = new(int) }),
+		Entry("failover_base_delay_ms", func(c *cliConfig) { c.FailoverBaseDelayMS = intPtr(5) }),
+		Entry("failover_max_delay_ms", func(c *cliConfig) { c.FailoverMaxDelayMS = intPtr(5000) }),
+		Entry("failover_cooldown_seconds", func(c *cliConfig) { c.FailoverCooldownSeconds = intPtr(5) }),
+		Entry("failover_quota_cooldown_minutes", func(c *cliConfig) { c.FailoverQuotaCooldownMinutes = intPtr(5) }),
+	)
+
+	DescribeTable("refuses every tuning key on serve and swarm",
+		func(surface string) {
+			fl.config.FailoverCooldownSeconds = intPtr(5)
+			Expect(checkFailover(fl, surface)).To(MatchError(ContainSubstring("failover_cooldown_seconds is set but failover is not yet wired on " + surface)))
+		},
+		Entry("serve", surfaceServe),
+		Entry("swarm", surfaceSwarm),
+	)
+
+	It("refuses the state path on the session surface, naming it", func() {
+		fl.config.FailoverStatePath = filepath.Join(GinkgoT().TempDir(), "health.json")
+		Expect(checkFailover(fl, surfaceSession)).To(MatchError(ContainSubstring("failover_state_path is set but failover is not yet wired on session")))
+	})
+
+	It("refuses a chain on the session surface even with an accepted tuning key beside it", func() {
+		fl.config.FailoverRetries = new(int)
+		fl.config.FailoverChain = []string{"z.ai/glm-5.2"}
+		Expect(checkFailover(fl, surfaceSession)).To(MatchError(ContainSubstring("failover_chain is set but failover is not yet wired on session")))
+	})
 
 	It("refuses a chain as config_invalid", func() {
 		fl.config.FailoverChain = []string{"z.ai/glm-5.2"}
@@ -693,3 +724,5 @@ var _ = Describe("The failover surface check", func() {
 		Expect(runCLINew("--config", path, "--task", "t").exit).To(Equal(0))
 	})
 })
+
+func intPtr(n int) *int { return &n }
