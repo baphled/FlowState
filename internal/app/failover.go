@@ -6,10 +6,14 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
+	"os"
+	"path/filepath"
 	"strconv"
 	"time"
 
 	"github.com/baphled/flowstate/internal/provider"
+	"github.com/baphled/flowstate/internal/providerhealth"
 )
 
 // overloadedCooldown is the fixed cooldown of an overloaded candidate: a 5xx
@@ -21,13 +25,49 @@ const overloadedCooldown = 30 * time.Second
 // decorator (ADR-014 D4, D5). The chain is built from req; the other candidates
 // resolve through req.Resolve. Nothing is process-global: the sticky candidate
 // and switch queue live in the session state in the request context, and a
-// request without one gets a fresh state.
+// request without one gets a fresh state. With no Store injected, the cooldown
+// file at failover_state_path (default: the user cache directory) is the shared
+// store, and the in-memory store its fallback when that file cannot be trusted.
 func NewFailoverStreamer(head Streamer, req FailoverRequest, deps FailoverDeps) (Streamer, error) {
 	chain, err := BuildFailoverChain(req)
 	if err != nil {
 		return nil, err
 	}
+	if deps.Store == nil {
+		deps.Store = openCooldownStore(chain.Settings, deps.Now, os.UserCacheDir, os.Stderr)
+	}
 	return &failoverStreamer{head: head, chain: chain, resolve: req.Resolve, deps: deps.withDefaults()}, nil
+}
+
+// openCooldownStore is the cooldown file of the settings, or the in-memory
+// store with one stderr line naming the reason when there is no cache
+// directory or the file's directory is untrusted. A file found untrusted later
+// reads as nothing cooling and is reported once the same way.
+func openCooldownStore(set FailoverSettings, now func() time.Time, cacheDir func() (string, error), stderr io.Writer) CooldownStore {
+	path := set.StatePath
+	if path == "" {
+		dir, err := cacheDir()
+		if err != nil {
+			notifyCooldownFallback(stderr, "the user cache directory is unavailable: "+err.Error())
+			return &memoryCooldownStore{expires: map[string]time.Time{}}
+		}
+		path = filepath.Join(dir, "flowstate", "provider-health.json")
+	}
+	longest := max(time.Duration(set.CooldownSeconds)*time.Second, time.Duration(set.QuotaCooldownMinutes)*time.Minute, overloadedCooldown)
+	store, err := providerhealth.Open(path, providerhealth.Options{
+		MaxCooldown: longest, Now: now, Warn: func(reason string) { notifyCooldownFallback(stderr, reason) },
+	})
+	if err != nil {
+		notifyCooldownFallback(stderr, err.Error())
+		return &memoryCooldownStore{expires: map[string]time.Time{}}
+	}
+	return store
+}
+
+// notifyCooldownFallback writes the one stderr line that names why the shared
+// cooldown file is not in use.
+func notifyCooldownFallback(stderr io.Writer, reason string) {
+	_, _ = fmt.Fprintf(stderr, "flowstate: failover cooldown file not used: %s\n", reason)
 }
 
 // ClassOf is the class its adapter evidenced, else ClassUnclassified; the
@@ -300,9 +340,8 @@ func (f *failoverStreamer) mark(st *failoverState, c FailoverCandidate, err erro
 	}
 	if persist {
 		f.deps.Store.Mark(key, now.Add(dur))
-	} else {
-		st.local.Mark(key, now.Add(dur))
 	}
+	st.local.Mark(key, now.Add(dur)) // the run keeps its own copy, so an untrusted file loses no cooldown
 	return true
 }
 

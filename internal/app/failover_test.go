@@ -1,8 +1,12 @@
 package app
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
+	"strconv"
 	"sync"
 	"time"
 
@@ -10,6 +14,7 @@ import (
 	. "github.com/onsi/gomega"
 
 	"github.com/baphled/flowstate/internal/provider"
+	"github.com/baphled/flowstate/internal/providerhealth"
 )
 
 // failoverFake is a scripted streamer: each Stream call plays the next script
@@ -92,6 +97,7 @@ type failoverRig struct {
 	missing    bool // the fallback provider no longer resolves
 	state      *failoverState
 	streamer   Streamer
+	shared     CooldownStore // when set, the decorator's store instead of the spy
 }
 
 // failoverSpyStore is a memory store that logs each Mark in the rig's order log.
@@ -128,12 +134,16 @@ func (r *failoverRig) build() {
 		}
 		return nil, errors.New("unknown provider " + name)
 	}
+	var store CooldownStore = r.store
+	if r.shared != nil {
+		store = r.shared
+	}
 	s, err := NewFailoverStreamer(r.head, FailoverRequest{
 		Identity: r.identity, Keys: r.keys, Resolve: resolve,
 	}, FailoverDeps{
 		Now:   func() time.Time { return r.now },
 		Rand:  func() float64 { return r.rand },
-		Store: r.store,
+		Store: store,
 		Sleep: func(_ context.Context, d time.Duration) error {
 			r.log = append(r.log, "sleep")
 			r.sleeps = append(r.sleeps, d)
@@ -546,7 +556,7 @@ var _ = Describe("The failover decorator follow-up fixes", func() {
 		DeferCleanup(cancel)
 		r.build()
 		out := r.streamer.Stream(ctx, &retryReq)
-		<-out // the retry's delta has arrived before the run is cancelled
+		awaitEvent(out) // the retry's delta has arrived before the run is cancelled
 		cancel()
 		for range out {
 		}
@@ -601,5 +611,196 @@ var _ = Describe("The failover decorator follow-up fixes", func() {
 			r.stream(failoverCtx, closeReq)
 			Expect(r.store.Read(r.now)).To(BeEmpty())
 		})
+
+		It("starts on the fallback while z.ai/* is cooling", func() {
+			r := zaiRig([][]provider.StreamEvent{serveOK()}, chainFallback)
+			r.store.Mark("z.ai/*", r.now.Add(time.Minute))
+			r.stream(failoverCtx, closeReq)
+			Expect(r.tail.calls()).To(Equal(1))
+		})
+
+		It("clears the provider-wide cooldown after a success", func() {
+			r := zaiRig([][]provider.StreamEvent{serveOK()})
+			r.store.Mark("z.ai/*", r.now.Add(time.Minute))
+			r.stream(failoverCtx, closeReq)
+			Expect(r.store.Read(r.now)).To(BeEmpty())
+		})
+	})
+})
+
+// mustDo panics on a setup error, so a broken fixture is not read as a failed spec.
+func mustDo(err error) {
+	if err != nil {
+		panic(err)
+	}
+}
+
+// awaitEvent waits, bounded, for the next event on ch; a stream that stops
+// delivering fails the spec by panic instead of hanging it.
+func awaitEvent(ch <-chan provider.StreamEvent) {
+	select {
+	case <-ch:
+	case <-time.After(5 * time.Second):
+		panic("no stream event within 5s")
+	}
+}
+
+// underAFile is a state path whose directory is a regular file, which no
+// platform can trust as a directory.
+func underAFile() string {
+	file := filepath.Join(GinkgoT().TempDir(), "plain")
+	mustDo(os.WriteFile(file, nil, 0o600))
+	return filepath.Join(file, "state.json")
+}
+
+// deafStore is a shared store that remembers nothing, as an untrusted file would.
+type deafStore struct{}
+
+func (deafStore) Read(time.Time) map[string]time.Time { return nil }
+func (deafStore) Mark(string, time.Time)              {}
+func (deafStore) Clear(...string)                     {}
+
+// fileRig is a rig whose shared store is the cooldown file in a fresh directory.
+func fileRig(head, tail [][]provider.StreamEvent, chain ...string) (*failoverRig, string) {
+	r := newFailoverRig(head, tail, chain...)
+	path := filepath.Join(GinkgoT().TempDir(), "provider-health.json")
+	r.shared = openFileStore(path, r.now)
+	return r, path
+}
+
+func openFileStore(path string, now time.Time) *providerhealth.Store {
+	s, err := providerhealth.Open(path, providerhealth.Options{MaxCooldown: time.Hour, Now: func() time.Time { return now }})
+	if err != nil {
+		panic(err)
+	}
+	return s
+}
+
+var _ CooldownStore = (*providerhealth.Store)(nil) // the adapter satisfies the port structurally
+
+var _ = Describe("The failover decorator over the cooldown file", func() {
+	zero := func(r *failoverRig) *failoverRig {
+		none := 0
+		r.keys.Retries = &none
+		return r
+	}
+	secret := func() *provider.Failure {
+		return provider.NewFailure(provider.ClassRateLimit, 429, errors.New("sk-secret-message"))
+	}
+
+	It("skips a candidate another run marked in the file", func() {
+		r, path := fileRig([][]provider.StreamEvent{serveOK()}, [][]provider.StreamEvent{serveOK()}, chainFallback)
+		openFileStore(path, r.now).Mark("z.ai/glm-5.3", r.now.Add(time.Minute))
+		r.stream(failoverCtx, closeReq)
+		Expect(r.head.calls()).To(BeZero())
+	})
+
+	It("proceeds on a corrupt file", func() {
+		r, path := fileRig([][]provider.StreamEvent{serveOK()}, nil)
+		mustDo(os.WriteFile(path, []byte(`{"z.ai/glm-5.3": `), 0o600))
+		r.stream(failoverCtx, closeReq)
+		Expect(r.head.calls()).To(Equal(1))
+	})
+
+	It("reads the file again for every request and leaves a sticky candidate that became cooling", func() {
+		r, path := fileRig([][]provider.StreamEvent{serveOK()}, [][]provider.StreamEvent{serveOK()}, chainFallback)
+		r.stream(failoverCtx, closeReq)
+		openFileStore(path, r.now).Mark("z.ai/glm-5.3", r.now.Add(time.Minute))
+		r.stream(failoverCtx, closeReq)
+		Expect(r.tail.calls()).To(Equal(1))
+	})
+
+	It("holds the candidate and its expiry only", func() {
+		r, path := fileRig([][]provider.StreamEvent{{{Err: secret()}}}, nil)
+		zero(r).stream(failoverCtx, closeReq)
+		Expect(openFileStore(path, r.now).Read(r.now)).To(Equal(map[string]time.Time{"z.ai/glm-5.3": r.now.Add(300 * time.Second)}))
+	})
+
+	It("clears the candidate from the file after a success", func() {
+		r, path := fileRig([][]provider.StreamEvent{failFirst(provider.ClassRateLimit, 429), serveOK()}, nil)
+		r.stream(failoverCtx, retryReq)
+		Expect(openFileStore(path, r.now).Read(r.now)).To(BeEmpty())
+	})
+
+	It("clears the provider-wide entry from the file after a success", func() {
+		r, path := fileRig([][]provider.StreamEvent{serveOK()}, nil)
+		openFileStore(path, r.now).Mark("z.ai/*", r.now.Add(time.Minute))
+		r.stream(failoverCtx, closeReq)
+		Expect(openFileStore(path, r.now).Read(r.now)).To(BeEmpty())
+	})
+
+	It("writes a 5xx cooldown for the candidate only, for 30 seconds", func() {
+		r, path := fileRig([][]provider.StreamEvent{failFirst(provider.ClassOverloaded, 529)}, nil)
+		zero(r).stream(failoverCtx, closeReq)
+		Expect(openFileStore(path, r.now).Read(r.now)).To(Equal(map[string]time.Time{"z.ai/glm-5.3": r.now.Add(30 * time.Second)}))
+	})
+
+	It("writes nothing for a quota error that is not persistent", func() {
+		f := provider.NewFailure(provider.ClassQuota, 429, errors.New("x"))
+		f.Persist = false
+		r, path := fileRig([][]provider.StreamEvent{{{Err: f}}}, nil)
+		zero(r).stream(failoverCtx, closeReq)
+		Expect(openFileStore(path, r.now).Read(r.now)).To(BeEmpty())
+	})
+
+	It("never writes an auth failure", func() {
+		r, path := fileRig([][]provider.StreamEvent{failFirst(provider.ClassAuth, 401)}, nil)
+		zero(r).stream(failoverCtx, closeReq)
+		Expect(openFileStore(path, r.now).Read(r.now)).To(BeEmpty())
+	})
+
+	It("keeps the cooldown for the run when the shared store remembers nothing", func() {
+		r := zero(newFailoverRig([][]provider.StreamEvent{failFirst(provider.ClassRateLimit, 429)}, nil))
+		r.shared = deafStore{}
+		r.stream(failoverCtx, closeReq)
+		Expect(r.state.local.Read(r.now)).To(HaveKey("z.ai/glm-5.3"))
+	})
+})
+
+var _ = Describe("The cooldown store choice", func() {
+	set := func(path string) FailoverSettings {
+		return FailoverSettings{CooldownSeconds: 300, QuotaCooldownMinutes: 60, StatePath: path}
+	}
+	noCache := func() (string, error) { return "", errors.New("$HOME is not defined") }
+	failIfAsked := func() (string, error) { panic("the cache directory was consulted despite failover_state_path") }
+
+	It("uses the file at failover_state_path", func() {
+		path := filepath.Join(GinkgoT().TempDir(), "state.json")
+		openCooldownStore(set(path), nil, failIfAsked, &bytes.Buffer{}).Mark("a/b", time.Now().Add(time.Minute))
+		Expect(path).To(BeAnExistingFile())
+	})
+
+	It("defaults to provider-health.json under flowstate in the user cache directory", func() {
+		cache := GinkgoT().TempDir()
+		openCooldownStore(set(""), nil, func() (string, error) { return cache, nil }, &bytes.Buffer{}).Mark("a/b", time.Now().Add(time.Minute))
+		Expect(filepath.Join(cache, "flowstate", "provider-health.json")).To(BeAnExistingFile())
+	})
+
+	It("falls back to the in-memory store when there is no cache directory", func() {
+		Expect(openCooldownStore(set(""), nil, noCache, &bytes.Buffer{})).To(BeAssignableToTypeOf(&memoryCooldownStore{}))
+	})
+
+	It("names the reason on stderr when there is no cache directory", func() {
+		var stderr bytes.Buffer
+		openCooldownStore(set(""), nil, noCache, &stderr)
+		Expect(stderr.String()).To(Equal("flowstate: failover cooldown file not used: the user cache directory is unavailable: $HOME is not defined\n"))
+	})
+
+	It("falls back to the in-memory store when the directory is untrusted", func() {
+		Expect(openCooldownStore(set(underAFile()), nil, failIfAsked, &bytes.Buffer{})).To(BeAssignableToTypeOf(&memoryCooldownStore{}))
+	})
+
+	It("names an untrusted directory on stderr", func() {
+		var stderr bytes.Buffer
+		openCooldownStore(set(underAFile()), nil, failIfAsked, &stderr)
+		Expect(stderr.String()).To(ContainSubstring("the directory is not a directory"))
+	})
+
+	It("clamps a far-future entry to the longest configured cooldown", func() {
+		path := filepath.Join(GinkgoT().TempDir(), "s.json")
+		far := cooldownNow.Add(1000 * time.Hour).UnixMilli()
+		mustDo(os.WriteFile(path, []byte(`{"a/b":`+strconv.FormatInt(far, 10)+`}`), 0o600))
+		s := openCooldownStore(set(path), func() time.Time { return cooldownNow }, failIfAsked, &bytes.Buffer{})
+		Expect(s.Read(cooldownNow)["a/b"]).To(Equal(cooldownNow.Add(60 * time.Minute)))
 	})
 })
