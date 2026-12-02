@@ -1,4 +1,5 @@
-"""Preflight rejects real admission failure classes without publishing a status."""
+"""Preflight rejects real admission failure classes without publishing a status; the ready phase gates the head first."""
+import ast
 import contextlib
 import hashlib
 import io
@@ -9,9 +10,11 @@ import select
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 from unittest.mock import patch
 
 # The tool-pin classes below need only the standard library, so the local preflight runs
@@ -21,9 +24,11 @@ try:
     from scripts import admission_preflight
     from scripts.admission_metadata import AdmissionError
     from scripts.admission_preflight import main, ready_preflight
+    from scripts.reconcile_wiring import UNBOUND, packet_id
     from scripts.tests.test_admission_io import (
         HEAD, PARENT, REF, REVIEW_PRIVATE, EXECUTION_PRIVATE, FakeDropbox, FakeGitHub, public, pr, record,
     )
+    from scripts.tests.test_reconcile_wiring import ADMISSION, LOAD, Reader, admission, message
     ADMISSION_FIXTURES = True
 except ModuleNotFoundError as error:
     if error.name != 'cryptography' or os.environ.get('CI'):
@@ -32,15 +37,22 @@ except ModuleNotFoundError as error:
 needs_admission = unittest.skipUnless(ADMISSION_FIXTURES, 'the admission fixtures need cryptography')
 
 
+PACKET = 'PLAN-SDLC-001/LOAD1.1'  # the same trailer and record bind the hook's gate call (test_reconcile_wiring)
+
+
 @needs_admission
 class Readiness(unittest.TestCase):
     def ready(self, github=None, records=None, clock=lambda: 150):
-        return ready_preflight(225, PARENT, HEAD, github or FakeGitHub(), records or FakeDropbox(),
-                               public(REVIEW_PRIVATE), public(EXECUTION_PRIVATE), clock)
+        """`ready_preflight` with the gate stand-in: its own call is GateBeforeReadiness's subject, not these specs'."""
+        gate = self.enterContext(patch.object(admission_preflight, 'gate'))
+        self.enterContext(patch.object(admission_preflight, 'head_packet', return_value=PACKET))
+        ready_preflight(225, PARENT, HEAD, github or FakeGitHub(), records or FakeDropbox(),
+                        public(REVIEW_PRIVATE), public(EXECUTION_PRIVATE), clock)
+        return gate
 
     def test_valid_signed_review_and_green_build_pass_without_publisher(self):
         github = FakeGitHub()
-        self.ready(github)
+        self.ready(github).assert_called_once_with('preflight', PACKET, HEAD, None)
         self.assertEqual(github.statuses, [])
 
     def test_missing_review_reference_and_wrong_local_base_fail(self):
@@ -198,8 +210,118 @@ class LiveEvidence(unittest.TestCase):
             records = FakeDropbox()
             original = records.record
             records.record = lambda reference, stored=stored: stored if reference == REF else original(reference)
-            admission_preflight.ready_preflight(225, PARENT, HEAD, FakeGitHub(), records,
-                                                public(REVIEW_PRIVATE), public(EXECUTION_PRIVATE), lambda: 150)
+            with patch.object(admission_preflight, 'gate'), \
+                    patch.object(admission_preflight, 'head_packet', return_value=PACKET):
+                admission_preflight.ready_preflight(225, PARENT, HEAD, FakeGitHub(), records,
+                                                    public(REVIEW_PRIVATE), public(EXECUTION_PRIVATE), lambda: 150)
+
+
+GATE_STUB = '''#!/usr/bin/env python3
+import os, sys, time
+with open(os.environ["GATE_LOG"], "a") as log:
+    log.write(repr((sys.argv[1:], {k: v for k, v in os.environ.items() if k in ("GH_TOKEN", "GITHUB_TOKEN")},
+                    os.environ.get("PATH", "").split(os.pathsep)[0])) + "\\n")
+time.sleep(float(os.environ.get("GATE_SLEEP", 0)))
+sys.exit(int(os.environ.get("GATE_EXIT", 0)))
+'''
+
+
+@needs_admission
+class GateBeforeReadiness(unittest.TestCase):
+    """`ready_preflight` runs the reconciliation gate first (WIRING1.2): the hook's verb, the packet through `packet_id`."""
+    ARGS = ['--base', PARENT, '--head', HEAD, '--phase', 'ready', '--pr', '225']
+
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(self.root)
+        bins = self.root / 'bin'
+        bins.mkdir()
+        (bins / 'gh').write_text('#!/bin/sh\n[ -z "${GH_FAIL:-}" ] || exit 1\necho stub-gh-token\n')
+        (bins / 'gh').chmod(0o755)
+        self.enterContext(patch.dict(os.environ, PATH=str(bins) + os.pathsep + os.environ['PATH'],
+                                    GATE_LOG=str(self.root / 'gate.log'), GITHUB_TOKEN='stub-env-token',
+                                    DROPBOX_READ_TOKEN='stub-dropbox-token'))
+        os.environ.pop('GH_TOKEN', None)
+
+    def stub(self, source=GATE_STUB):
+        (self.root / 'gate.log').unlink(missing_ok=True)
+        (self.root / 'scripts').mkdir(exist_ok=True)
+        (self.root / 'scripts/base_checkers.py').write_text(source)
+
+    def calls(self):
+        log = self.root / 'gate.log'
+        return [ast.literal_eval(line) for line in log.read_text().splitlines()] if log.exists() else []
+
+    def run_main(self):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            return main(self.ARGS), out.getvalue(), err.getvalue()
+
+    def test_the_head_is_bound_through_packet_id_alone_and_the_gate_runs_first(self):
+        source, sync = mock.Mock(), mock.Mock(return_value=Reader({ADMISSION: admission(LOAD)}))
+        bind = self.enterContext(patch.object(admission_preflight, 'packet_id', wraps=packet_id))
+        self.enterContext(patch.object(admission_preflight, 'GitSource', source))
+        self.enterContext(patch.object(admission_preflight, '_sync_root', sync))
+        gate = self.enterContext(patch.object(admission_preflight, 'gate'))
+        source.return_value.commit_message.return_value = message(ADMISSION)
+        ready_preflight(225, PARENT, HEAD, FakeGitHub(), FakeDropbox(), public(REVIEW_PRIVATE),
+                        public(EXECUTION_PRIVATE), lambda: 150, gate_timeout=7)
+        self.assertEqual((source.return_value.commit_message.call_args, sync.call_args),
+                         (mock.call(HEAD), mock.call(admission_preflight.PRIVATE)))
+        bind.assert_called_once_with(message(ADMISSION), sync.return_value)
+        gate.assert_called_once_with('preflight', PACKET, HEAD, 7)
+
+    def test_an_unreadable_message_or_private_setting_binds_nothing_and_still_reaches_the_gate(self):
+        for name, source, sync in (('no such commit', mock.Mock(side_effect=OSError('no git')), mock.Mock()),
+                                   ('no private setting', mock.Mock(), mock.Mock(side_effect=ValueError('setting')))):
+            with self.subTest(name=name):
+                gate = self.enterContext(patch.object(admission_preflight, 'gate'))
+                with patch.object(admission_preflight, 'GitSource', source), patch.object(admission_preflight, '_sync_root', sync):
+                    ready_preflight(225, PARENT, HEAD, FakeGitHub(), FakeDropbox(), public(REVIEW_PRIVATE),
+                                    public(EXECUTION_PRIVATE), lambda: 150)
+                gate.assert_called_once_with('preflight', 'unbound', HEAD, None)
+
+    def test_a_refused_gate_a_timeout_and_a_missing_verb_each_give_one_fail_line_without_a_traceback(self):
+        cases = (('exit 1', {'GATE_EXIT': '1'}, None, 'the reconciliation gate exited 1 for ' + HEAD),
+                 ('exit 2', {'GATE_EXIT': '2'}, None, 'the reconciliation gate exited 2 for ' + HEAD),
+                 ('timeout', {'GATE_SLEEP': '30'}, 1, 'the reconciliation gate did not finish within 1 seconds'),
+                 ('missing verb', {}, None, 'the reconciliation gate exited 2 for ' + HEAD))
+        for name, variables, limit, expected in cases:
+            with self.subTest(name=name), patch.dict(os.environ, variables), \
+                    patch.object(admission_preflight, 'GATE_TIMEOUT', limit) if limit else contextlib.nullcontext():
+                self.stub()
+                (self.root / 'gate.log').unlink(missing_ok=True)
+                if name == 'missing verb':
+                    (self.root / 'scripts/base_checkers.py').unlink()
+                code, out, err = self.run_main()
+                self.assertEqual((code, out, 'Traceback' in err), (1, '', False))
+                self.assertEqual([line for line in err.splitlines() if line.startswith('FAIL:')], ['FAIL: ' + expected])
+                self.assertEqual(len(self.calls()), 0 if name == 'missing verb' else 1)
+
+    def test_the_token_reaches_the_gate_command_alone_and_a_shell_without_one_fails_closed(self):
+        for name, variables, token in (('gh login', {'GITHUB_TOKEN': ''}, 'stub-gh-token'),
+                                       ('GITHUB_TOKEN', {'GITHUB_TOKEN': 'stub-env-token'}, 'stub-env-token')):
+            with self.subTest(name=name), patch.dict(os.environ, variables):
+                self.stub()
+                self.assertEqual(admission_preflight.gate('preflight', 'unbound', HEAD, 5), None)
+                (argv, env, first), = self.calls()
+                self.assertEqual((argv, env.get('GH_TOKEN'), first),
+                                 (['run-gate', '--checkpoint', 'preflight', '--packet', 'unbound', '--candidate', HEAD],
+                                  token, str(Path(sys.executable).parent)))
+                self.assertNotIn(token, ' '.join(argv))
+                self.assertNotIn('GH_TOKEN', os.environ)
+        self.stub()
+        with patch.dict(os.environ, {'GH_FAIL': '1', 'GITHUB_TOKEN': ''}), self.assertRaisesRegex(AdmissionError, admission_preflight.NO_TOKEN):
+            admission_preflight.gate('preflight', PACKET, HEAD)
+        self.assertEqual(self.calls(), [])
+
+
+def hook_env(root):
+    """The hook's environment: stubs first on PATH, a private home without the runner virtualenv and a token the
+    gate command alone receives."""
+    return dict(os.environ, PATH=str(root) + ':' + os.environ['PATH'], LOG=str(root / 'log'),
+                HOME=str(root), GITHUB_TOKEN='stub-hook-token')
 
 
 @needs_admission
@@ -215,7 +337,7 @@ class PushHook(unittest.TestCase):
                 path = root / name
                 path.write_text(source)
                 path.chmod(0o755)
-            env = dict(os.environ, PATH=str(root) + ':' + os.environ['PATH'], LOG=str(root / 'log'))
+            env = hook_env(root)
             tips = f'refs/heads/other {HEAD} refs/heads/other {PARENT}\n'
             tips += f'refs/heads/second {PARENT} refs/heads/second {HEAD}\n'
             result = subprocess.run(['/bin/sh', str(hook)], input=tips, text=True, env=env)
@@ -239,7 +361,7 @@ class PushHook(unittest.TestCase):
                 path = root / name
                 path.write_text(source)
                 path.chmod(0o755)
-            env = dict(os.environ, PATH=str(root) + ':' + os.environ['PATH'], LOG=str(root / 'log'))
+            env = hook_env(root)
             tips = (f'HEAD~1 {HEAD} refs/heads/raw {zero}\n'
                     f'{HEAD} {HEAD} refs/heads/sha {zero}\n'
                     f'refs/tags/v1 {HEAD} refs/tags/v1 {zero}\n'
@@ -266,7 +388,7 @@ class PushHook(unittest.TestCase):
             for name, source in programs.items():
                 (root / name).write_text(source)
                 (root / name).chmod(0o755)
-            env = dict(os.environ, PATH=str(root) + ':' + os.environ['PATH'], LOG=str(root / 'log'))
+            env = hook_env(root)
             run = lambda tip: subprocess.run(['/bin/sh', str(hook)], input=tip, text=True, env=env,
                                              capture_output=True)
             other = run(f'refs/heads/other {HEAD} refs/heads/other {PARENT}\n')
@@ -288,7 +410,7 @@ class PushHook(unittest.TestCase):
                 path = root / name
                 path.write_text(source)
                 path.chmod(0o755)
-            env = dict(os.environ, PATH=str(root) + ':' + os.environ['PATH'], LOG=str(root / 'log'))
+            env = hook_env(root)
             tips = f'refs/heads/other {PARENT} refs/heads/other {HEAD}\n'
             result = subprocess.run(['/bin/sh', str(hook)], input=tips, text=True, env=env)
             self.assertEqual(result.returncode, 9)
