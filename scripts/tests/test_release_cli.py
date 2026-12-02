@@ -4,6 +4,7 @@ The wait is driven with an injected sleep and clock and a fake transport that re
 so the polling, the failure conclusion and the timeout are all exercised without real time or signals. Dry-run runs
 the prepare checks over a real temporary record directory and writes the lift payload without touching protection.
 """
+import argparse
 import json
 import os
 import shutil
@@ -16,6 +17,15 @@ from scripts import release_cut as rc
 from scripts.release_cli import (dry_run, expected_assets, main, required_checks, restore_from_record,
                                  wait_for_release)
 from scripts.release_git import ReleaseGitError, Result
+from scripts.release_transport import TransportError
+
+TIP = "a" * 40
+LIVE = ["Test (ubuntu-latest)", "Build", "flowstate/merge-admission"]
+EXCLUDED = ["Test (ubuntu-latest)", "Build"]
+DOC = json.dumps({"repo": "o/r", "remote": {"name": "origin", "url": "https://example.test/o/r.git"},
+                  "integration_branch": "next", "release_branch": "main",
+                  "resolve_modes": {c: ["api"] for c in ("hook", "ci", "runner", "merge_script")},
+                  "pr_only_contexts": ["flowstate/merge-admission"]})
 
 
 class ResolveSpec(unittest.TestCase):
@@ -194,15 +204,76 @@ class RestoreFromRecordSpec(unittest.TestCase):
 
 
 class MainExitSpec(unittest.TestCase):
-    def _run(self, cut_result=None, cut_error=None):
+    def _ctx(self, show=Result(0, DOC, ""), protection=None):
         ctx = mock.Mock()
-        ctx.transport.api.return_value = ("o/r", "a" * 40)
+        ctx.transport.api.return_value = ("o/r", TIP)
         ctx.config.repo, ctx.config.integration_branch = "o/r", "next"
+        if protection is not None:
+            ctx.transport.get_protection.side_effect = protection
+        else:
+            ctx.transport.get_protection.return_value = {"required_status_checks": {"contexts": LIVE}}
+        ctx.git.return_value = show
+        return ctx
+
+    def _main(self, argv, ctx, cut_result="/record", cut_error=None, dry=None):
         with mock.patch("scripts.release_cli.build_context", return_value=ctx), \
-             mock.patch("scripts.release_cli.required_checks", return_value=["Build"]), \
              mock.patch("scripts.release_cli.expected_assets", return_value=["a"]), \
-             mock.patch("scripts.release_cli.rc.cut", return_value=cut_result, side_effect=cut_error):
-            return main([])
+             mock.patch("scripts.release_cli.dry_run", return_value="/dry", side_effect=dry) as dry_run_mock, \
+             mock.patch("scripts.release_cli.rc.cut", return_value=cut_result, side_effect=cut_error) as cut:
+            code = main(argv)
+        return code, cut, dry_run_mock
+
+    def _run(self, cut_result=None, cut_error=None):
+        return self._main([], self._ctx(), cut_result, cut_error)[0]
+
+    def test_a_stray_pr_only_name_exits_2_before_any_lift(self):
+        ctx = self._ctx(protection=[{"required_status_checks": {"contexts": ["Build"]}}])
+        code, cut, _ = self._main([], ctx)
+        self.assertEqual(code, 2)
+        cut.assert_not_called()
+        ctx.transport.put_protection.assert_not_called()
+
+    def test_an_unreadable_candidate_config_exits_2_not_a_traceback(self):
+        code, cut, _ = self._main([], self._ctx(show=Result(128, "", "bad object")))
+        self.assertEqual(code, 2)
+        cut.assert_not_called()
+
+    def test_a_failed_protection_read_exits_2_not_a_traceback(self):
+        ctx = self._ctx(protection=TransportError("gh failed"))
+        with mock.patch("sys.stderr") as err:
+            code, cut, _ = self._main([], ctx)
+        self.assertEqual(code, 2)
+        self.assertIn("release refused:", "".join(c.args[0] for c in err.write.call_args_list if c.args))
+        cut.assert_not_called()
+        ctx.transport.put_protection.assert_not_called()
+
+    def test_a_non_sha_boundary_exits_2_before_git_show(self):
+        for argv in (["--boundary=--output=x"], ["--boundary", "HEAD"], ["--boundary", "A" * 40]):
+            ctx = self._ctx()
+            with self.subTest(argv=argv):
+                code, cut, _ = self._main(argv, ctx)
+                self.assertEqual(code, 2)
+                cut.assert_not_called()
+                ctx.git.assert_not_called()
+
+    def test_an_option_like_boundary_never_reaches_git_show(self):
+        ctx = self._ctx()
+        with self.assertRaises((SystemExit, argparse.ArgumentError)):
+            self._main(["--boundary", "--output=x"], ctx)
+        ctx.git.assert_not_called()
+
+    def test_dry_run_and_release_use_the_same_excluded_set(self):
+        _, cut, _ = self._main([], self._ctx())
+        _, _, dry = self._main(["--dry-run"], self._ctx())
+        self.assertEqual(cut.call_args.args[2], EXCLUDED)
+        self.assertEqual(dry.call_args.args[2], EXCLUDED)
+
+    def test_restore_does_not_read_the_candidate_config(self):
+        ctx = self._ctx()
+        with mock.patch("scripts.release_cli.build_context", return_value=ctx), \
+             mock.patch("scripts.release_cli.restore_from_record", return_value="/r"):
+            self.assertEqual(main(["--restore", "/r"]), 0)
+        ctx.git.assert_not_called()
 
     def test_a_successful_release_exits_0(self):
         self.assertEqual(self._run(cut_result="/record"), 0)

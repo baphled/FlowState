@@ -7,7 +7,7 @@ CONTEXTS = ("hook", "ci", "runner", "merge_script")
 SOURCES = ("ls-remote", "api")
 REQUIRED = ("repo", "remote", "integration_branch", "release_branch", "resolve_modes")
 OPTIONAL = {"ttl_seconds": 900, "retry": 1, "protected_globs": (), "plan_approval_public_key": "",
-            "activation_ref": "", "system_one_model": "", "release_sensitive_paths": ()}
+            "activation_ref": "", "system_one_model": "", "release_sensitive_paths": (), "pr_only_contexts": ()}
 FILE_KEYS = ("protected_globs", "plan_approval_public_key", "activation_ref", "system_one_model",
              "release_sensitive_paths")
 REPO = re.compile(r"(?!\.{1,2}/)[A-Za-z0-9_.-]+/(?!\.{1,2}$)[A-Za-z0-9_.-]+")
@@ -39,6 +39,7 @@ class ReconcileConfig:
     activation_ref: str = ""
     system_one_model: str = ""
     release_sensitive_paths: tuple = ()
+    pr_only_contexts: tuple = ()
 
 
 def _keys(name, value, required, allowed):
@@ -91,10 +92,17 @@ def _modes(value):
     return result
 
 
-def _globs(value):
+def _globs(value, name="protected_globs"):
     if not isinstance(value, list):
-        raise ReconcileError("protected_globs must be a list")
-    return tuple(_text("protected_globs entry", item) for item in value)
+        raise ReconcileError(f"{name} must be a list")
+    return tuple(_text(f"{name} entry", item) for item in value)
+
+
+def _contexts(value):
+    names = _globs(value, "pr_only_contexts")
+    if len(set(names)) != len(names):
+        raise ReconcileError("pr_only_contexts must not contain duplicates")
+    return names
 
 
 def _unset_or(name, value, pattern):
@@ -132,6 +140,7 @@ def parse_config(data):
         activation_ref=_unset_or("activation_ref", data.get("activation_ref", ""), ACTIVATION_REF),
         system_one_model=_unset_or("system_one_model", data.get("system_one_model", ""), MODEL),
         release_sensitive_paths=_literal_paths(data.get("release_sensitive_paths", [])),
+        pr_only_contexts=_contexts(data.get("pr_only_contexts", [])),
     )
 
 

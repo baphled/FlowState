@@ -2,6 +2,9 @@
   "activation_ref": "",
   "integration_branch": "next",
   "plan_approval_public_key": "6fb1f441896777336a174db186520ca585e29d95968851c708a19c667a2f8f15",
+  "pr_only_contexts": [
+    "flowstate/merge-admission"
+  ],
   "protected_globs": [
     ".github/**",
     ".githooks/**",
