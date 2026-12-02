@@ -930,3 +930,69 @@ var _ = Describe("The reactive overflow net", func() {
 		It("never calls the summariser", func() { Expect(summaryCalls(streamer.reqs)).To(BeZero()) })
 	})
 })
+
+var _ = Describe("The automatic compaction's summariser (ADR-014 section 5)", func() {
+	var (
+		cfg     ExecLoopConfig
+		head    *execLoopStreamer
+		serving *execLoopStreamer
+	)
+	BeforeEach(func() {
+		cfg, head = autoConfig(usedTurn("c1", 1, 100), usedTurn("c2", 1, 950), doneTurn())
+		serving = &execLoopStreamer{turns: [][]provider.StreamEvent{summaryTurn("from the reader")}}
+	})
+
+	It("sends the summary to the reader's streamer and model", func() {
+		cfg.Serving = func(context.Context) (provider.Streamer, string, bool) { return serving, "reader-model", true }
+		_, err := RunExecLoop(context.Background(), cfg)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(serving.reqs[0].Model).To(Equal("reader-model"))
+	})
+
+	It("keeps the summary off the loop's own streamer when the reader answers", func() {
+		cfg.Serving = func(context.Context) (provider.Streamer, string, bool) { return serving, "", true }
+		_, _ = RunExecLoop(context.Background(), cfg)
+		Expect(summaryCalls(head.reqs)).To(BeZero())
+	})
+
+	It("uses the session's model when the reader names none", func() {
+		cfg.Serving = func(context.Context) (provider.Streamer, string, bool) { return serving, "", true }
+		_, _ = RunExecLoop(context.Background(), cfg)
+		Expect(serving.reqs[0].Model).To(Equal(cfg.Session.ModelID))
+	})
+
+	It("does not fall back to the loop's streamer when the serving candidate does not resolve", func() {
+		cfg.Serving = func(context.Context) (provider.Streamer, string, bool) { return nil, "", true }
+		_, _ = RunExecLoop(context.Background(), cfg)
+		Expect(summaryCalls(head.reqs)).To(BeZero())
+	})
+
+	It("continues the run, with no compaction, when the serving candidate does not resolve", func() {
+		cfg.Serving = func(context.Context) (provider.Streamer, string, bool) { return nil, "", true }
+		res, err := RunExecLoop(context.Background(), cfg)
+		Expect(err == nil && res.FinalContent == "done" && countOf(cfg, TypeContextCompacted) == 0).To(BeTrue())
+	})
+
+	It("summarises on the loop's streamer when the reader says the run has no decorator", func() {
+		cfg, head = autoConfig(usedTurn("c1", 1, 100), usedTurn("c2", 1, 950), summaryTurn("own"), doneTurn())
+		cfg.Serving = func(context.Context) (provider.Streamer, string, bool) { return nil, "", false }
+		_, _ = RunExecLoop(context.Background(), cfg)
+		Expect(summaryCalls(head.reqs)).To(Equal(1))
+	})
+
+	Context("when the run is cancelled inside the serving candidate's summary call", func() {
+		var err error
+		BeforeEach(func() {
+			ctx, cancel := context.WithCancel(context.Background())
+			DeferCleanup(cancel)
+			cancelling := &cancelOnStream{execLoopStreamer: execLoopStreamer{turns: [][]provider.StreamEvent{summaryTurn("s")}},
+				n: 1, cancel: cancel}
+			cfg.Serving = func(context.Context) (provider.Streamer, string, bool) { return cancelling, "", true }
+			_, err = RunExecLoop(ctx, cfg)
+		})
+
+		It("ends the run cancelled", func() { Expect(err).To(MatchError(context.Canceled)) })
+		It("appends no compaction", func() { Expect(countOf(cfg, TypeContextCompacted)).To(BeZero()) })
+		It("appends no provider.error", func() { Expect(countOf(cfg, TypeProviderError)).To(BeZero()) })
+	})
+})

@@ -346,7 +346,7 @@ func delegateLoopConfig(ctx context.Context, req *DelegateRequest, run *delegate
 		MaxTurns: grant, SystemPrompt: req.Profile.Body, Offer: run.offered,
 		Compaction: req.Compaction, ProfileWindow: req.Profile.ContextWindow,
 		Hooks: emptyHookSet(req.Hooks), Workdir: run.workdir, Agent: req.Profile.Name, Depth: max(len(chain), 1),
-		Skills: newSessionSkills(req.Profile.RequiresSkills),
+		Skills: newSessionSkills(req.Profile.RequiresSkills), Serving: servingReaderOf(req.Streamer),
 	}
 	if run.lease != nil {
 		cfg.Lease = run.lease

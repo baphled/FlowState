@@ -84,6 +84,7 @@ func RunSessionExecLoop(ctx context.Context, st *store.Store, dbPath string, ses
 		Lease:      req.Lease,
 		Hooks:      hooks,
 		Workdir:    workdir,
+		Serving:    servingReaderOf(streamer),
 	}
 	if err := bindRunBudget(ctx, st, sess, req.Budget, &cfg); err != nil {
 		return nil, err

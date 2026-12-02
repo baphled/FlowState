@@ -270,7 +270,7 @@ func coordinatorLoopConfig(st *Store, sess *store.Session, coord agent.Profile, 
 		// each turn; a coordinator with requires_skills is gated and its listing names them (D10), as a child is.
 		SystemPrompt: coord.Body, Offer: offer, Skills: newSessionSkills(coord.RequiresSkills),
 		Compaction: cfg.Compaction, ProfileWindow: coord.ContextWindow,
-		Hooks: emptyHookSet(cfg.Hooks), Workdir: cfg.Workdir, Agent: coord.Name,
+		Hooks: emptyHookSet(cfg.Hooks), Workdir: cfg.Workdir, Agent: coord.Name, Serving: servingReaderOf(cfg.Streamer),
 	}
 }
 
