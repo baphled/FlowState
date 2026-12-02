@@ -97,7 +97,7 @@ event log; `{"budget","max_tokens"}` mirrors the CLI flags, provider failures
 `output_truncated` failure (a loop turn cut off at the output cap twice, exit 5) 409, a `hook_stop` (a `turn.after`
 hook stopped the run, exit 5) 409, a `skill_required` (a required skill still not loaded after the one reminder
 turn, ADR-013 D10; exit 5) 409, a `hook_refused` (a `user.prompt`
-hook refused the run, exit 2) 422, any
+hook refused the run, exit 2) 422, a `config_invalid` (a refused hook file or failover setting, exit 4) 400, any
 other failure keeps its own class (a storage error while recording the turn is 500 `internal`, and `session
 run` exits 1), and the route's deadline extends 10 minutes; a client disconnect or shutdown mid-run cancels
 the session, as
