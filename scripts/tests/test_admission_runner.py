@@ -1,12 +1,14 @@
 """Terminal publication, polling and timeout controls with no signing authority."""
 import io
+import hashlib
 import os
 import sys
 import tempfile
+import time
 import unittest
 import signal
 import subprocess
-from contextlib import redirect_stdout
+from contextlib import nullcontext, redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -19,9 +21,11 @@ from scripts.admission_runner import (
     serve,
 )
 from scripts.status_issuer import StatusIssuer
+from scripts.review_signature import canonical_payload
 from scripts.tests.test_status_issuer import CONTEXT, protection
 from scripts.tests.test_admission_io import (
-    HEAD, FakeGitHub, FakePublisher, FakeDropbox, REVIEW_PRIVATE, EXECUTION_PRIVATE, public,
+    HEAD, FakeGitHub, FakePublisher, FakeDropbox, REVIEW_PRIVATE, EXECUTION_PRIVATE, EXECUTION_REF, REVIEW_REF,
+    agent_review, public, sign,
 )
 
 CONFIG = {'repository': 'baphled/FlowState', 'repository_id': 1191083392,
@@ -361,6 +365,42 @@ class Runner(unittest.TestCase):
                 patch('scripts.admission_runner.process', return_value=True) as processed:
             scan(CONFIG, None, published)
         self.assertIs(processed.call_args.args[3], published)
+
+    def test_process_injects_the_reconcile_gate_and_run_candidate_hands_it_to_execute(self):
+        adapter = lambda head, github, dropbox: None
+        with patch('scripts.admission_runner.AppCredentials', return_value=Mock()), \
+                patch('scripts.admission_runner.StatusIssuer', return_value=Mock()), \
+                patch('scripts.admission_runner.execute') as executed, \
+                patch('scripts.admission_runner.gate', return_value=adapter) as built, patch('sys.stderr', io.StringIO()):
+            process(225, FakeGitHub(), self.serving_config(), PublishedRecords())
+            run_candidate(226, FakeGitHub(), Mock(), self.serving_config(), lambda: 150, adapter)
+        self.assertEqual((built.call_count, [call.args[-1] for call in executed.call_args_list]), (1, [adapter, adapter]))
+
+    def reviewed(self):
+        """A reviewed `FakeGitHub` and its config over a Dropbox whose review is valid now: `process` evaluates
+        with the real clock, so the shared fixture (valid at 150) would be stale before the adapter ran."""
+        now = int(time.time())
+        review = agent_review(issued_at=now - 60, expires_at=now + 600)
+        execution = sign({"record_type": "flowstate-review-execution-v1", "metadata_ref": EXECUTION_REF, "state": "completed",
+                          "verdict": "PASS", "reviewer": review["reviewer"], "implementer": review["implementer"],
+                          "review_payload_sha256": hashlib.sha256(canonical_payload(review)).hexdigest()}, EXECUTION_PRIVATE)
+        github, dropbox = FakeGitHub(), FakeDropbox()
+        github.request = lambda method, path: {"check_runs": github.checks} if "/check-runs" in path else []
+        dropbox.record = lambda reference: {REVIEW_REF: review, EXECUTION_REF: execution}.get(reference) or FakeDropbox.record(dropbox, reference)
+        return github, dict(self.serving_config(), dropbox_read_token=dropbox)
+
+    def test_the_credentials_are_closed_after_the_adapter_refuses_or_interrupts(self):
+        for error in (AdmissionError('reconcile refused: KeyError'), KeyboardInterrupt()):
+            credentials, issuer, posted = Mock(), *issuing(protection())
+            escape = self.assertRaises(KeyboardInterrupt) if isinstance(error, KeyboardInterrupt) else nullcontext()
+            with self.subTest(error=type(error).__name__), \
+                    patch('scripts.admission_runner.AppCredentials', return_value=credentials), \
+                    patch('scripts.admission_runner.StatusIssuer', return_value=issuer), \
+                    patch('scripts.admission_runner.gate', return_value=Mock(side_effect=error)), \
+                    patch('sys.stderr', io.StringIO()), escape:
+                github, config = self.reviewed()
+                process(225, github, config, PublishedRecords())
+            self.assertEqual((credentials.close.call_count, posted[-1][0]), (1, 'failure'))
 
     def test_scan_forgets_heads_that_are_no_longer_open_candidates(self):
         reader = Mock()

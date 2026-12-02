@@ -7,13 +7,14 @@ import time
 from pathlib import Path
 
 from scripts.admission_config import configuration
-from scripts.admission_io import GitHub, execute
+from scripts.admission_io import GitHub, execute, unchecked
 from scripts.admission_local_dropbox import LocalDropbox
 from scripts.admission_metadata import AdmissionError, SHA, refusal_state
 from scripts.admission_publish import ChangedStatusPublisher, PublishedRecords, retain_heads
 from scripts.admission_monitor import report, watch
 from scripts.admission_service import ready
 from scripts.app_credentials import AppCredentials
+from scripts.reconcile_runner import gate
 from scripts.status_issuer import StatusIssuer, verify_status_source
 
 SCAN_FAILURE_LIMIT = 20
@@ -64,13 +65,14 @@ def startup(config):
         credentials.close()
 
 
-def run_candidate(number, reader, publisher, config, clock=time.time):
+def run_candidate(number, reader, publisher, config, clock=time.time, extra_checks=unchecked):
     """Publish terminal failure for validation, unexpected exceptions and interrupts.
 
     Return True only when the evaluated success is what stands on the head: a failure substituted
     by the publisher (exhausted head, unknown status count) or no publication at all returns False.
     An interrupt (KeyboardInterrupt, SystemExit) is always re-raised after a best-effort failure
-    publication, whatever that publication does.
+    publication, whatever that publication does. `extra_checks` is the gate `execute()` runs before
+    success (the reconcile gate, handed in by `process`; `unchecked` when a caller has none).
     """
     head = reader.pr(number).get('head', {}).get('sha')
     if not SHA.fullmatch(str(head)):
@@ -78,7 +80,7 @@ def run_candidate(number, reader, publisher, config, clock=time.time):
     candidate = CandidatePublisher(publisher, head)
     try:
         execute({'pull_request': {'number': number}}, reader, config['dropbox_read_token'],
-                candidate, config['review_public_key'], config['execution_public_key'], clock, ('Build',))
+                candidate, config['review_public_key'], config['execution_public_key'], clock, ('Build',), extra_checks)
         return candidate.outcome == 'success'
     except BaseException as error:
         if isinstance(error, Exception):
@@ -103,6 +105,7 @@ def process(number, reader, config, published=None):
 
     `published` is the process-lived PublishedRecords: the last status per head, its status
     count and its waiting clock. It is created here when absent, which loses them after the call.
+    The candidate is evaluated with the reconcile gate (`reconcile_runner.gate`) injected into `execute()`.
     """
     credentials = AppCredentials(config['repository'], config['repository_id'], config['app_id'],
                                  config['installation_id'], config['private_key'])
@@ -111,7 +114,7 @@ def process(number, reader, config, published=None):
         head = reader.pr(number).get('head', {}).get('sha')
         issuer = StatusIssuer(config['repository'], credentials, reader)
         publisher = CandidatePublisher(ChangedStatusPublisher(issuer, published, reader), head)
-        return run_candidate(number, reader, publisher, config)
+        return run_candidate(number, reader, publisher, config, extra_checks=gate())
     except BaseException as error:
         interrupt = None if isinstance(error, Exception) else error
         raise

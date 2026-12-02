@@ -133,13 +133,24 @@ def record_readset(fetch):
             read(reference)
     return read, recheck
 
+SUCCESS = "Verified evidence and independent exact-head agent review"
+
+
+def unchecked(head, github, dropbox):
+    """The default `extra_checks`: no further check, so the success names no tip."""
+    return None
+
+
 def execute(event, github, dropbox_token, publisher, review_key, execution_key, clock,
-            required_checks):
+            required_checks, extra_checks=unchecked):
     """Authenticate evidence before asking a separate trusted issuer for success.
 
     Caller supplies qualified public authorities and an isolated status publisher.
     `required_checks` is trusted configuration naming the CI checks that must
     have succeeded on the exact candidate head; it is never read from PR data.
+    `extra_checks(head, github, dropbox)` is an optional injected check that runs after every check
+    above and before success (the trusted runner's reconcile gate): an `AdmissionPending` it raises
+    publishes pending, any other error a failure, and the tip it returns is named in the success.
     This validation has no merge-time reservation or exclusive merge capability.
     """
     if not all((callable(getattr(publisher, "status", None)), publisher is not github, callable(clock))):
@@ -168,10 +179,11 @@ def execute(event, github, dropbox_token, publisher, review_key, execution_key, 
             raise AdmissionError("PR state changed during admission (head changed or other drift)")
         verify_required_checks(head, github, required_checks)
         validate_review_scope(review, candidate, int(clock()))
+        tip = extra_checks(head, github, dropbox)
     except AdmissionError as error:
         publisher.status(head, refusal_state(error), str(error))
         raise
-    publisher.status(head, "success", "Verified evidence and independent exact-head agent review")
+    publisher.status(head, "success", SUCCESS if tip is None else f"{SUCCESS} (tip {tip})")
 
 def main():
     print("FAIL: privileged admission requires an explicitly configured trusted runner; "
