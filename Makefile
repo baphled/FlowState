@@ -4,6 +4,7 @@
 export FLOWSTATE_PR_MAX_LINES
 
 .PHONY: all build run test test-e2e fmt lint check clean help ai-commit check-ai-attribution list-ai-commits install-tools check-pr-size check-size-live install-hooks check-python-contract
+.PHONY: web-install web-build
 .PHONY: check-admission-commits check-admission merge-pr preflight preflight-guard
 .PHONY: reconcile check-reconciliation session-gate
 .PHONY: package-admission-runner install-admission-runner admission-runner-start admission-runner-stop admission-runner-status
@@ -176,6 +177,27 @@ check-documentation: ## Check committed documentation (BASE_SHA=PR base)
 	node --test scripts/tests/docs_contract.test.mjs
 	node scripts/check_docs.mjs --base "$(BASE_SHA)"
 
+
+#
+# Web console (vite + vue). Every path outside /ui/ is an API path, so the build must
+# reference assets under /ui/ only. The base check is an independent oracle: it reads the
+# built index.html, not vite.config.ts. web-install guards both manifest files: without
+# them npm resolves the repository root package.json (commitlint) instead and reports success.
+#
+
+web-install: ## Install web console dependencies with npm ci (fails on lockfile drift)
+	@for f in package.json package-lock.json; do test -f web/$$f || { echo "web-install: web/$$f is missing" >&2; exit 1; }; done
+	cd web && npm ci --ignore-scripts
+
+web-build: ## Build the web console; fail unless every index.html src and href is under /ui/
+	rm -rf web/dist
+	cd web && npm run build
+	@html=web/dist/index.html; \
+	test -f "$$html" || { echo "web-build: $$html was not built" >&2; exit 1; }; \
+	refs=$$(grep -oE '(src|href)="[^"]*"' "$$html"); \
+	test -n "$$refs" || { echo "web-build: $$html references no script or stylesheet" >&2; exit 1; }; \
+	bad=$$(printf '%s\n' "$$refs" | grep -v '="/ui/'); \
+	test -z "$$bad" || { echo "web-build: $$html references assets outside /ui/:" >&2; printf '%s\n' "$$bad" >&2; exit 1; }
 
 #
 # Dependencies
