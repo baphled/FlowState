@@ -366,11 +366,27 @@ jobs:
       - name: Run CLI end-to-end matrix suite
         run: make test-e2e
 
+  web:
+    name: Web Console
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+
+      - name: Install web console dependencies
+        run: make web-install
+
+      - name: Build web console under /ui/
+        run: make web-build
+
   build:
     name: Build
     runs-on: ubuntu-latest
     if: ${{ always() }}
-    needs: [lint, test, metadata, security, scope, commitlint, pr-policy, review-handoff]
+    needs: [lint, test, metadata, security, scope, commitlint, pr-policy, review-handoff, web]
     steps:
       - name: Require successful prerequisites
         env:
