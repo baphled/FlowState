@@ -12,6 +12,13 @@ export default mergeConfig(
     test: {
       environment: 'jsdom',
       include: ['src/**/*.spec.ts'],
+      // Vitest backs import.meta.env with process.env and never reads the Vite `base`, so a spec
+      // would see BASE_URL as "/". Carrying the merged base over keeps the router on /ui/ in the
+      // specs, as in the built console.
+      env: { BASE_URL: viteConfig.base ?? '/' },
+      // Shuffled like Ginkgo's --randomize-all: no spec may depend on another's order. Vitest
+      // prints the seed of every run, so a failure replays with --sequence.seed=<seed>.
+      sequence: { shuffle: true },
     },
   }),
 );
