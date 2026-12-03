@@ -40,6 +40,21 @@ type Session struct {
 	ParentID  string
 }
 
+// SessionPage is one page request for ListSessionsPage. Status and ParentID
+// filter exactly (empty = no filter; a root's NULL parent never matches a
+// ParentID, and an unknown parent is an empty page). AfterID is a session id
+// whose (CreatedAt, ID) key under the list order starts the page: only rows
+// strictly after it are returned, and an unknown id is ErrUnknownSession.
+// Limit bounds the page: > 0 keeps at most Limit rows, 0 is unbounded (the
+// whole filter, or everything after the cursor) and a negative value is an
+// error, never an unbounded read.
+type SessionPage struct {
+	Status   string
+	ParentID string
+	AfterID  string
+	Limit    int
+}
+
 // EventWriter is the single serialized event writer for one session
 // (DATA-MODEL §5). It owns the next-seq allocation and every events
 // insert inside a transaction. Release it with Close so a later writer

@@ -10,6 +10,12 @@ import (
 type Ports struct {
 	// ListSessions returns sessions, optionally filtered by status.
 	ListSessions func(ctx context.Context, status string) ([]Session, error)
+	// SessionsPage returns one filtered, cursor-ordered, bounded page of
+	// sessions in list order (see SessionPage); the route validates the
+	// limit against its cap. An unknown cursor or status keeps usage and an
+	// unknown parent is an empty page, never nil; ListSessions stays the
+	// unbounded legacy read.
+	SessionsPage func(ctx context.Context, page SessionPage) ([]Session, error)
 	// InspectSession returns one session and its ordered event log.
 	InspectSession func(ctx context.Context, id string) (Session, []Event, error)
 	// CloseSession closes a session and returns the closed row.
@@ -70,6 +76,18 @@ type Session struct {
 	Harness   string
 	ConfigSHA string
 	ParentID  string
+}
+
+// SessionPage is the server-owned page request for Ports.SessionsPage:
+// Status and ParentID filter exactly (empty = no filter), AfterID is the
+// session id whose position in list order the page continues after, and
+// Limit bounds the page (0 = unbounded). The store's page type stays behind
+// the app port's scalar arguments; serve maps this DTO onto them.
+type SessionPage struct {
+	Status   string
+	ParentID string
+	AfterID  string
+	Limit    int
 }
 
 // Event is the event DTO; Payload is the stored canonical JSON object.

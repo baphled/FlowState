@@ -9,6 +9,7 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
+	"github.com/baphled/flowstate/internal/session"
 	"github.com/baphled/flowstate/internal/store"
 )
 
@@ -576,5 +577,76 @@ var _ = Describe("CreateChildSession under a done context", func() {
 
 	It("maps onto the interrupt error code", func() {
 		Expect(ErrorCode(err)).To(Equal(CodeSessionCancelled))
+	})
+})
+
+// sessionIDs projects a session page onto its ids.
+func sessionIDs(rows []store.Session) []string {
+	out := make([]string, len(rows))
+	for i, r := range rows {
+		out[i] = r.ID
+	}
+	return out
+}
+
+// sessionPageStore seeds three sessions and returns the store and their ids
+// in list order; panics are setup failures.
+func sessionPageStore() (*store.Store, []string) {
+	st := mustOpenStore()
+	DeferCleanup(func() { _ = st.Close() })
+	ctx := context.Background()
+	for i := 0; i < 3; i++ {
+		mustCreateSession(ctx, st, "z.ai")
+	}
+	rows, err := ListSessions(ctx, st, "")
+	if err != nil {
+		panic(err)
+	}
+	ids := make([]string, len(rows))
+	for i, r := range rows {
+		ids[i] = r.ID
+	}
+	return st, ids
+}
+
+var _ = Describe("ListSessionsPage", func() {
+	It("returns the rows after the cursor through the scalar arguments", func() {
+		st, ids := sessionPageStore()
+		rows, err := ListSessionsPage(context.Background(), st, "", "", ids[0], 5)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(sessionIDs(rows)).To(Equal(ids[1:]))
+	})
+
+	It("filters by parent and pages through the scalar arguments", func() {
+		st, ids := sessionPageStore()
+		child := mustCreateChildSession(context.Background(), st, ids[0])
+		rows, err := ListSessionsPage(context.Background(), st, "", ids[0], "", 1)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(sessionIDs(rows)).To(Equal([]string{child.ID}))
+	})
+
+	It("maps an unknown cursor onto usage, never an empty page", func() {
+		st, _ := sessionPageStore()
+		_, err := ListSessionsPage(context.Background(), st, "", "", "01a1f000-0000-4000-8000-00000000dead", 5)
+		Expect(ErrorCode(err)).To(Equal(CodeUsage))
+	})
+
+	It("keeps the store sentinel in the wrapped cursor error", func() {
+		st, _ := sessionPageStore()
+		_, err := ListSessionsPage(context.Background(), st, "", "", "01a1f000-0000-4000-8000-00000000dead", 5)
+		Expect(err).To(MatchError(store.ErrUnknownSession))
+	})
+
+	It("maps an unknown status onto usage", func() {
+		st, _ := sessionPageStore()
+		_, err := ListSessionsPage(context.Background(), st, "banana", "", "", 5)
+		Expect(ErrorCode(err)).To(Equal(CodeUsage))
+	})
+
+	It("refuses an unknown status before the store is read", func() {
+		st := mustOpenStore()
+		_ = st.Close()
+		_, err := ListSessionsPage(context.Background(), st, "banana", "", "", 5)
+		Expect(err).To(MatchError(session.ErrUsage))
 	})
 })
