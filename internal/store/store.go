@@ -8,6 +8,7 @@
 package store
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 
@@ -23,7 +24,7 @@ func openDSN(dsn, path string, migrate bool) (*Store, error) {
 	// Force a single connection so all access shares one serialization
 	// domain; the event writer is serialized by design.
 	db.SetMaxOpenConns(1)
-	if err := db.Ping(); err != nil {
+	if err := db.PingContext(context.Background()); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("ping sqlite: %w", err)
 	}
