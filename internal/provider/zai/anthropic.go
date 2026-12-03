@@ -88,17 +88,17 @@ func (p *Provider) codingStreamAnthropic(ctx context.Context, req *provider.Chat
 		defer close(out)
 		names, err := p.requestToolNames(req)
 		if err != nil {
-			out <- provider.StreamEvent{Kind: provider.StreamEventError, Err: err}
+			codingSend(ctx, out, provider.StreamEvent{Kind: provider.StreamEventError, Err: err})
 			return
 		}
 		body, err := p.codingPost(ctx, req, true)
 		if err != nil {
-			out <- provider.StreamEvent{Err: err}
+			codingSend(ctx, out, provider.StreamEvent{Err: err})
 			return
 		}
 		defer body.Close()
 		if err := p.readAnthropicStream(ctx, body, names, out); err != nil && ctx.Err() == nil {
-			out <- provider.StreamEvent{Kind: provider.StreamEventError, Err: err}
+			codingSend(ctx, out, provider.StreamEvent{Kind: provider.StreamEventError, Err: err})
 		}
 	}()
 	return out

@@ -8,12 +8,14 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	"go.uber.org/goleak"
 
 	"github.com/baphled/flowstate/internal/provider"
 	"github.com/baphled/flowstate/internal/provider/zai"
@@ -472,5 +474,269 @@ var _ = Describe("Context overflow classification", func() {
 			}
 		}
 		Expect(got).To(MatchError(provider.ErrContextOverflow))
+	})
+})
+
+// Ginkgo's output interceptor (--procs>1) starts these two goroutines at the start of every node,
+// including AfterSuite, after the baseline was taken.
+const (
+	ginkgoInterceptorSelect = "github.com/onsi/ginkgo/v2/internal.(*genericOutputInterceptor).ResumeIntercepting.func1"
+	ginkgoInterceptorCopy   = "github.com/onsi/ginkgo/v2/internal.(*genericOutputInterceptor).ResumeIntercepting.func1.1"
+)
+
+var leakBaseline goleak.Option
+
+var _ = BeforeSuite(func() { leakBaseline = goleak.IgnoreCurrent() })
+
+var _ = AfterSuite(func() {
+	http.DefaultTransport.(*http.Transport).CloseIdleConnections()
+	err := goleak.Find(leakBaseline,
+		goleak.IgnoreAnyFunction(ginkgoInterceptorSelect),
+		goleak.IgnoreAnyFunction(ginkgoInterceptorCopy),
+	)
+	Expect(err).NotTo(HaveOccurred())
+})
+
+// blockedSender parks on an unbuffered send until a receiver arrives.
+func blockedSender(release chan<- int) { release <- 1 }
+
+// startBlockedSender returns a baseline taken before the goroutine starts and
+// the channel that releases it by a receive; closing it would panic the sender.
+func startBlockedSender() (goleak.Option, chan int) {
+	baseline := goleak.IgnoreCurrent()
+	release := make(chan int)
+	go blockedSender(release)
+	return baseline, release
+}
+
+var _ = Describe("goroutine leak detector", func() {
+	It("reports a goroutine blocked on an unbuffered send", func() {
+		baseline, release := startBlockedSender()
+		DeferCleanup(func() { <-release })
+		err := goleak.Find(baseline)
+		Expect(err).To(MatchError(ContainSubstring("blockedSender")))
+	})
+
+	It("stops reporting the goroutine once a receive releases it", func() {
+		baseline, release := startBlockedSender()
+		<-release
+		Eventually(func() error { return goleak.Find(baseline) }).
+			WithTimeout(2 * time.Second).WithPolling(50 * time.Millisecond).Should(Succeed())
+	})
+})
+
+// parkedProducers counts zai goroutines parked in a channel send, or in the select of the guarded
+// send codingSend. A goroutine waiting for a connection is in a select too (net/http getConn), so
+// that state alone does not count: a cancel must not arrive before the producer reached its send.
+func parkedProducers() int {
+	buf := make([]byte, 1<<20)
+	count := 0
+	for _, g := range strings.Split(string(buf[:runtime.Stack(buf, true)]), "\n\n") {
+		if !strings.Contains(g, "internal/provider/zai.") {
+			continue
+		}
+		if strings.Contains(g, "[chan send") || (strings.Contains(g, "[select") && strings.Contains(g, "zai.codingSend")) {
+			count++
+		}
+	}
+	return count
+}
+
+// awaitProducerParked returns once more producers are parked than before and fails the spec
+// otherwise, so a cancel can never arrive before the producer reached its send.
+func awaitProducerParked(before int) {
+	for end := time.Now().Add(2 * time.Second); time.Now().Before(end); <-time.After(5 * time.Millisecond) {
+		if parkedProducers() > before {
+			return
+		}
+	}
+	Fail("no new producer goroutine parked at a send")
+}
+
+func statusHandler(code int) http.HandlerFunc {
+	return func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, `{"error":{"code":"x","message":"boom"}}`, code)
+	}
+}
+
+func bodyHandler(body string) http.HandlerFunc {
+	return func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, body)
+	}
+}
+
+// anthropicRoute selects the Z.ai Anthropic-compatible coding route, plus any extra options.
+func anthropicRoute(extra ...zai.Option) []zai.Option {
+	return append([]zai.Option{zai.WithCoding(), zai.WithCodingRoute("anthropic")}, extra...)
+}
+
+// collidingTools holds two tool names that share the wire name fs_read.
+func collidingTools() *provider.ChatRequest {
+	schema := json.RawMessage(`{}`)
+	return &provider.ChatRequest{Tools: []provider.ToolDefinition{{Name: "fs.read", Parameters: schema}, {Name: "fs_read", Parameters: schema}}}
+}
+
+var _ = Describe("a stream nobody reads", func() {
+	DescribeTable("releases its producer goroutine when the caller cancels",
+		func(handler http.HandlerFunc, req *provider.ChatRequest, opts []zai.Option) {
+			srv := httptest.NewServer(handler)
+			DeferCleanup(srv.Close)
+			baseline := goleak.IgnoreCurrent()
+			ctx, cancel := context.WithCancel(context.Background())
+			DeferCleanup(cancel)
+			p := zai.New("test-key", append([]zai.Option{zai.WithBaseURL(srv.URL)}, opts...)...)
+			before := parkedProducers()
+			_ = p.Stream(ctx, req)
+			awaitProducerParked(before)
+			cancel()
+			Eventually(func() error {
+				http.DefaultClient.CloseIdleConnections()
+				srv.CloseClientConnections()
+				return goleak.Find(baseline)
+			}).WithTimeout(2 * time.Second).WithPolling(50 * time.Millisecond).Should(Succeed())
+		},
+		Entry("plain route, HTTP 500 (zai.go:234)", statusHandler(500), &provider.ChatRequest{}, nil),
+		Entry("plain route, a non-JSON SSE chunk (zai.go:295)", bodyHandler("data: {not json\n\n"), &provider.ChatRequest{}, nil),
+		Entry("plain route, usage with prompt_tokens -1 (zai.go:300)", bodyHandler("data: {\"usage\":{\"prompt_tokens\":-1}}\n\n"), &provider.ChatRequest{}, nil),
+		Entry("anthropic route, colliding tool names, no HTTP (anthropic.go:91)", statusHandler(200), collidingTools(), anthropicRoute(zai.WithAnthropicTools())),
+		Entry("anthropic route, HTTP 500 (anthropic.go:96)", statusHandler(500), &provider.ChatRequest{}, anthropicRoute()),
+		Entry("anthropic route, EOF before message_stop (anthropic.go:101)", bodyHandler(""), &provider.ChatRequest{}, anthropicRoute()),
+	)
+
+	It("releases its producer goroutine when the server is closed and the caller cancels", func() {
+		srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+		srv.Close()
+		baseline := goleak.IgnoreCurrent()
+		ctx, cancel := context.WithCancel(context.Background())
+		DeferCleanup(cancel)
+		p := zai.New("test-key", zai.WithBaseURL(srv.URL))
+		before := parkedProducers()
+		_ = p.Stream(ctx, &provider.ChatRequest{})
+		awaitProducerParked(before)
+		cancel()
+		Eventually(func() error { return goleak.Find(baseline) }).
+			WithTimeout(2 * time.Second).WithPolling(50 * time.Millisecond).Should(Succeed())
+	})
+})
+
+var _ = Describe("a stream that fails", func() {
+	It("delivers one error event to a reader when the server is closed", func() {
+		srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+		srv.Close()
+		p := zai.New("test-key", zai.WithBaseURL(srv.URL))
+		var events []provider.StreamEvent
+		for ev := range p.Stream(context.Background(), &provider.ChatRequest{}) {
+			events = append(events, ev)
+		}
+		Expect(events).To(ConsistOf(HaveField("Err", HaveOccurred())))
+	})
+
+	It("delivers the content before the error when a later chunk is malformed", func() {
+		_, p := newTestServer(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n\ndata: {not json}\n\n")
+		})
+		var events []provider.StreamEvent
+		for ev := range p.Stream(context.Background(), &provider.ChatRequest{}) {
+			events = append(events, ev)
+		}
+		var target any
+		jerr := json.Unmarshal([]byte("{not json"), &target)
+		Expect(events).To(Equal([]provider.StreamEvent{{Content: "a"}, {Err: fmt.Errorf("zai: bad stream chunk: %w", jerr)}}))
+	})
+
+	DescribeTable("keeps the api key and the Authorization header out of a failing stream's error events",
+		func(handler http.HandlerFunc, req *provider.ChatRequest, opts []zai.Option) {
+			srv := httptest.NewServer(handler)
+			DeferCleanup(srv.Close)
+			p := zai.New("test-key", append([]zai.Option{zai.WithBaseURL(srv.URL)}, opts...)...)
+			var texts []string
+			for ev := range p.Stream(context.Background(), req) {
+				if ev.Err != nil {
+					texts = append(texts, ev.Err.Error())
+				}
+			}
+			Expect(texts).To(And(
+				Not(BeEmpty()), // the reader saw the failure
+				HaveEach(Not(MatchRegexp("test-key|Authorization"))),
+			))
+		},
+		Entry("plain route, HTTP 500", statusHandler(500), &provider.ChatRequest{}, nil),
+		Entry("plain route, a non-JSON SSE chunk", bodyHandler("data: {not json\n\n"), &provider.ChatRequest{}, nil),
+		Entry("plain route, usage with prompt_tokens -1", bodyHandler("data: {\"usage\":{\"prompt_tokens\":-1}}\n\n"), &provider.ChatRequest{}, nil),
+		Entry("anthropic route, colliding tool names", statusHandler(200), collidingTools(), anthropicRoute(zai.WithAnthropicTools())),
+		Entry("anthropic route, HTTP 500", statusHandler(500), &provider.ChatRequest{}, anthropicRoute()),
+		Entry("anthropic route, EOF before message_stop", bodyHandler(""), &provider.ChatRequest{}, anthropicRoute()),
+	)
+})
+
+// closeRecordingTransport wraps a transport and reports each response body's Close on its
+// channel, so a spec can prove the adapter closed the body; the real transport shows that only
+// through its own drain timing.
+type closeRecordingTransport struct {
+	base   http.RoundTripper
+	closed chan struct{}
+}
+
+func (t *closeRecordingTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	resp, err := t.base.RoundTrip(r)
+	if err != nil {
+		return nil, err
+	}
+	resp.Body = &closeRecordingBody{ReadCloser: resp.Body, closed: t.closed}
+	return resp, nil
+}
+
+type closeRecordingBody struct {
+	io.ReadCloser
+	closed chan<- struct{}
+}
+
+func (b *closeRecordingBody) Close() error {
+	select {
+	case b.closed <- struct{}{}:
+	default:
+	}
+	return b.ReadCloser.Close()
+}
+
+// bodyCloseRecorder returns a client whose every response body reports its Close on the channel.
+func bodyCloseRecorder() (*http.Client, <-chan struct{}) {
+	closed := make(chan struct{}, 4)
+	return &http.Client{Transport: &closeRecordingTransport{base: http.DefaultTransport, closed: closed}}, closed
+}
+
+var _ = Describe("the response body", func() {
+	It("is closed once the stream ends", func() {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = io.WriteString(w, "data: [DONE]\n\n")
+		}))
+		DeferCleanup(srv.Close)
+		client, closed := bodyCloseRecorder()
+		p := zai.New("test-key", zai.WithBaseURL(srv.URL), zai.WithClient(client))
+		for range p.Stream(context.Background(), &provider.ChatRequest{}) {
+		}
+		Eventually(closed).WithTimeout(2 * time.Second).WithPolling(50 * time.Millisecond).Should(Receive())
+	})
+
+	It("is closed when the caller cancels mid-stream", func() {
+		release := make(chan struct{})
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n\n")
+			w.(http.Flusher).Flush()
+			<-release
+		}))
+		DeferCleanup(srv.Close)
+		DeferCleanup(func() { close(release) })
+		client, closed := bodyCloseRecorder()
+		p := zai.New("test-key", zai.WithBaseURL(srv.URL), zai.WithClient(client))
+		ctx, cancel := context.WithCancel(context.Background())
+		DeferCleanup(cancel)
+		events := p.Stream(ctx, &provider.ChatRequest{})
+		firstErr := (<-events).Err
+		Expect(firstErr).NotTo(HaveOccurred()) // setup: the body is open and being read
+		cancel()
+		Eventually(closed).WithTimeout(2 * time.Second).WithPolling(50 * time.Millisecond).Should(Receive())
 	})
 })
