@@ -391,6 +391,11 @@ jobs:
       - name: Test web console
         run: make web-test
 
+      - name: Check the web console test contract
+        run: make web-test-contract
+
+      - name: Prove the web console test contract rejects a violation
+        run: make web-test-contract-selftest
       - name: Build web console under /ui/
         run: make web-build
 

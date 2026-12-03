@@ -4,7 +4,7 @@
 export FLOWSTATE_PR_MAX_LINES
 
 .PHONY: all build run test test-e2e fmt lint check clean help ai-commit check-ai-attribution list-ai-commits install-tools check-pr-size check-size-live install-hooks check-python-contract
-.PHONY: web-install web-build web-typecheck web-lint web-lint-selftest web-test web-embed web-embed-check
+.PHONY: web-install web-build web-typecheck web-lint web-lint-selftest web-test web-test-contract web-test-contract-selftest web-embed web-embed-check
 .PHONY: check-admission-commits check-admission merge-pr preflight preflight-guard
 .PHONY: reconcile check-reconciliation session-gate
 .PHONY: package-admission-runner install-admission-runner admission-runner-start admission-runner-stop admission-runner-status
@@ -258,6 +258,36 @@ web-lint-selftest: ## Prove that web-lint rejects each violation: every fixture 
 # skipped spec passes this run; the Given/one-expectation structure is a later checker's job.
 web-test: ## Run the web console's Vitest suites once under jsdom (src/**/*.spec.ts; no spec fails)
 	cd web && npm run test
+
+# web-test-contract runs the checker's unittest suite, then the checker on the real tree. The checker
+# (scripts/check_web_test_contract.py) is standard-library Python and lexical: it blanks comments, string,
+# template and regex literals before it counts, walks web/ outside node_modules, dist, eslint-fixtures
+# and test-contract-fixtures, and prints one FAIL <path>:<line> <finding-id> line per finding, every
+# finding, exiting 1 on any and 0 on none. The contract it reads: a spec is src/**/*.spec.ts; every it
+# sits in a describe whose title starts with `Given ` and holds exactly one expect( (expect.any( and its
+# kind do not count); no .only, .skip, .skipIf, .runIf, .todo, xit or xdescribe; no empty it or empty
+# describe; a file it cannot read or decode is the unreadable finding and a symlink is the symlink finding,
+# never followed, never a traceback. No allowlist, comment or marker silences a finding.
+web-test-contract: ## Check every web console spec against the test contract (the checker's unittest suite runs first)
+	python3 -B -m unittest discover -s scripts/tests -p test_check_web_test_contract.py
+	python3 -B scripts/check_web_test_contract.py
+
+# web-test-contract-selftest copies each fixture under web/test-contract-fixtures/ into a scratch src/
+# and passes only when the checker exits exactly 1 with that fixture's finding id alone (0 = an inert
+# rule, 2 or more = a crash read as a rejection, a second id = a fixture breaking two rows), then copies
+# web/src/views/HomeView.spec.ts the same way and requires exit 0. The copies sit in a scratch tree because
+# the fixtures live outside src/ on purpose (W2b.1's include never collects them) and a spec outside src/
+# is itself the wrong-file-name finding.
+web-test-contract-selftest: ## Prove that web-test-contract rejects each fixture with its finding alone and passes the smoke spec
+	@checker=scripts/check_web_test_contract.py; scratch=$$(mktemp -d); trap 'rm -rf "$$scratch"' EXIT; \
+	copy() { rm -rf "$$scratch/src"; mkdir -p "$$scratch/src/views"; cp "$$1" "$$scratch/src/views/"; out=$$(python3 -B "$$checker" "$$scratch" 2>&1); rc=$$?; }; \
+	rejects() { copy "web/test-contract-fixtures/$$1.spec.ts"; \
+	test "$$rc" -eq 1 || { echo "web-test-contract-selftest: $$1.spec.ts exited $$rc, expected exactly 1 (0 = inert rule, 2+ = crash):" >&2; printf '%s\n' "$$out" >&2; exit 1; }; \
+	test "$$(printf '%s\n' "$$out" | grep -c '^FAIL ')" -eq 1 && printf '%s\n' "$$out" | grep -qx "FAIL $$scratch/src/views/$$1.spec.ts:[0-9]* $$2" || { echo "web-test-contract-selftest: $$1.spec.ts must report exactly $$2, got:" >&2; printf '%s\n' "$$out" >&2; exit 1; }; }; \
+	accepts() { copy "$$1"; test "$$rc" -eq 0 || { echo "web-test-contract-selftest: $$1 exited $$rc, expected 0:" >&2; printf '%s\n' "$$out" >&2; exit 1; }; }; \
+	rejects focused it-only; rejects skipped it-skip; rejects empty empty-test; rejects multi-expectation multi-expectation; rejects unstructured no-given-context; \
+	accepts web/src/views/HomeView.spec.ts; \
+	echo "web-test-contract-selftest: focused, skipped, empty, multi-expectation and unstructured are each rejected with exactly their finding and HomeView.spec.ts passes"
 
 # The binary embeds internal/webui/assets (go:embed all:assets in internal/webui/webui.go), whose only
 # committed file is the .keep placeholder. The contents rule rejects every dot-file, so a binary built
