@@ -30,6 +30,19 @@ import (
 
 // serveBoot boots `flowstate serve` on a fresh temp database seeded by
 // seed (may be nil) and returns the base URL and the stop func.
+
+// dataFrames returns only the data: lines of an SSE body, so a spec is unaffected
+// by id: framing or heartbeats (r15).
+func dataFrames(body string) []string {
+	var out []string
+	for _, line := range strings.Split(body, "\n") {
+		if after, ok := strings.CutPrefix(line, "data: "); ok {
+			out = append(out, after)
+		}
+	}
+	return out
+}
+
 func serveBoot(seed func(st *app.Store), extra ...string) (string, func() int) {
 	return serveBootAt(filepath.Join(GinkgoT().TempDir(), "serve.db"), seed, extra...)
 }
@@ -130,13 +143,13 @@ var _ = Describe("Serve events and stream wiring", func() {
 		res := serveReq(http.MethodGet, base+"/sessions/"+id+"/events/stream?after=-1", "")
 		data, err := io.ReadAll(res.Body)
 		must(err)
-		frames := nonEmpty(strings.Split(string(data), "\n"))
+		frames := dataFrames(string(data))
 		if !strings.Contains(frames[0], "turn.start") {
 			panic("first frame is not turn.start: " + frames[0])
 		}
 		Expect([]string{res.Header.Get("Content-Type"), fmt.Sprint(len(frames)), frames[len(frames)-1]}).To(Equal(
 			[]string{"text/event-stream", "7",
-				`data: {"session_id":"` + id + `","status":"completed"}`}))
+				`{"session_id":"` + id + `","status":"completed"}`}))
 	})
 
 	It("shuts down cleanly while a stream client is still attached", func() {

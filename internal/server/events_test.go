@@ -1,10 +1,16 @@
 package server
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -13,18 +19,22 @@ import (
 
 const streamID = "01a1f000-0000-4000-8000-000000000001"
 
+// streamHeartbeatLine is the SSE comment line a quiet stream sends as its
+// keep-alive; a client that reads only data: lines discards it.
+const streamHeartbeatLine = ": keep-alive"
+
+// seededStreamEvents is the follow fake's two-event log; streamServer copies
+// it so a spec may replace or extend its own fake's log.
+var seededStreamEvents = []Event{
+	{SessionID: streamID, Seq: 1, CreatedAt: time.Date(2026, 11, 20, 12, 0, 0, 0, time.UTC), Actor: "user", Type: "turn.start",
+		Payload: json.RawMessage(`{"task":"demo"}`), PayloadSHA: "9c2a"},
+	{SessionID: streamID, Seq: 2, CreatedAt: time.Date(2026, 11, 20, 12, 0, 0, 0, time.UTC), Actor: "engine", Type: "turn.end",
+		Payload: json.RawMessage(`{"status":"completed"}`), PayloadSHA: "8d2b"},
+}
+
 // streamServer seeds the follow fake: a two-event log and a polled status.
 func streamServer() (*Server, *fakePorts) {
-	stamp := time.Date(2026, 11, 20, 12, 0, 0, 0, time.UTC)
-	f := &fakePorts{
-		streamEvents: []Event{
-			{SessionID: streamID, Seq: 1, CreatedAt: stamp, Actor: "user", Type: "turn.start",
-				Payload: json.RawMessage(`{"task":"demo"}`), PayloadSHA: "9c2a"},
-			{SessionID: streamID, Seq: 2, CreatedAt: stamp, Actor: "engine", Type: "turn.end",
-				Payload: json.RawMessage(`{"status":"completed"}`), PayloadSHA: "8d2b"},
-		},
-		streamStatus: "active",
-	}
+	f := &fakePorts{streamEvents: slices.Clone(seededStreamEvents), streamStatus: "active"}
 	return New(f.ports()), f
 }
 
@@ -42,11 +52,73 @@ func shrinkPoll() {
 	DeferCleanup(func() { streamPollInterval = old })
 }
 
-// streamEvent1JSON/streamEvent2JSON pin the seeded events' wire bodies.
+// startStream serves the stream request on its own goroutine and reports
+// when the handler has returned, so a spec can prove it did.
+func startStream(s *Server, req *http.Request) (<-chan struct{}, *httptest.ResponseRecorder) {
+	rec := httptest.NewRecorder()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		s.Handler().ServeHTTP(rec, req)
+	}()
+	return done, rec
+}
+
+// awaitClosed waits for a started handler or signal to close and panics
+// after 2s: a stream that ignores a cancellation or hangs fails its spec
+// at once instead of at the suite timeout.
+func awaitClosed(ch <-chan struct{}, what string) {
+	guard := time.NewTimer(2 * time.Second)
+	defer guard.Stop()
+	select {
+	case <-ch:
+	case <-guard.C:
+		panic(what)
+	}
+}
+
+// doRequestWithLastEventID issues a request carrying the given Last-Event-ID
+// header values the way a client's wire request arrives (canonical key);
+// nil sends none.
+func doRequestWithLastEventID(s *Server, target string, ids []string) *httptest.ResponseRecorder {
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, target, nil)
+	for _, id := range ids {
+		req.Header.Add("Last-Event-ID", id) // Add stores the canonical key, as the wire parser does
+	}
+	s.Handler().ServeHTTP(rec, req)
+	return rec
+}
+
+// readLinesUntil returns the stream's next non-blank lines until stop holds
+// for one of them or the body ends.
+func readLinesUntil(reader *bufio.Reader, stop func(string) bool) []string {
+	var lines []string
+	for {
+		line, err := reader.ReadString('\n')
+		if err != nil && line == "" {
+			return lines
+		}
+		line = strings.TrimRight(line, "\r\n")
+		if line != "" {
+			lines = append(lines, line)
+		}
+		if err != nil || stop(line) {
+			return lines
+		}
+	}
+}
+
+// streamEvent1JSON/streamEvent2JSON pin the seeded events' wire bodies. An
+// event frame is its id: line, naming the seq a client resumes from, then
+// its data: line; the terminal status frame carries no id.
 var (
 	streamEvent1JSON   = `{"session_id":"01a1f000-0000-4000-8000-000000000001","seq":1,"created_at_utc":"2026-11-20T12:00:00Z","actor":"user","type":"turn.start","payload":{"task":"demo"},"payload_sha256":"9c2a"}`
 	streamEvent2JSON   = `{"session_id":"01a1f000-0000-4000-8000-000000000001","seq":2,"created_at_utc":"2026-11-20T12:00:00Z","actor":"engine","type":"turn.end","payload":{"status":"completed"},"payload_sha256":"8d2b"}`
-	streamTerminalJSON = `data: {"session_id":"` + streamID + `","status":"completed"}` + "\n\n"
+	streamStatusJSON   = `{"session_id":"` + streamID + `","status":"completed"}`
+	streamEvent1Frame  = "id: 1\ndata: " + streamEvent1JSON + "\n\n"
+	streamEvent2Frame  = "id: 2\ndata: " + streamEvent2JSON + "\n\n"
+	streamTerminalJSON = "data: " + streamStatusJSON + "\n\n"
 )
 
 var _ = Describe("Events snapshot", func() {
@@ -85,15 +157,22 @@ var _ = Describe("Events snapshot", func() {
 		Expect(reply{rec.Code, rec.Body.String()}).To(Equal(reply{http.StatusBadRequest,
 			`{"code":"usage","message":"after must be an integer"}`}))
 	})
+
+	It("ignores Last-Event-ID, which only the stream route reads", func() {
+		s, _ := streamServer()
+		rec := doRequestWithLastEventID(s, "/sessions/"+streamID+"/events", []string{"1"})
+		Expect(reply{rec.Code, rec.Body.String()}).To(Equal(reply{http.StatusOK,
+			`[` + streamEvent1JSON + `,` + streamEvent2JSON + `]`}))
+	})
 })
 
 var _ = Describe("Events SSE stream", func() {
-	It("emits the seeded events in order as SSE frames", func() {
+	It("emits the seeded events in order as id-framed SSE frames", func() {
 		s, f := streamServer()
 		f.setStatus("completed")
 		rec := doRequest(s, http.MethodGet, "/sessions/"+streamID+"/events/stream", "")
 		Expect([]string{rec.Header().Get("Content-Type"), rec.Body.String()}).To(Equal([]string{"text/event-stream",
-			"data: " + streamEvent1JSON + "\n\ndata: " + streamEvent2JSON + "\n\n" + streamTerminalJSON}))
+			streamEvent1Frame + streamEvent2Frame + streamTerminalJSON}))
 	})
 
 	It("streams the whole log for after=-1, since the log starts at seq 1", func() {
@@ -101,7 +180,7 @@ var _ = Describe("Events SSE stream", func() {
 		f.setStatus("completed")
 		rec := doRequest(s, http.MethodGet, "/sessions/"+streamID+"/events/stream?after=-1", "")
 		Expect(reply{rec.Code, rec.Body.String()}).To(Equal(reply{http.StatusOK,
-			"data: " + streamEvent1JSON + "\n\ndata: " + streamEvent2JSON + "\n\n" + streamTerminalJSON}))
+			streamEvent1Frame + streamEvent2Frame + streamTerminalJSON}))
 	})
 
 	It("ends the stream with a terminal status frame", func() {
@@ -109,6 +188,58 @@ var _ = Describe("Events SSE stream", func() {
 		f.setStatus("completed")
 		rec := doRequest(s, http.MethodGet, "/sessions/"+streamID+"/events/stream?after=2", "")
 		Expect(reply{rec.Code, rec.Body.String()}).To(Equal(reply{http.StatusOK, streamTerminalJSON}))
+	})
+
+	It("resumes after the after cursor, repeating or skipping no event", func() {
+		s, f := streamServer()
+		f.setStatus("completed")
+		rec := doRequest(s, http.MethodGet, "/sessions/"+streamID+"/events/stream?after=1", "")
+		Expect(rec.Body.String()).To(Equal(streamEvent2Frame + streamTerminalJSON))
+	})
+
+	It("resumes from Last-Event-ID when no after cursor is given", func() {
+		s, f := streamServer()
+		f.setStatus("completed")
+		rec := doRequestWithLastEventID(s, "/sessions/"+streamID+"/events/stream", []string{"1"})
+		Expect(rec.Body.String()).To(Equal(streamEvent2Frame + streamTerminalJSON))
+	})
+
+	It("accepts Last-Event-ID and after naming the same position", func() {
+		s, f := streamServer()
+		f.setStatus("completed")
+		rec := doRequestWithLastEventID(s, "/sessions/"+streamID+"/events/stream?after=1", []string{"1"})
+		Expect(rec.Body.String()).To(Equal(streamEvent2Frame + streamTerminalJSON))
+	})
+
+	It("rejects Last-Event-ID naming another position than after with conflicting cursors", func() {
+		s, f := streamServer()
+		f.setStatus("completed")
+		rec := doRequestWithLastEventID(s, "/sessions/"+streamID+"/events/stream?after=2", []string{"1"})
+		Expect(reply{rec.Code, rec.Body.String()}).To(Equal(reply{http.StatusBadRequest,
+			`{"code":"usage","message":"conflicting cursors"}`}))
+	})
+
+	It("serves a client that reads only data: lines the same frames in the same order", func() {
+		s, f := streamServer()
+		f.setStatus("completed")
+		rec := doRequest(s, http.MethodGet, "/sessions/"+streamID+"/events/stream", "")
+		Expect(dataFrames(rec.Body.String())).To(Equal([]string{streamEvent1JSON, streamEvent2JSON, streamStatusJSON}))
+	})
+
+	It("resumes from a Last-Event-ID sent over the wire", func() {
+		s, f := streamServer()
+		f.setStatus("completed") // the stream ends by itself once the frames went out
+		ts := httptest.NewServer(s.Handler())
+		DeferCleanup(ts.Close)
+		req, err := http.NewRequest(http.MethodGet, ts.URL+"/sessions/"+streamID+"/events/stream", nil)
+		must(err)
+		req.Header.Set("Last-Event-ID", "1")
+		resp, err := http.DefaultClient.Do(req)
+		must(err)
+		DeferCleanup(func() { _ = resp.Body.Close() })
+		body, err := io.ReadAll(resp.Body)
+		must(err)
+		Expect(string(body)).To(Equal(streamEvent2Frame + streamTerminalJSON))
 	})
 
 	It("streams events that arrive across polls before terminal", func() {
@@ -147,8 +278,15 @@ var _ = Describe("Events SSE stream", func() {
 		Expect(rec.Code).To(Equal(http.StatusUnauthorized))
 	})
 
-	It("stops when the request context is cancelled mid-stream", func() {
-		shrinkPoll()
+	It("returns and stops its wait timer when the request is cancelled mid-stream", func() {
+		oldPoll, oldBeat, oldNew := streamPollInterval, streamHeartbeatInterval, streamNewTimer
+		streamPollInterval, streamHeartbeatInterval = time.Hour, time.Hour // a timer left running would outlive the spec
+		var timer *time.Timer
+		streamNewTimer = func(d time.Duration) *time.Timer { // the spec holds the handler's timer
+			timer = time.NewTimer(d)
+			return timer
+		}
+		DeferCleanup(func() { streamPollInterval, streamHeartbeatInterval, streamNewTimer = oldPoll, oldBeat, oldNew })
 		s, f := streamServer()
 		inLoop := make(chan struct{})
 		f.onEvents = func() { // runs under the fake's lock after the first poll read
@@ -156,28 +294,89 @@ var _ = Describe("Events SSE stream", func() {
 			close(inLoop)
 		}
 		ctx, cancel := context.WithCancel(context.Background())
+		DeferCleanup(cancel)
 		req := httptest.NewRequest(http.MethodGet, "/sessions/"+streamID+"/events/stream", nil).WithContext(ctx)
-		rec := httptest.NewRecorder()
-		done := make(chan struct{})
-		go func() {
-			defer close(done)
-			s.Handler().ServeHTTP(rec, req)
-		}()
-		select { // setup guard: the handler has completed its first poll
-		case <-inLoop:
-		case <-time.After(2 * time.Second):
-			panic("stream handler never reached its poll loop")
-		}
+		done, _ := startStream(s, req)
+		awaitClosed(inLoop, "stream handler never reached its poll loop")
 		cancel()
-		Eventually(done).WithTimeout(2 * time.Second).WithPolling(20 * time.Millisecond).Should(BeClosed())
+		awaitClosed(done, "stream handler ignored the request cancellation")
+		Expect(timer.Stop()).To(BeFalse(), "the cancelled stream left its wait timer running")
+	})
+
+	It("writes the keep-alive comment on a quiet stream without advancing the cursor", func() {
+		resp, f, _ := openQuietStream(5 * time.Millisecond)
+		reader := bufio.NewReader(resp.Body)
+		read := readLinesUntil(reader, func(line string) bool { return line == streamHeartbeatLine })
+		f.mu.Lock() // the event lands after the heartbeat, as a real commit would
+		f.streamEvents = slices.Clone(seededStreamEvents)
+		f.mu.Unlock()
+		read = append(read, readLinesUntil(reader, func(line string) bool { return strings.HasPrefix(line, "data: ") })...)
+		Expect(strings.Join(read, "\n")).To(MatchRegexp(`^(: keep-alive\n)+id: 1\ndata: ` + regexp.QuoteMeta(streamEvent1JSON) + `$`))
+	})
+
+	It("sends no keep-alive before the heartbeat window has nearly elapsed", func() {
+		resp, _, cancel := openQuietStream(100 * time.Millisecond) // polled every millisecond, yet nothing may go out early
+		lines, readerDone := make(chan string, 16), make(chan struct{})
+		go func() { // forwards whatever the stream writes; never blocks on a full channel
+			defer close(readerDone)
+			reader := bufio.NewReader(resp.Body)
+			for {
+				line, err := reader.ReadString('\n')
+				if line = strings.TrimRight(line, "\r\n"); line != "" {
+					select {
+					case lines <- line:
+					default:
+					}
+				}
+				if err != nil {
+					return
+				}
+			}
+		}()
+		Consistently(lines).WithTimeout(60 * time.Millisecond).WithPolling(5 * time.Millisecond).ShouldNot(Receive())
+		cancel()
+		awaitClosed(readerDone, "the stream reader ignored the request cancellation")
 	})
 })
 
-// openIdleStream starts the follow handler over a real listener with a log
-// that never produces a frame, so a returned response proves the headers
-// were flushed before any frame; the stream is closed on cleanup.
-func openIdleStream() *http.Response {
+// A failed poll after the header ends the stream with one error frame, never
+// a hang: the frame holds the {code,message} body the snapshot route renders
+// for the same error through writeError, and a disconnect adds nothing.
+var _ = DescribeTable("Events stream poll failure after frames",
+	func(err error) {
+		shrinkPoll()
+		s, f := streamServer()
+		f.streamErr = err
+		plain := doRequest(s, http.MethodGet, "/sessions/"+streamID+"/events", "")
+		f.streamErr = nil
+		f.onEvents = func() { // runs under the fake's lock after the first events read
+			f.onEvents = nil
+			f.streamErr = err
+		}
+		done, rec := startStream(s, httptest.NewRequest(http.MethodGet, "/sessions/"+streamID+"/events/stream", nil))
+		awaitClosed(done, "the failed poll left the stream hanging")
+		want := streamEvent1Frame + streamEvent2Frame
+		if plain.Body.Len() > 0 {
+			want += "data: " + plain.Body.String() + "\n\n"
+		}
+		Expect(rec.Body.String()).To(Equal(want))
+	},
+	Entry("an unmapped error is internal", errFakeUnmapped),
+	Entry("an unknown session is session_not_found", errFakeMissing),
+	Entry("a shutdown cancellation is unavailable", errShuttingDown),
+	Entry("a client disconnect writes nothing", errClientGone),
+)
+
+// openQuietStream starts the follow handler over a real listener with a log
+// that never produces a frame and the heartbeat interval shrunk to beat, so
+// a returned response proves the headers were flushed before any frame and
+// a quiet stream shows its heartbeat; cancel ends the request and the stream
+// is closed on cleanup.
+func openQuietStream(beat time.Duration) (*http.Response, *fakePorts, context.CancelFunc) {
 	shrinkPoll()
+	old := streamHeartbeatInterval
+	streamHeartbeatInterval = beat
+	DeferCleanup(func() { streamHeartbeatInterval = old })
 	s, f := streamServer()
 	f.streamEvents = nil
 	handler := s.Handler()
@@ -208,16 +407,18 @@ func openIdleStream() *http.Response {
 		panic(err)
 	}
 	DeferCleanup(func() { _ = resp.Body.Close() })
-	return resp
+	return resp, f, cancel
 }
 
 var _ = Describe("Events SSE headers", func() {
 	It("sets the event-stream content type before any frame", func() {
-		Expect(openIdleStream().Header.Get("Content-Type")).To(Equal("text/event-stream"))
+		resp, _, _ := openQuietStream(15 * time.Second)
+		Expect(resp.Header.Get("Content-Type")).To(Equal("text/event-stream"))
 	})
 
 	It("disables caching before any frame", func() {
-		Expect(openIdleStream().Header.Get("Cache-Control")).To(Equal("no-cache"))
+		resp, _, _ := openQuietStream(15 * time.Second)
+		Expect(resp.Header.Get("Cache-Control")).To(Equal("no-cache"))
 	})
 })
 
@@ -239,6 +440,24 @@ var _ = DescribeTable("Events after cursor",
 	Entry("stream unparseable cursor", "/events/stream?after=%zz", "invalid query string"),
 	Entry("stream empty value", "/events/stream?after=", "after must be an integer"),
 	Entry("stream repeated cursor", "/events/stream?after=1&after=2", "after must be given once"),
+)
+
+// A malformed Last-Event-ID is refused as a plain JSON usage error: the
+// stream's own headers were never written.
+var _ = DescribeTable("Events stream malformed Last-Event-ID",
+	func(ids []string, message string) {
+		s, f := streamServer()
+		f.setStatus("completed")
+		rec := doRequestWithLastEventID(s, "/sessions/"+streamID+"/events/stream", ids)
+		Expect([]string{strconv.Itoa(rec.Code), rec.Result().Header.Get("Content-Type"), rec.Body.String()}).
+			To(Equal([]string{strconv.Itoa(http.StatusBadRequest), "application/json",
+				`{"code":"usage","message":"` + message + `"}`}))
+	},
+	Entry("negative", []string{"-1"}, "Last-Event-ID must be a non-negative integer"),
+	Entry("non-numeric", []string{"soon"}, "Last-Event-ID must be a non-negative integer"),
+	Entry("empty", []string{""}, "Last-Event-ID must be a non-negative integer"),
+	Entry("int64 overflow", []string{"9223372036854775808"}, "Last-Event-ID must be a non-negative integer"),
+	Entry("given more than once", []string{"1", "2"}, "Last-Event-ID must be given once"),
 )
 
 var _ = Describe("Events carrying a context.compacted event", func() {
@@ -266,10 +485,10 @@ var _ = Describe("Events carrying a context.compacted event", func() {
 		Expect(schemaError("session-events", rec.Body.String())).To(Succeed())
 	})
 
-	It("carries it in the follow stream as a data frame", func() {
+	It("carries it in the follow stream as an id-framed data frame", func() {
 		s, f := seed()
 		f.setStatus("completed")
 		rec := doRequest(s, http.MethodGet, "/sessions/"+streamID+"/events/stream?after=2", "")
-		Expect(rec.Body.String()).To(Equal("data: " + compactedJSON + "\n\n" + streamTerminalJSON))
+		Expect(rec.Body.String()).To(Equal("id: 3\ndata: " + compactedJSON + "\n\n" + streamTerminalJSON))
 	})
 })
