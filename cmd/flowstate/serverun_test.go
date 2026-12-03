@@ -30,6 +30,19 @@ import (
 
 // serveBoot boots `flowstate serve` on a fresh temp database seeded by
 // seed (may be nil) and returns the base URL and the stop func.
+
+// dataFrames returns only the data: lines of an SSE body, so a spec is unaffected
+// by id: framing or heartbeats (r15).
+func dataFrames(body string) []string {
+	var out []string
+	for _, line := range strings.Split(body, "\n") {
+		if after, ok := strings.CutPrefix(line, "data: "); ok {
+			out = append(out, after)
+		}
+	}
+	return out
+}
+
 func serveBoot(seed func(st *app.Store), extra ...string) (string, func() int) {
 	return serveBootAt(filepath.Join(GinkgoT().TempDir(), "serve.db"), seed, extra...)
 }
@@ -130,13 +143,13 @@ var _ = Describe("Serve events and stream wiring", func() {
 		res := serveReq(http.MethodGet, base+"/sessions/"+id+"/events/stream?after=-1", "")
 		data, err := io.ReadAll(res.Body)
 		must(err)
-		frames := nonEmpty(strings.Split(string(data), "\n"))
+		frames := dataFrames(string(data))
 		if !strings.Contains(frames[0], "turn.start") {
 			panic("first frame is not turn.start: " + frames[0])
 		}
 		Expect([]string{res.Header.Get("Content-Type"), fmt.Sprint(len(frames)), frames[len(frames)-1]}).To(Equal(
 			[]string{"text/event-stream", "7",
-				`data: {"session_id":"` + id + `","status":"completed"}`}))
+				`{"session_id":"` + id + `","status":"completed"}`}))
 	})
 
 	It("shuts down cleanly while a stream client is still attached", func() {
@@ -146,6 +159,77 @@ var _ = Describe("Serve events and stream wiring", func() {
 			panic("stream did not open: " + res.Status)
 		}
 		Expect(stop()).To(Equal(0))
+	})
+})
+
+// pagePorts seeds a store with one session holding 11 events (seq 0..10)
+// and returns servePorts over it with the session id; panics are setup
+// failures.
+func pagePorts() (server.Ports, string) {
+	st, err := app.OpenStore(filepath.Join(GinkgoT().TempDir(), "page.db"))
+	must(err)
+	DeferCleanup(func() { must(st.Close()) })
+	sess, err := app.CreateSession(context.Background(), st, "z.ai", "glm-5.3", app.DefaultHarness, "3f7a", "page")
+	must(err)
+	w, werr := st.NewEventWriter(context.Background(), sess.ID)
+	must(werr)
+	for i := 0; i < 10; i++ {
+		_, err = w.Append(context.Background(), "engine", "assistant.delta", map[string]any{"i": i})
+		must(err)
+	}
+	must(w.Close())
+	return servePorts(st, &flags{}), sess.ID
+}
+
+// eventSeqs projects the server event DTO onto its seq values.
+func eventSeqs(events []server.Event) []int64 {
+	out := make([]int64, len(events))
+	for i, e := range events {
+		out[i] = e.Seq
+	}
+	return out
+}
+
+var _ = Describe("Serve events page wiring", func() {
+	DescribeTable("pages the seeded store through the EventsPage port",
+		func(afterSeq int64, limit int, want []int64) {
+			ports, id := pagePorts()
+			events, err := ports.EventsPage(context.Background(), id, afterSeq, limit)
+			must(err)
+			Expect(eventSeqs(events)).To(Equal(want))
+		},
+		Entry("five from before the log", int64(-1), 5, []int64{0, 1, 2, 3, 4}),
+		Entry("five more after seq 4", int64(4), 5, []int64{5, 6, 7, 8, 9}),
+		Entry("the last one after seq 9", int64(9), 5, []int64{10}),
+	)
+
+	It("converts a page exactly as EventsAfter converts the same rows", func() {
+		ports, id := pagePorts()
+		page, err := ports.EventsPage(context.Background(), id, -1, 1000)
+		must(err)
+		all, err := ports.EventsAfter(context.Background(), id, -1)
+		must(err)
+		Expect(page).To(Equal(all))
+	})
+
+	It("answers a non-nil empty page past the last seq", func() {
+		ports, id := pagePorts()
+		events, err := ports.EventsPage(context.Background(), id, 10, 5)
+		must(err)
+		Expect(events).To(Equal([]server.Event{}))
+	})
+
+	It("keeps the wired EventsAfter unbounded", func() {
+		ports, id := pagePorts()
+		events, err := ports.EventsAfter(context.Background(), id, -1)
+		must(err)
+		Expect(eventSeqs(events)).To(Equal([]int64{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10}))
+	})
+
+	It("keeps an unknown id on session_not_found through the page port", func() {
+		ports, _ := pagePorts()
+		_, err := ports.EventsPage(context.Background(), "01a1f000-0000-4000-8000-00000000dead", -1, 5)
+		Expect(ports.ErrCode(err)).To(Equal("session_not_found"))
 	})
 })
 

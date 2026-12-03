@@ -144,9 +144,44 @@ func SessionEventsAfter(ctx context.Context, st *Store, id string, afterSeq int6
 	return st.EventsAfter(ctx, id, afterSeq)
 }
 
+// SessionEventsPage returns one bounded page of a session's committed
+// events with seq greater than afterSeq, ordered by seq: at most limit
+// rows, bounded in SQL by the store (the route validates the limit
+// against the cap). Like SessionEventsAfter it first checks the session
+// exists, so an unknown id surfaces session_not_found, never an empty
+// page, whatever the limit; the stream keeps the unbounded port.
+func SessionEventsPage(ctx context.Context, st *Store, id string, afterSeq int64, limit int) ([]store.RecordedEvent, error) {
+	if _, err := st.GetSession(ctx, id); err != nil {
+		return nil, err
+	}
+	return st.EventsPage(ctx, id, afterSeq, limit)
+}
+
 // ListSessions composes the session listing for the CLI surface.
 func ListSessions(ctx context.Context, st *Store, status string) ([]store.Session, error) {
 	return session.List(ctx, st, status)
+}
+
+// ListSessionsPage composes one filtered, cursor-ordered, bounded page of
+// sessions for the HTTP surface. The arguments are scalars — the status
+// filter, the exact-match parent id, the after cursor (a session id) and
+// the limit (0 = unbounded, the after-only case) — so the store's page type
+// stays inside app and cmd imports neither. Like SessionEventsPage it
+// composes the store port directly: an unknown status is refused first by
+// the pure session.CheckStatus (ErrUsage, no read), and an unknown after
+// cursor arrives from the store as store.ErrUnknownSession and is wrapped
+// as session.ErrUsage with the sentinel kept in the chain, so the route
+// answers usage, never an empty page. An unknown parent is an empty page,
+// never an error, and ListSessions stays the unbounded legacy read.
+func ListSessionsPage(ctx context.Context, st *Store, status, parentID, afterID string, limit int) ([]store.Session, error) {
+	if err := session.CheckStatus(status); err != nil {
+		return nil, err
+	}
+	rows, err := st.ListSessionsPage(ctx, store.SessionPage{Status: status, ParentID: parentID, AfterID: afterID, Limit: limit})
+	if errors.Is(err, store.ErrUnknownSession) {
+		return nil, fmt.Errorf("%w: after cursor: %w", session.ErrUsage, err)
+	}
+	return rows, err
 }
 
 // InspectSession composes the session/event inspection for the CLI surface.

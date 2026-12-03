@@ -694,6 +694,214 @@ var _ = Describe("Session listing", func() {
 	})
 })
 
+// seedPage creates eleven root sessions named page-00.. and returns every
+// session in list order, so a spec's expected pages come from the order the
+// pages must follow; panics are setup failures.
+func seedPage(s *Store) []Session {
+	ctx := context.Background()
+	for i := 0; i < 11; i++ {
+		if _, err := s.CreateSession(ctx, fmt.Sprintf("page-%02d", i), "p", "m", "h", "c"); err != nil {
+			panic(err)
+		}
+	}
+	all, err := s.ListSessions(ctx, "")
+	if err != nil {
+		panic(err)
+	}
+	return all
+}
+
+// pageIDs projects a page onto its ids.
+func pageIDs(rows []Session) []string {
+	out := make([]string, len(rows))
+	for i, r := range rows {
+		out[i] = r.ID
+	}
+	return out
+}
+
+// pageWalk collects the ids of successive Limit-1 pages from page's cursor
+// until an empty page (at most twenty pages, so a cursor that never
+// advances fails a spec instead of hanging it).
+func pageWalk(s *Store, page SessionPage) []string {
+	ctx := context.Background()
+	var ids []string
+	for i := 0; i < 20; i++ {
+		got, err := s.ListSessionsPage(ctx, page)
+		if err != nil {
+			panic(err)
+		}
+		if len(got) == 0 {
+			break
+		}
+		ids = append(ids, pageIDs(got)...)
+		page.AfterID = got[len(got)-1].ID
+	}
+	return ids
+}
+
+// pageFamily seeds eleven sessions: roots p, q and r1..r5, p's children
+// c1..c3 (c2 completed) and q's child d1; it returns p and c1..c3.
+func pageFamily(s *Store) (string, [3]string) {
+	ctx := context.Background()
+	for _, id := range []string{"p", "q", "r1", "r2", "r3", "r4", "r5"} {
+		if _, err := s.CreateSession(ctx, id, "p", "m", "h", "c"); err != nil {
+			panic(err)
+		}
+	}
+	kids := [3]string{"c1", "c2", "c3"}
+	for _, c := range []struct{ id, parent string }{{"c1", "p"}, {"c2", "p"}, {"c3", "p"}, {"d1", "q"}} {
+		if _, err := s.CreateChildSession(ctx, c.id, c.parent, "p", "m", "h", "c"); err != nil {
+			panic(err)
+		}
+	}
+	if err := s.UpdateSessionStatus(ctx, "c2", "completed"); err != nil {
+		panic(err)
+	}
+	return "p", kids
+}
+
+var _ = Describe("Session paging", func() {
+	DescribeTable("returns at most Limit sessions after the cursor in list order",
+		func(after, limit, lo, hi int) {
+			s := newTestStore()
+			all := seedPage(s)
+			afterID := ""
+			if after >= 0 {
+				afterID = all[after].ID
+			}
+			got, err := s.ListSessionsPage(context.Background(), SessionPage{AfterID: afterID, Limit: limit})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(pageIDs(got)).To(Equal(pageIDs(all[lo:hi])))
+		},
+		Entry("the first five from the start", -1, 5, 0, 5),
+		Entry("the next five after the fifth", 4, 5, 5, 10),
+		Entry("the last one after the tenth", 9, 5, 10, 11),
+		Entry("every row after the cursor under a large limit", 3, 500, 4, 11),
+	)
+
+	It("answers a non-nil empty page past the last session", func() {
+		s := newTestStore()
+		all := seedPage(s)
+		got, err := s.ListSessionsPage(context.Background(), SessionPage{AfterID: all[10].ID, Limit: 5})
+		Expect(err).NotTo(HaveOccurred())
+		// DeepEqual tells a nil slice from an empty one, so this pins
+		// the [] the route renders, never null.
+		Expect(got).To(Equal([]Session{}))
+	})
+
+	It("returns everything after the cursor when Limit is zero", func() {
+		s := newTestStore()
+		all := seedPage(s)
+		got, err := s.ListSessionsPage(context.Background(), SessionPage{AfterID: all[3].ID})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(pageIDs(got)).To(Equal(pageIDs(all[4:])))
+	})
+
+	It("refuses a negative limit with an error", func() {
+		s := newTestStore()
+		seedPage(s)
+		_, err := s.ListSessionsPage(context.Background(), SessionPage{Limit: -1})
+		Expect(err).To(MatchError("sessions page limit -1: must not be negative"))
+	})
+
+	It("answers a wrapped ErrUnknownSession for an unknown cursor", func() {
+		s := newTestStore()
+		seedPage(s)
+		_, err := s.ListSessionsPage(context.Background(), SessionPage{AfterID: "nope", Limit: 5})
+		// GetSession appends the id, so pin the cursor context and the
+		// sentinel text rather than the store's whole message.
+		Expect(err).To(MatchError(And(ContainSubstring("sessions page after cursor nope"),
+			ContainSubstring(ErrUnknownSession.Error()))))
+	})
+
+	It("pages legacy variable-width timestamps chronologically, each row once", func() {
+		s := newTestStore()
+		for _, id := range []string{"a-trim", "m-fixed", "z-wide"} {
+			if _, err := s.CreateSession(context.Background(), id, "p", "m", "h", "c"); err != nil {
+				panic(err)
+			}
+		}
+		// SQL text order (fixed < wide < trimmed) disagrees with the
+		// chronological order (trimmed = fixed < wide) at every position.
+		mustRawExec(s, `UPDATE sessions SET created_at_utc=? WHERE id='a-trim'`, trimmedEarlier)
+		mustRawExec(s, `UPDATE sessions SET created_at_utc=? WHERE id='m-fixed'`, "2026-11-22T02:03:27.131000000Z")
+		mustRawExec(s, `UPDATE sessions SET created_at_utc=? WHERE id='z-wide'`, wideLater)
+		Expect(pageWalk(s, SessionPage{Limit: 1})).To(Equal([]string{"a-trim", "m-fixed", "z-wide"}))
+	})
+
+	It("breaks an equal created_at across page boundaries by id", func() {
+		s := newTestStore()
+		for _, id := range []string{"z-id", "a-id"} {
+			if _, err := s.CreateSession(context.Background(), id, "p", "m", "h", "c"); err != nil {
+				panic(err)
+			}
+		}
+		mustRawExec(s, `UPDATE sessions SET created_at_utc=? WHERE id='a-id'`, trimmedEarlier)
+		mustRawExec(s, `UPDATE sessions SET created_at_utc=? WHERE id='z-id'`, "2026-11-22T02:03:27.131000000Z")
+		Expect(pageWalk(s, SessionPage{Limit: 1})).To(Equal([]string{"a-id", "z-id"}))
+	})
+
+	DescribeTable("returns only the parent's children across pages",
+		func(afterID string, want []string) {
+			s := newTestStore()
+			p, _ := pageFamily(s)
+			got, err := s.ListSessionsPage(context.Background(), SessionPage{ParentID: p, AfterID: afterID, Limit: 2})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(pageIDs(got)).To(Equal(want))
+		},
+		Entry("two of three from the start", "", []string{"c1", "c2"}),
+		Entry("the last one after the second child", "c2", []string{"c3"}),
+	)
+
+	It("never returns a root or another parent's child for the filter", func() {
+		s := newTestStore()
+		p, _ := pageFamily(s)
+		got, err := s.ListSessionsPage(context.Background(), SessionPage{ParentID: p})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(pageIDs(got)).To(Equal([]string{"c1", "c2", "c3"}))
+	})
+
+	It("answers a non-nil empty page for an unknown parent", func() {
+		s := newTestStore()
+		pageFamily(s)
+		got, err := s.ListSessionsPage(context.Background(), SessionPage{ParentID: "nope"})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(got).To(Equal([]Session{}))
+	})
+
+	DescribeTable("combines the parent filter with the status",
+		func(status string, want []string) {
+			s := newTestStore()
+			p, _ := pageFamily(s)
+			got, err := s.ListSessionsPage(context.Background(), SessionPage{ParentID: p, Status: status})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(pageIDs(got)).To(Equal(want))
+		},
+		Entry("the completed child alone", "completed", []string{"c2"}),
+		Entry("the two active children", "active", []string{"c1", "c3"}),
+	)
+
+	It("returns the context error for a cancelled context", func() {
+		s := newTestStore()
+		seedPage(s)
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		_, err := s.ListSessionsPage(ctx, SessionPage{Limit: 5})
+		Expect(err).To(MatchError(context.Canceled))
+	})
+
+	It("returns no rows for a cancelled context", func() {
+		s := newTestStore()
+		seedPage(s)
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		got, _ := s.ListSessionsPage(ctx, SessionPage{Limit: 5})
+		Expect(got).To(BeNil())
+	})
+
+})
+
 // seedTrimmedExport stores a one-event session whose created_at_utc is a
 // trimmed old-format value, and returns the store and session id.
 func seedTrimmedExport() (*Store, string) {

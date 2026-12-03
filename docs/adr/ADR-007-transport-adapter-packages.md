@@ -167,6 +167,32 @@ checker's allowlist entry for `internal/config` was removed in #410.
 above names it as it stood on 2026-11-19. The decision is unchanged. The checker no longer registers
 `internal/storage`, so a new package of that name is an unregistered owner and is rejected until it is classified.
 
+## Amendment — 2026-12-02: `internal/webui` classified as a transport adapter
+
+PLAN-WEB-001 packet W0b registers `internal/webui`, the package that will embed the web console's static assets and
+expose one `http.Handler` constructor to `internal/server`, before its first production file exists, on the same
+pre-ratified pattern as `internal/server` itself. The classification is the backend-owner record of 2 December 2026
+(Dropbox `Metadata/attempts/2026-12-02-web-d5-classification/decision.json`, decision
+`D5-internal-webui-classification`): adapter, production files import the standard library only.
+
+1. **Adapter classification (rule 1) applies unchanged.** `internal/webui/` joins `knownOwner` in
+   `scripts/code-contract/layout.go` and `isAdapter` in `scripts/code-contract/imports.go`: it may not import
+   `internal/app`, `internal/runtime` or `cmd`, and it may use the standard library including `net/http`, `embed` and
+   `io/fs`.
+2. **cmd does not import it (rule 2 is unchanged).** The cmd project-import allowlist stays `internal/app` and
+   `internal/server`, so `cmd/flowstate` cannot import `internal/webui`; only `internal/server` does. The ownership
+   row in `rules/ARCHITECTURE.md` records the same boundary.
+3. **Review rules the checker does not enforce.** "Standard library only" and "one `http.Handler` constructor" are
+   review responsibilities, not gate results: the checker constrains import direction only and would permit an import
+   of any internal package outside the forbidden roots, `internal/server` included. No spec claims otherwise.
+4. **Nothing else moves.** Any other undeclared `internal/` area is still rejected with the ownership finding, the
+   unknown-package fall-through (negative consequence 3 above) is unchanged, and no existing rule is weakened.
+
+Enforcement: `scripts/code-contract/layout_test.go` gains one ownership entry, seven `allowedImport` entries (the
+three forbidden roots, the server and standard-library imports, and cmd's rejection) and six end-to-end entries
+through `inspectSource` that pin which finding fires, so an import violation in `internal/webui` is never mistaken
+for, or hidden by, the ownership finding.
+
 ## Related Plans
 
 - *Ratified ahead of implementation:* the serve surface packet will create `internal/server` inside this

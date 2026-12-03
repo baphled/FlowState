@@ -9,6 +9,7 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
+	"github.com/baphled/flowstate/internal/session"
 	"github.com/baphled/flowstate/internal/store"
 )
 
@@ -476,6 +477,82 @@ var _ = Describe("Session events after", func() {
 	})
 })
 
+// eventsPageStore seeds a session with 11 events: the turn.start the
+// creation writes (seq 0) and ten deltas (seq 1..10); panics are setup
+// failures.
+func eventsPageStore() (*store.Store, string) {
+	st := mustOpenStore()
+	DeferCleanup(func() { _ = st.Close() })
+	sess := mustCreateSession(context.Background(), st, "z.ai")
+	for i := 0; i < 10; i++ {
+		mustAppendEvent(context.Background(), st, sess.ID, "engine", "assistant.delta", map[string]any{"i": i})
+	}
+	return st, sess.ID
+}
+
+var _ = Describe("Session events page", func() {
+	DescribeTable("returns at most limit events after the cursor through the store",
+		func(afterSeq int64, limit int, want []int64) {
+			st, id := eventsPageStore()
+			events, err := SessionEventsPage(context.Background(), st, id, afterSeq, limit)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(seqs(events)).To(Equal(want))
+		},
+		Entry("the first five from before the log", int64(-1), 5, []int64{0, 1, 2, 3, 4}),
+		Entry("the next five after seq 4", int64(4), 5, []int64{5, 6, 7, 8, 9}),
+		Entry("the last event alone after seq 9", int64(9), 5, []int64{10}),
+	)
+
+	It("answers ErrUnknownSession for an unknown session", func() {
+		st, _ := eventsPageStore()
+		_, err := SessionEventsPage(context.Background(), st, "01a1f000-0000-4000-8000-00000000dead", -1, 5)
+		Expect(err).To(MatchError(store.ErrUnknownSession))
+	})
+
+	It("maps an unknown session onto session_not_found, never an empty page", func() {
+		st, _ := eventsPageStore()
+		_, err := SessionEventsPage(context.Background(), st, "01a1f000-0000-4000-8000-00000000dead", -1, 5)
+		Expect(ErrorCode(err)).To(Equal(CodeSessionMissing))
+	})
+
+	It("answers an unknown session before a non-positive limit is judged", func() {
+		st, _ := eventsPageStore()
+		_, err := SessionEventsPage(context.Background(), st, "01a1f000-0000-4000-8000-00000000dead", -1, 0)
+		Expect(err).To(MatchError(store.ErrUnknownSession))
+	})
+
+	It("classes a non-positive limit as internal, adding no sentinel", func() {
+		st, id := eventsPageStore()
+		_, err := SessionEventsPage(context.Background(), st, id, -1, 0)
+		Expect(ErrorCode(err)).To(Equal(CodeInternal))
+	})
+
+	It("returns the context error for a cancelled context", func() {
+		st, id := eventsPageStore()
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		_, err := SessionEventsPage(ctx, st, id, -1, 5)
+		Expect(err).To(MatchError(context.Canceled))
+	})
+
+	It("returns no page for a cancelled context", func() {
+		st, id := eventsPageStore()
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		events, _ := SessionEventsPage(ctx, st, id, -1, 5)
+		Expect(events).To(BeNil())
+	})
+
+	It("answers ErrClosed on a closed store", func() {
+		st, id := eventsPageStore()
+		if err := st.Close(); err != nil {
+			panic(err)
+		}
+		_, err := SessionEventsPage(context.Background(), st, id, -1, 5)
+		Expect(err).To(MatchError(store.ErrClosed))
+	})
+})
+
 var _ = Describe("CreateChildSession under a done context", func() {
 	var (
 		st  *store.Store
@@ -500,5 +577,76 @@ var _ = Describe("CreateChildSession under a done context", func() {
 
 	It("maps onto the interrupt error code", func() {
 		Expect(ErrorCode(err)).To(Equal(CodeSessionCancelled))
+	})
+})
+
+// sessionIDs projects a session page onto its ids.
+func sessionIDs(rows []store.Session) []string {
+	out := make([]string, len(rows))
+	for i, r := range rows {
+		out[i] = r.ID
+	}
+	return out
+}
+
+// sessionPageStore seeds three sessions and returns the store and their ids
+// in list order; panics are setup failures.
+func sessionPageStore() (*store.Store, []string) {
+	st := mustOpenStore()
+	DeferCleanup(func() { _ = st.Close() })
+	ctx := context.Background()
+	for i := 0; i < 3; i++ {
+		mustCreateSession(ctx, st, "z.ai")
+	}
+	rows, err := ListSessions(ctx, st, "")
+	if err != nil {
+		panic(err)
+	}
+	ids := make([]string, len(rows))
+	for i, r := range rows {
+		ids[i] = r.ID
+	}
+	return st, ids
+}
+
+var _ = Describe("ListSessionsPage", func() {
+	It("returns the rows after the cursor through the scalar arguments", func() {
+		st, ids := sessionPageStore()
+		rows, err := ListSessionsPage(context.Background(), st, "", "", ids[0], 5)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(sessionIDs(rows)).To(Equal(ids[1:]))
+	})
+
+	It("filters by parent and pages through the scalar arguments", func() {
+		st, ids := sessionPageStore()
+		child := mustCreateChildSession(context.Background(), st, ids[0])
+		rows, err := ListSessionsPage(context.Background(), st, "", ids[0], "", 1)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(sessionIDs(rows)).To(Equal([]string{child.ID}))
+	})
+
+	It("maps an unknown cursor onto usage, never an empty page", func() {
+		st, _ := sessionPageStore()
+		_, err := ListSessionsPage(context.Background(), st, "", "", "01a1f000-0000-4000-8000-00000000dead", 5)
+		Expect(ErrorCode(err)).To(Equal(CodeUsage))
+	})
+
+	It("keeps the store sentinel in the wrapped cursor error", func() {
+		st, _ := sessionPageStore()
+		_, err := ListSessionsPage(context.Background(), st, "", "", "01a1f000-0000-4000-8000-00000000dead", 5)
+		Expect(err).To(MatchError(store.ErrUnknownSession))
+	})
+
+	It("maps an unknown status onto usage", func() {
+		st, _ := sessionPageStore()
+		_, err := ListSessionsPage(context.Background(), st, "banana", "", "", 5)
+		Expect(ErrorCode(err)).To(Equal(CodeUsage))
+	})
+
+	It("refuses an unknown status before the store is read", func() {
+		st := mustOpenStore()
+		_ = st.Close()
+		_, err := ListSessionsPage(context.Background(), st, "banana", "", "", 5)
+		Expect(err).To(MatchError(session.ErrUsage))
 	})
 })

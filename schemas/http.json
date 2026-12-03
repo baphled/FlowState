@@ -1,0 +1,381 @@
+{
+  "api-error": {
+    "description": "The body of every error answer. code is the closed set of the server's statusByCode keys plus unavailable (503, written during shutdown); the HTTP status follows from the code. session is present only on reservation_unsettled. Observed when W1a froze the contract: with FLOWSTATE_SERVE_TOKEN set, every route (GET /health and GET / included) answers 401 usage \"unauthorized\" without an Authorization header; \"Authorization: Bearer <token>\" is the documented form and a bare token is also accepted today (recorded, not extended); an unknown GET path (GET /, /nope, or /ui/x before a console exists) answers 404 usage \"unknown route\"; any other method on a known or unknown path, including HEAD, answers 405 usage \"method not allowed\", except an unknown shape under /sessions/, which answers 404 for every method.",
+    "type": "object",
+    "additionalProperties": false,
+    "required": ["code", "message"],
+    "properties": {
+      "code": {
+        "type": "string",
+        "enum": [
+          "usage",
+          "config_invalid",
+          "session_not_found",
+          "session_terminal",
+          "session_busy",
+          "session_cancelled",
+          "budget_exceeded",
+          "max_turns",
+          "output_truncated",
+          "skill_required",
+          "hook_stop",
+          "hook_refused",
+          "receipt_invalid",
+          "provider_error",
+          "internal",
+          "reservation_unsettled",
+          "unavailable"
+        ]
+      },
+      "message": { "type": "string" },
+      "session": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "status"],
+        "properties": { "id": { "type": "string" }, "status": { "type": "string" } }
+      }
+    }
+  },
+  "serve-health": {
+    "description": "Response of GET /health.",
+    "type": "object",
+    "additionalProperties": false,
+    "required": ["status"],
+    "properties": { "status": { "type": "string" } }
+  },
+  "session-list": {
+    "description": "Response of GET /sessions: a bare array of session rows ordered by created_at_utc, id ascending. The optional status query filters by status; an unknown value is 400 usage. The route also accepts limit=N, after=<session id> and parent_id=<session id>. limit=N is a base-10 integer 1..500 that bounds the array to the first rows in list order, shorter only on the last page (the next cursor is the last session id sent, as after); a request without limit is unbounded (no server-side default), and 0, a negative, non-numeric, empty or repeated limit, or one above 500 (including int64 overflow), is 400 usage, rejected and never clamped, before any read. after=<session id> continues the list past that session's position in list order: an unknown, empty or repeated after is 400 usage, never an empty page. parent_id=<session id> filters the array to that parent's children by exact match: an empty or repeated parent_id is 400 usage and an unknown parent is an empty array. The three combine with status and with each other; a request with none of them is answered unbounded as before, and a query string that does not parse is 400 usage.",
+    "type": "array",
+    "items": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "created_at_utc", "updated_at_utc", "status", "provider", "model_id", "harness", "config_sha256", "parent_id"],
+      "properties": {
+        "id": { "type": "string" },
+        "created_at_utc": { "type": "string" },
+        "updated_at_utc": { "type": "string" },
+        "status": { "type": "string" },
+        "provider": { "type": "string" },
+        "model_id": { "type": "string" },
+        "harness": { "type": "string" },
+        "config_sha256": { "type": "string" },
+        "parent_id": { "type": "string" }
+      }
+    }
+  },
+  "session-create-request": {
+    "description": "Request body of POST /sessions. An empty provider or model defers to the serve configuration; a blank task is 400 usage. Unknown fields, including secret-looking keys, are rejected.",
+    "type": "object",
+    "additionalProperties": false,
+    "required": ["task"],
+    "properties": {
+      "provider": { "type": "string" },
+      "model": { "type": "string" },
+      "task": { "type": "string", "minLength": 1 }
+    }
+  },
+  "session-new": {
+    "description": "Response of POST /sessions: exactly the new session's id, status and parent_id (empty for a root session), never the full session row.",
+    "type": "object",
+    "additionalProperties": false,
+    "required": ["id", "status", "parent_id"],
+    "properties": {
+      "id": { "type": "string" },
+      "status": { "type": "string" },
+      "parent_id": { "type": "string" }
+    }
+  },
+  "session": {
+    "description": "One session row: the response of POST /sessions/{id}/close and POST /sessions/{id}/cancel.",
+    "type": "object",
+    "additionalProperties": false,
+    "required": ["id", "created_at_utc", "updated_at_utc", "status", "provider", "model_id", "harness", "config_sha256", "parent_id"],
+    "properties": {
+      "id": { "type": "string" },
+      "created_at_utc": { "type": "string" },
+      "updated_at_utc": { "type": "string" },
+      "status": { "type": "string" },
+      "provider": { "type": "string" },
+      "model_id": { "type": "string" },
+      "harness": { "type": "string" },
+      "config_sha256": { "type": "string" },
+      "parent_id": { "type": "string" }
+    }
+  },
+  "session-inspect": {
+    "description": "Response of GET /sessions/{id}: the session row's fields plus its whole event log as a bare array. Unbounded today; a client pages the timeline through the events route instead.",
+    "type": "object",
+    "additionalProperties": false,
+    "required": ["id", "created_at_utc", "updated_at_utc", "status", "provider", "model_id", "harness", "config_sha256", "parent_id", "events"],
+    "properties": {
+      "id": { "type": "string" },
+      "created_at_utc": { "type": "string" },
+      "updated_at_utc": { "type": "string" },
+      "status": { "type": "string" },
+      "provider": { "type": "string" },
+      "model_id": { "type": "string" },
+      "harness": { "type": "string" },
+      "config_sha256": { "type": "string" },
+      "parent_id": { "type": "string" },
+      "events": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["session_id", "seq", "created_at_utc", "actor", "type", "payload", "payload_sha256"],
+          "properties": {
+            "session_id": { "type": "string" },
+            "seq": { "type": "integer", "minimum": 0 },
+            "created_at_utc": { "type": "string" },
+            "actor": { "type": "string" },
+            "type": { "type": "string" },
+            "payload": { "type": "object" },
+            "payload_sha256": { "type": "string" }
+          }
+        }
+      }
+    }
+  },
+  "session-events": {
+    "description": "Response of GET /sessions/{id}/events?after=N (a bare array of the events whose seq is greater than after; 0-based, default 0, -1 replays seq 0, a malformed or repeated after is 400 usage), of POST /sessions/{id}/run (the run's projected log) and of the SSE twin GET /sessions/{id}/events/stream. The stream's cursor is after (query) or Last-Event-ID (header), which mean the same position: either alone is used, both must name the same position (400 usage conflicting cursors), neither is 0, and a Last-Event-ID that is negative, non-numeric, empty, repeated or overflows int64 is 400 usage before any header is written. Each event is sent as an id: <seq> line followed by its data: line; the closing {session_id,status} data frame carries no id. After 15s without a write the stream sends the comment line : keep-alive, which never advances the cursor. A poll that fails after the header ends the stream with one final data: {code,message} frame. The snapshot route also accepts limit=N: a base-10 integer 1..1000 that bounds the array to the first events past the cursor in seq order, shorter only on the last page (the next cursor is the last seq sent, as after); a request without limit is unbounded (no server-side default), and 0, a negative, non-numeric, empty or repeated limit, or one above 1000 (including int64 overflow), is 400 usage, rejected and never clamped, before any read. The stream ignores limit and stays unbounded.",
+    "type": "array",
+    "items": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["session_id", "seq", "created_at_utc", "actor", "type", "payload", "payload_sha256"],
+      "properties": {
+        "session_id": { "type": "string" },
+        "seq": { "type": "integer", "minimum": 0 },
+        "created_at_utc": { "type": "string" },
+        "actor": { "type": "string" },
+        "type": { "type": "string" },
+        "payload": { "type": "object" },
+        "payload_sha256": { "type": "string" }
+      }
+    }
+  },
+  "session-run-request": {
+    "description": "Optional request body of POST /sessions/{id}/run, mirroring the CLI run flags; an absent body or field means unset. Negative values, or max_turns above 1000, are 400 usage.",
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "budget": { "type": "integer", "minimum": 0 },
+      "max_tokens": { "type": "integer", "minimum": 0 },
+      "max_turns": { "type": "integer", "minimum": 0, "maximum": 1000 }
+    }
+  },
+  "session-budget": {
+    "description": "Response of GET and POST /sessions/{id}/budget; budget_pool and available are null without a declared pool.",
+    "type": "object",
+    "additionalProperties": false,
+    "required": ["session_id", "reserved", "budget_pool", "available"],
+    "properties": {
+      "session_id": { "type": "string" },
+      "reserved": { "type": "integer" },
+      "budget_pool": { "type": ["integer", "null"] },
+      "available": { "type": ["integer", "null"] }
+    }
+  },
+  "session-budget-request": {
+    "description": "Request body of POST /sessions/{id}/budget; a missing or non-positive pool is 400 usage.",
+    "type": "object",
+    "additionalProperties": false,
+    "required": ["pool"],
+    "properties": { "pool": { "type": "integer", "minimum": 1 } }
+  },
+  "session-message-request": {
+    "description": "Request body of POST /sessions/{id}/message; a missing from or a blank body is 400 usage. An unknown session is also 400 usage, never 404.",
+    "type": "object",
+    "additionalProperties": false,
+    "required": ["from", "body"],
+    "properties": {
+      "from": { "type": "string", "minLength": 1 },
+      "body": { "type": "string", "minLength": 1 }
+    }
+  },
+  "session-message": {
+    "description": "Response of POST /sessions/{id}/message: the recorded steering directive.",
+    "type": "object",
+    "additionalProperties": false,
+    "required": ["id", "session_id", "sender"],
+    "properties": {
+      "id": { "type": "string" },
+      "session_id": { "type": "string" },
+      "sender": { "type": "string" }
+    }
+  },
+  "session-doctor": {
+    "description": "Response of GET /sessions/{id}/doctor, the session-doctor shape shared with the CLI; the HTTP doctor emits no served_by.",
+    "type": "object",
+    "additionalProperties": false,
+    "required": ["session_id", "status", "crashed", "run_activity", "pending_messages", "reserved", "budget_pool", "available", "usage", "compactions", "context_window"],
+    "properties": {
+      "session_id": { "type": "string" },
+      "status": { "type": "string" },
+      "crashed": { "type": "boolean" },
+      "run_activity": { "type": "boolean" },
+      "pending_messages": { "type": "integer" },
+      "reserved": { "type": "integer" },
+      "budget_pool": { "type": ["integer", "null"] },
+      "available": { "type": ["integer", "null"] },
+      "finish_reason": { "type": "string" },
+      "truncated": { "type": "boolean" },
+      "context_window": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["tokens", "source"],
+        "properties": {
+          "tokens": { "type": ["integer", "null"], "minimum": 1 },
+          "source": { "type": "string", "enum": ["profile", "config", "table", "unknown"] }
+        }
+      },
+      "warnings": { "type": "array", "items": { "type": "string" } },
+      "usage": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens", "turns_reported", "turns_total", "last_context_tokens"],
+        "properties": {
+          "input_tokens": { "type": ["integer", "null"], "minimum": 0 },
+          "output_tokens": { "type": ["integer", "null"], "minimum": 0 },
+          "cache_read_tokens": { "type": ["integer", "null"], "minimum": 0 },
+          "cache_write_tokens": { "type": ["integer", "null"], "minimum": 0 },
+          "turns_reported": { "type": "integer", "minimum": 0 },
+          "turns_total": { "type": "integer", "minimum": 0 },
+          "last_context_tokens": { "type": ["integer", "null"], "minimum": 0 }
+        }
+      },
+      "compactions": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["count", "invalid", "last_tokens_after", "summaries_reported", "summary_input_tokens", "summary_output_tokens"],
+        "properties": {
+          "count": { "type": "integer", "minimum": 0 },
+          "invalid": { "type": "integer", "minimum": 0 },
+          "last_tokens_after": { "type": ["integer", "null"], "minimum": 0 },
+          "summaries_reported": { "type": "integer", "minimum": 0 },
+          "summary_input_tokens": { "type": ["integer", "null"], "minimum": 0 },
+          "summary_output_tokens": { "type": ["integer", "null"], "minimum": 0 }
+        }
+      },
+      "hooks": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["loaded", "unmatched", "denials", "failed"],
+        "properties": {
+          "loaded": {
+            "type": ["object", "null"],
+            "additionalProperties": false,
+            "required": ["scope", "set_sha256", "ids", "skipped", "inert"],
+            "properties": {
+              "scope": { "type": "string" },
+              "set_sha256": { "type": "string" },
+              "ids": { "type": "object", "additionalProperties": { "type": "array", "items": { "type": "string" } } },
+              "skipped": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["id", "reason"],
+                  "properties": { "id": { "type": "string" }, "reason": { "type": "string" } }
+                }
+              },
+              "inert": { "type": "array", "items": { "type": "string" } }
+            }
+          },
+          "unmatched": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["point", "id", "seq"],
+              "properties": { "point": { "type": "string" }, "id": { "type": "string" }, "seq": { "type": "integer", "minimum": 0 } }
+            }
+          },
+          "denials": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["point", "id", "count"],
+              "properties": { "point": { "type": "string" }, "id": { "type": "string" }, "count": { "type": "integer", "minimum": 1 }, "reason": { "type": "string" } }
+            }
+          },
+          "failed": { "type": "integer", "minimum": 0 },
+          "outcome": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["code", "id"],
+            "properties": { "code": { "type": "string", "enum": ["hook_stop", "hook_refused"] }, "id": { "type": "string" }, "reason": { "type": "string" } }
+          }
+        }
+      }
+    }
+  },
+  "swarm-validate-request": {
+    "description": "Request body of POST /swarm/validate; a missing path is 400 usage.",
+    "type": "object",
+    "additionalProperties": false,
+    "required": ["path"],
+    "properties": { "path": { "type": "string", "minLength": 1 } }
+  },
+  "swarm-validate": {
+    "description": "Response of POST /swarm/validate; valid is true on every success body because a validation failure is an error.",
+    "type": "object",
+    "additionalProperties": false,
+    "required": ["name", "valid"],
+    "properties": { "name": { "type": "string" }, "valid": { "const": true } }
+  },
+  "swarm-run-request": {
+    "description": "Request body of POST /swarm/run; a missing parent, path or budget, or a non-positive budget, is 400 usage.",
+    "type": "object",
+    "additionalProperties": false,
+    "required": ["parent", "path", "budget"],
+    "properties": {
+      "parent": { "type": "string", "minLength": 1 },
+      "path": { "type": "string", "minLength": 1 },
+      "budget": { "type": "integer", "minimum": 1 }
+    }
+  },
+  "swarm-run": {
+    "description": "Response of POST /swarm/run; the admitted packet-to-child mapping exists only here.",
+    "type": "object",
+    "additionalProperties": false,
+    "required": ["manifest", "admitted", "accepted", "children"],
+    "properties": {
+      "manifest": { "type": "string" },
+      "admitted": { "type": "array", "items": { "type": "string" } },
+      "accepted": { "type": "boolean" },
+      "children": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["packet", "session", "status", "parent_id"],
+          "properties": {
+            "packet": { "type": "string" },
+            "session": { "type": "string" },
+            "status": { "type": "string" },
+            "parent_id": { "type": "string" }
+          }
+        }
+      }
+    }
+  },
+  "receipt-validate-request": {
+    "description": "Request body of POST /receipt/validate; a missing path is 400 usage.",
+    "type": "object",
+    "additionalProperties": false,
+    "required": ["path"],
+    "properties": { "path": { "type": "string", "minLength": 1 } }
+  },
+  "receipt-validate": {
+    "description": "Response of POST /receipt/validate: one verdict. An invalid receipt is a 200 invalid verdict, not an error.",
+    "type": "object",
+    "additionalProperties": false,
+    "required": ["path", "verdict"],
+    "properties": {
+      "path": { "type": "string" },
+      "verdict": { "type": "string", "enum": ["valid", "invalid"] }
+    }
+  }
+}

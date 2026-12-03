@@ -102,6 +102,9 @@ func cancelledBy(ctx context.Context) error {
 // are not wrapped.
 func cancelAware(p Ports) Ports {
 	p.ListSessions = guardTwo(p.ListSessions)
+	if p.SessionsPage != nil { // nil stays nil: the list route's unwired-page 500, not a gap to wrap
+		p.SessionsPage = guardTwo(p.SessionsPage)
+	}
 	inspect := p.InspectSession
 	p.InspectSession = func(ctx context.Context, id string) (Session, []Event, error) {
 		sess, events, err := inspect(ctx, id)
@@ -113,6 +116,9 @@ func cancelAware(p Ports) Ports {
 	p.ValidateReceipt = guardTwo(p.ValidateReceipt)
 	p.SessionStatus = guardTwo(p.SessionStatus)
 	p.EventsAfter = guardThree(p.EventsAfter)
+	if p.EventsPage != nil { // nil stays nil: the snapshot route's EventsAfter fallback, not a gap to wrap
+		p.EventsPage = guardFour(p.EventsPage)
+	}
 	return p
 }
 
@@ -136,6 +142,13 @@ func guardTwo[A, R any](f func(context.Context, A) (R, error)) func(context.Cont
 func guardThree[A, B, R any](f func(context.Context, A, B) (R, error)) func(context.Context, A, B) (R, error) {
 	return func(ctx context.Context, a A, b B) (R, error) {
 		r, err := f(ctx, a, b)
+		return r, classifyCancel(ctx, err)
+	}
+}
+
+func guardFour[A, B, C, R any](f func(context.Context, A, B, C) (R, error)) func(context.Context, A, B, C) (R, error) {
+	return func(ctx context.Context, a A, b B, c C) (R, error) {
+		r, err := f(ctx, a, b, c)
 		return r, classifyCancel(ctx, err)
 	}
 }

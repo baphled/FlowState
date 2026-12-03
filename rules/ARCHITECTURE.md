@@ -21,6 +21,7 @@ for this backend.
 | `internal/skill` | Skill directories: strict parsing and filesystem loading on `os.OpenRoot` (ADR-013) | Adapter: no application, runtime or CLI dependency; standard library and YAML |
 | `internal/providerhealth` | Provider cooldown file: a hint shared across runs (ADR-014) | Adapter: no application, runtime or CLI dependency; standard library and `golang.org/x/sys` |
 | `internal/server` | HTTP transport adapter (ADR-007) | Standard library incl. `net/http`; no application, runtime or CLI dependency; cmd may import it, cmd production files ban the `net/http` subtree |
+| `internal/webui` | Embedded web console assets served behind `internal/server` (ADR-007 amendment of 2026-12-02) | Adapter: standard library only (`net/http`, `embed`, `io/fs`); no application, runtime or CLI dependency; exports one `http.Handler` constructor, imported by `internal/server` only, never by cmd. Standard-library-only is a review rule; the checker enforces the adapter import ban only |
 
 `internal/config` no longer exists (removed in #391): provider settings come from the environment, read where the
 provider is resolved (`internal/provider/registry`). The CLI's own `flowstate.json` is parsed in

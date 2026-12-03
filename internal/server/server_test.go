@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -31,8 +32,9 @@ var errFakeBudgetStop = errors.New("budget exceeded: grant 200 exceeds available
 var errFakeGate = errors.New("app: run swarm demo.swarm not accepted: failed gates [no], admitted 1 of 1 packets")
 var errFakeConfig = errors.New("config_invalid: failover chain holds a subscription route")
 var errFakeReceipt = errors.New(`receipt_invalid: "receipt.json": gate_outcome inconsistent with review verdict`)
+var errFakeCursor = errors.New("usage: after cursor: unknown session nope")
 var fakeCodes = map[error]string{
-	errFakeUsage: "usage", errFakeMissing: "session_not_found", errFakeTerminal: "session_terminal",
+	errFakeUsage: "usage", errFakeCursor: "usage", errFakeMissing: "session_not_found", errFakeTerminal: "session_terminal",
 	errFakeScope: "usage", errFakeManifest: "usage", errFakeBudgetStop: "budget_exceeded",
 	errFakeGate: "receipt_invalid", errFakeReceipt: "receipt_invalid",
 	errFakeProvider: "provider_error", errFakeBudget: "budget_exceeded", errFakeConfig: "config_invalid",
@@ -72,11 +74,18 @@ type fakePorts struct {
 	created         Session
 	createErr       error
 	createdReq      CreateRequest
+	page            SessionPage // the last page the paging fake's SessionsPage was asked for
 }
 
 func (f *fakePorts) ports() Ports {
 	return Ports{
 		ListSessions: func(_ context.Context, _ string) ([]Session, error) {
+			if f.err != nil {
+				return nil, f.err
+			}
+			return f.sessions, nil
+		},
+		SessionsPage: func(_ context.Context, _ SessionPage) ([]Session, error) {
 			if f.err != nil {
 				return nil, f.err
 			}
@@ -1135,3 +1144,269 @@ var _ = Describe("Serve S1 transport", func() {
 		Entry("receipt trailing data", "/receipt/validate", `{"path":"r"} {`, "invalid receipt body"),
 	)
 })
+
+// listIDs is the session-list paging specs' list in order: 11 session ids, s01 to s11.
+var listIDs = []string{"s01", "s02", "s03", "s04", "s05", "s06", "s07", "s08", "s09", "s10", "s11"}
+
+// pagedSessions is listIDs as session rows: s02, s05 and s09 are children of
+// parent p, s04 and s08 are closed and the rest are active roots. limit=5
+// leaves a second full page and a last short one, and the parent's three
+// children cross a limit=2 boundary.
+func pagedSessions() []Session {
+	stamp := time.Date(2026, 11, 20, 12, 0, 0, 0, time.UTC)
+	rows := make([]Session, 0, len(listIDs))
+	for _, id := range listIDs {
+		row := Session{ID: id, CreatedAt: stamp, UpdatedAt: stamp, Status: "active", Provider: "z.ai",
+			ModelID: "glm-5.3", Harness: "pi", ConfigSHA: "3f7a"}
+		switch id {
+		case "s02", "s05", "s09":
+			row.ParentID = "p"
+		case "s04", "s08":
+			row.Status = "closed"
+		}
+		rows = append(rows, row)
+	}
+	return rows
+}
+
+// sessionCalls counts the reads of a paging fake's two session ports.
+type sessionCalls struct{ list, page int }
+
+// pagingSessionsServer wires the 11-session list to a paging SessionsPage that
+// serves the rows past the after cursor, filtered by status and parent, up to
+// limit (0 = unbounded), and counts the reads of both session ports, so a
+// spec can tell which port answered and prove a refused parameter reached
+// neither. An after id outside the list is a usage error, as the app port
+// answers an unknown cursor.
+func pagingSessionsServer() (*Server, *fakePorts, *sessionCalls) {
+	rows := pagedSessions()
+	f := &fakePorts{sessions: rows}
+	p, calls := f.ports(), &sessionCalls{}
+	list := p.ListSessions
+	p.ListSessions = func(ctx context.Context, status string) ([]Session, error) {
+		calls.list++
+		return list(ctx, status)
+	}
+	p.SessionsPage = func(_ context.Context, page SessionPage) ([]Session, error) {
+		calls.page++
+		f.page = page
+		if f.err != nil {
+			return nil, f.err
+		}
+		after := -1
+		if page.AfterID != "" {
+			after = slices.Index(listIDs, page.AfterID)
+			if after < 0 {
+				return nil, errFakeCursor
+			}
+		}
+		out := []Session{}
+		for i, row := range rows {
+			if i <= after || (page.Status != "" && row.Status != page.Status) ||
+				(page.ParentID != "" && row.ParentID != page.ParentID) {
+				continue
+			}
+			out = append(out, row)
+			if page.Limit > 0 && len(out) == page.Limit {
+				break
+			}
+		}
+		return out, nil
+	}
+	return New(p), f, calls
+}
+
+// sessionIDsOf decodes a session-list array and lists its ids in wire order.
+func sessionIDsOf(body string) []string {
+	var items []struct {
+		ID string `json:"id"`
+	}
+	must(json.Unmarshal([]byte(body), &items))
+	ids := make([]string, len(items))
+	for i, item := range items {
+		ids[i] = item.ID
+	}
+	return ids
+}
+
+// The page port answers at most limit sessions past the cursor in list order,
+// each id once, so a client walks the list a page at a time: the next cursor
+// is the last id sent, and a full final page is followed by one empty page.
+var _ = DescribeTable("Session list pages",
+	func(query string, want []string) {
+		s, _, _ := pagingSessionsServer()
+		rec := doRequest(s, http.MethodGet, "/sessions"+query, "")
+		Expect(sessionIDsOf(rec.Body.String())).To(Equal(want))
+	},
+	Entry("limit=5 answers the first five", "?limit=5", listIDs[:5]),
+	Entry("limit=5 after the fifth answers the next five", "?limit=5&after=s05", listIDs[5:10]),
+	Entry("limit=5 after the tenth answers the last one", "?limit=5&after=s10", listIDs[10:]),
+	Entry("limit=5 after the last answers a bare empty array", "?limit=5&after=s11", []string{}),
+	Entry("limit=500 over 11 sessions answers all of them", "?limit=500", listIDs),
+	Entry("after without limit is unbounded", "?after=s08", listIDs[8:]),
+	Entry("status filters and combines with limit", "?status=closed&limit=1", listIDs[3:4]),
+	Entry("status combines with the cursor", "?status=closed&limit=1&after=s04", listIDs[7:8]),
+	Entry("status keeps its first value", "?status=closed&status=active&limit=1", listIDs[3:4]),
+)
+
+// The parent filter is an exact match that combines with paging: exactly the
+// parent's children come back across a page boundary, and none of the rest.
+var _ = DescribeTable("Session list parent filter",
+	func(query string, want []string) {
+		s, _, _ := pagingSessionsServer()
+		rec := doRequest(s, http.MethodGet, "/sessions"+query, "")
+		Expect(sessionIDsOf(rec.Body.String())).To(Equal(want))
+	},
+	Entry("parent_id with limit=2 answers the first two children", "?parent_id=p&limit=2", []string{"s02", "s05"}),
+	Entry("parent_id with limit=2 after the second child answers the third", "?parent_id=p&limit=2&after=s05", []string{"s09"}),
+	Entry("parent_id without limit is unbounded", "?parent_id=p", []string{"s02", "s05", "s09"}),
+)
+
+var _ = Describe("Session list paging", func() {
+	It("validates a page against the session-list schema", func() {
+		s, _, _ := pagingSessionsServer()
+		Expect(schemaError("session-list", doRequest(s, http.MethodGet, "/sessions?limit=5", "").Body.String())).To(Succeed())
+	})
+
+	It("reads a page through the page port alone", func() {
+		s, _, calls := pagingSessionsServer()
+		doRequest(s, http.MethodGet, "/sessions?limit=5", "")
+		Expect(*calls).To(Equal(sessionCalls{page: 1}))
+	})
+
+	// No limit leaves Limit 0, the port's unbounded page: the route adds no
+	// server-side default and passes status and cursor through unchanged.
+	It("passes an unbounded page with its status and cursor to the page port", func() {
+		s, f, _ := pagingSessionsServer()
+		doRequest(s, http.MethodGet, "/sessions?status=closed&after=s04", "")
+		Expect(f.page).To(Equal(SessionPage{Status: "closed", AfterID: "s04", Limit: 0}))
+	})
+
+	// Unreachable through servePorts, which always wires SessionsPage: the
+	// route still answers a clear page instead of a nil-func panic or an
+	// unbounded read that would ignore the parent filter.
+	It("answers 500 internal when the page port is not wired, without panicking", func() {
+		p := (&fakePorts{}).ports()
+		p.SessionsPage = nil
+		rec := doRequest(New(p), http.MethodGet, "/sessions?parent_id=p", "")
+		Expect(reply{rec.Code, rec.Body.String()}).To(Equal(reply{http.StatusInternalServerError,
+			`{"code":"internal","message":"sessions page port not wired"}`}))
+	})
+
+	// The route never decides an unknown cursor itself: the port's usage error
+	// is the answer, never an empty page.
+	It("answers 400 usage for an unknown after cursor through the port, never an empty page", func() {
+		s, _, _ := pagingSessionsServer()
+		rec := doRequest(s, http.MethodGet, "/sessions?limit=5&after=nope", "")
+		Expect(reply{rec.Code, rec.Body.String()}).To(Equal(reply{http.StatusBadRequest,
+			`{"code":"usage","message":"usage: after cursor: unknown session nope"}`}))
+	})
+
+	It("answers 400 usage for an unknown status through the page port", func() {
+		s, f, _ := pagingSessionsServer()
+		f.err = errFakeUsage
+		rec := doRequest(s, http.MethodGet, "/sessions?status=bogus&limit=5", "")
+		Expect(reply{rec.Code, rec.Body.String()}).To(Equal(reply{http.StatusBadRequest,
+			`{"code":"usage","message":"usage: unknown status"}`}))
+	})
+
+	It("maps a page port error through writeError", func() {
+		s, f, _ := pagingSessionsServer()
+		f.err = errFakeMissing
+		rec := doRequest(s, http.MethodGet, "/sessions?limit=5", "")
+		Expect(reply{rec.Code, rec.Body.String()}).To(Equal(reply{http.StatusNotFound,
+			`{"code":"session_not_found","message":"unknown session 01a1f000-0000-4000-8000-000000000002"}`}))
+	})
+
+	// The filter is an exact match with no existence check: a parent nobody
+	// belongs to is an empty page, not an error.
+	It("answers an unknown parent as a bare empty array", func() {
+		s, _, _ := pagingSessionsServer()
+		rec := doRequest(s, http.MethodGet, "/sessions?parent_id=none", "")
+		Expect(reply{rec.Code, rec.Body.String()}).To(Equal(reply{http.StatusOK, "[]"}))
+	})
+
+	// A read whose client has gone has nobody to answer: the page port's
+	// context error is classified as a disconnect, not rendered as 500.
+	It("writes nothing for a page read cancelled by a client disconnect", func() {
+		s, f, _ := pagingSessionsServer()
+		f.err = context.Canceled
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		rec := httptest.NewRecorder()
+		s.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/sessions?limit=5", nil).WithContext(ctx))
+		Expect(rec.Body.String()).To(BeEmpty())
+	})
+})
+
+// No limit, after or parent_id keeps today's read exactly: the unbounded
+// port is called and the page port is not, whatever status says.
+var _ = DescribeTable("Session list legacy read",
+	func(query string) {
+		s, _, calls := pagingSessionsServer()
+		doRequest(s, http.MethodGet, "/sessions"+query, "")
+		Expect(*calls).To(Equal(sessionCalls{list: 1}))
+	},
+	Entry("no query", ""),
+	Entry("status alone", "?status=active"),
+	Entry("empty status", "?status="),
+)
+
+// A bad limit is rejected, never clamped: each is 400 usage naming the rule,
+// the events route's rules with the sessions cap.
+var _ = DescribeTable("Session list refuses a bad limit",
+	func(query, message string) {
+		s, _, _ := pagingSessionsServer()
+		rec := doRequest(s, http.MethodGet, "/sessions?"+query, "")
+		Expect(reply{rec.Code, rec.Body.String()}).To(Equal(reply{http.StatusBadRequest,
+			`{"code":"usage","message":"` + message + `"}`}))
+	},
+	Entry("limit-zero", "limit=0", "limit must be between 1 and 500"),
+	Entry("limit-negative", "limit=-1", "limit must be between 1 and 500"),
+	Entry("limit-non-numeric", "limit=abc", "limit must be an integer"),
+	Entry("limit-empty", "limit=", "limit must be an integer"),
+	Entry("limit-over-cap", "limit=501", "limit must be between 1 and 500"),
+	Entry("limit-overflow", "limit=9223372036854775808", "limit must be an integer"),
+	Entry("limit-repeated", "limit=5&limit=6", "limit must be given once"),
+)
+
+// An empty or repeated cursor or parent is refused before the port: an empty
+// after would mean no cursor at the store, and a repeated value has no
+// single meaning.
+var _ = DescribeTable("Session list refuses a bad cursor or parent",
+	func(query, message string) {
+		s, _, _ := pagingSessionsServer()
+		rec := doRequest(s, http.MethodGet, "/sessions?"+query, "")
+		Expect(reply{rec.Code, rec.Body.String()}).To(Equal(reply{http.StatusBadRequest,
+			`{"code":"usage","message":"` + message + `"}`}))
+	},
+	Entry("after-empty", "after=", "after must be a session id"),
+	Entry("after-repeated", "after=s01&after=s02", "after must be given once"),
+	Entry("parent-empty", "parent_id=", "parent_id must be a session id"),
+	Entry("parent-repeated", "parent_id=p&parent_id=q", "parent_id must be given once"),
+	Entry("invalid-query-string", "%zz", "invalid query string"),
+	Entry("invalid-query-string beside a valid limit", "limit=5&x=%zz", "invalid query string"),
+)
+
+// Every refused parameter reaches neither port: the validation runs before
+// any read.
+var _ = DescribeTable("Session list refuses a bad parameter before any port call",
+	func(query string) {
+		s, _, calls := pagingSessionsServer()
+		doRequest(s, http.MethodGet, "/sessions?"+query, "")
+		Expect(*calls).To(Equal(sessionCalls{}))
+	},
+	Entry("limit-zero", "limit=0"),
+	Entry("limit-negative", "limit=-1"),
+	Entry("limit-non-numeric", "limit=abc"),
+	Entry("limit-empty", "limit="),
+	Entry("limit-over-cap", "limit=501"),
+	Entry("limit-overflow", "limit=9223372036854775808"),
+	Entry("limit-repeated", "limit=5&limit=6"),
+	Entry("after-empty", "after="),
+	Entry("after-repeated", "after=s01&after=s02"),
+	Entry("parent-empty", "parent_id="),
+	Entry("parent-repeated", "parent_id=p&parent_id=q"),
+	Entry("invalid-query-string", "%zz"),
+	Entry("invalid-query-string beside a valid limit", "limit=5&x=%zz"),
+)
