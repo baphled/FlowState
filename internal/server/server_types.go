@@ -43,6 +43,11 @@ type Ports struct {
 	// SSE stream polls it for the terminal end states.
 	EventsAfter   func(ctx context.Context, id string, afterSeq int64) ([]Event, error)
 	SessionStatus func(ctx context.Context, id string) (string, error)
+	// EventsPage returns at most limit committed events with seq >
+	// afterSeq, ordered by seq, bounded in SQL; the route validates the
+	// limit against its cap. An unknown id keeps session_not_found and a
+	// page past the last seq is empty, never nil.
+	EventsPage func(ctx context.Context, id string, afterSeq int64, limit int) ([]Event, error)
 	// RunSession runs one bounded provider turn synchronously and
 	// returns the projected event log; the run preamble (crash
 	// recovery, resume, steering drain, budget) is owned by the

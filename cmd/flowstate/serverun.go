@@ -18,12 +18,31 @@ func serveEventsAfter(ctx context.Context, st *app.Store, id string, afterSeq in
 	if err != nil {
 		return nil, err
 	}
+	return serveEvents(events), nil
+}
+
+// serveEventsPage wires the bounded snapshot onto app.SessionEventsPage:
+// the same existence check and the same row conversion as
+// serveEventsAfter, so a page and an unbounded read of the same rows
+// differ only in their count.
+func serveEventsPage(ctx context.Context, st *app.Store, id string, afterSeq int64, limit int) ([]server.Event, error) {
+	events, err := app.SessionEventsPage(ctx, st, id, afterSeq, limit)
+	if err != nil {
+		return nil, err
+	}
+	return serveEvents(events), nil
+}
+
+// serveEvents converts committed event rows onto the server DTO; the
+// payload passes through as the stored canonical JSON. An empty input
+// yields a non-nil empty slice, which the route renders as [].
+func serveEvents(events []app.RecordedEvent) []server.Event {
 	out := make([]server.Event, len(events))
 	for i, e := range events {
 		out[i] = server.Event{SessionID: e.SessionID, Seq: e.Seq, CreatedAt: e.CreatedAt, Actor: e.Actor,
 			Type: e.Type, Payload: json.RawMessage(e.PayloadJSON), PayloadSHA: e.PayloadSHA}
 	}
-	return out, nil
+	return out
 }
 
 // serveSessionStatus wires the stream loop's terminal probe onto the

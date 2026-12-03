@@ -153,6 +153,8 @@ func servePorts(st *app.Store, fl *flags) server.Ports {
 		SendSteeringMessage: messagePort,
 		EventsAfter: func(ctx context.Context, id string, afterSeq int64) ([]server.Event, error) {
 			return serveEventsAfter(ctx, st, id, afterSeq)
+		}, EventsPage: func(ctx context.Context, id string, afterSeq int64, limit int) ([]server.Event, error) {
+			return serveEventsPage(ctx, st, id, afterSeq, limit)
 		}, SessionStatus: func(ctx context.Context, id string) (string, error) {
 			return serveSessionStatus(ctx, st, id)
 		}, RunSession: func(ctx context.Context, id string, opts server.RunOptions) ([]server.Event, error) {

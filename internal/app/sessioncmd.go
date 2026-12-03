@@ -144,6 +144,19 @@ func SessionEventsAfter(ctx context.Context, st *Store, id string, afterSeq int6
 	return st.EventsAfter(ctx, id, afterSeq)
 }
 
+// SessionEventsPage returns one bounded page of a session's committed
+// events with seq greater than afterSeq, ordered by seq: at most limit
+// rows, bounded in SQL by the store (the route validates the limit
+// against the cap). Like SessionEventsAfter it first checks the session
+// exists, so an unknown id surfaces session_not_found, never an empty
+// page, whatever the limit; the stream keeps the unbounded port.
+func SessionEventsPage(ctx context.Context, st *Store, id string, afterSeq int64, limit int) ([]store.RecordedEvent, error) {
+	if _, err := st.GetSession(ctx, id); err != nil {
+		return nil, err
+	}
+	return st.EventsPage(ctx, id, afterSeq, limit)
+}
+
 // ListSessions composes the session listing for the CLI surface.
 func ListSessions(ctx context.Context, st *Store, status string) ([]store.Session, error) {
 	return session.List(ctx, st, status)
