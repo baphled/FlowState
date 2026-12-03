@@ -4,7 +4,7 @@
 export FLOWSTATE_PR_MAX_LINES
 
 .PHONY: all build run test test-e2e fmt lint check clean help ai-commit check-ai-attribution list-ai-commits install-tools check-pr-size check-size-live install-hooks check-python-contract
-.PHONY: web-install web-build web-typecheck web-lint web-lint-selftest web-embed web-embed-check
+.PHONY: web-install web-build web-typecheck web-lint web-lint-selftest web-test web-embed web-embed-check
 .PHONY: check-admission-commits check-admission merge-pr preflight preflight-guard
 .PHONY: reconcile check-reconciliation session-gate
 .PHONY: package-admission-runner install-admission-runner admission-runner-start admission-runner-stop admission-runner-status
@@ -249,6 +249,15 @@ web-lint-selftest: ## Prove that web-lint rejects each violation: every fixture 
 	probe "$$eslint" multi-word-component-names --no-ignore "$$fixtures/Bad.vue"; \
 	probe "$$prettier" unformatted.ts --check "$$fixtures/unformatted.ts"; \
 	echo "web-lint-selftest: eslint rejects bad.js, bad-import.ts, bad-any.ts and Bad.vue and prettier rejects unformatted.ts, each with exit 1 and the expected finding"
+
+# web-test runs the console's Vitest suites once under jsdom: the test script of web/package.json is
+# `vitest run`, no watch mode, UI or coverage package. vitest.config.ts merges vite.config.ts, so
+# the specs run under the build's base and plugin-vue, and collects src/**/*.spec.ts only, with no
+# --passWithNoTests: nothing outside web/src is ever run and a tree without a spec fails instead of
+# passing. Vitest transforms without typechecking, so web-typecheck is the type gate. A focused or
+# skipped spec passes this run; the Given/one-expectation structure is a later checker's job.
+web-test: ## Run the web console's Vitest suites once under jsdom (src/**/*.spec.ts; no spec fails)
+	cd web && npm run test
 
 # The binary embeds internal/webui/assets (go:embed all:assets in internal/webui/webui.go), whose only
 # committed file is the .keep placeholder. The contents rule rejects every dot-file, so a binary built
