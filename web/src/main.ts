@@ -1,6 +1,4 @@
-import { createApp, h } from 'vue';
+import { createApp } from 'vue';
+import App from './App.vue';
 
-// A render function, not a single-file component: Vite cannot compile .vue without a plugin.
-createApp({
-  render: () => h('div', 'FlowState'),
-}).mount('#app');
+createApp(App).mount('#app');
