@@ -102,6 +102,9 @@ func cancelledBy(ctx context.Context) error {
 // are not wrapped.
 func cancelAware(p Ports) Ports {
 	p.ListSessions = guardTwo(p.ListSessions)
+	if p.SessionsPage != nil { // nil stays nil: the list route's unwired-page 500, not a gap to wrap
+		p.SessionsPage = guardTwo(p.SessionsPage)
+	}
 	inspect := p.InspectSession
 	p.InspectSession = func(ctx context.Context, id string) (Session, []Event, error) {
 		sess, events, err := inspect(ctx, id)

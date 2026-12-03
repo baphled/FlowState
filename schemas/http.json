@@ -44,7 +44,7 @@
     "properties": { "status": { "type": "string" } }
   },
   "session-list": {
-    "description": "Response of GET /sessions: a bare array of session rows ordered by created_at_utc, id ascending. The optional status query filters by status; an unknown value is 400 usage. Unbounded today; W1c adds paging and keeps the bare array.",
+    "description": "Response of GET /sessions: a bare array of session rows ordered by created_at_utc, id ascending. The optional status query filters by status; an unknown value is 400 usage. The route also accepts limit=N, after=<session id> and parent_id=<session id>. limit=N is a base-10 integer 1..500 that bounds the array to the first rows in list order, shorter only on the last page (the next cursor is the last session id sent, as after); a request without limit is unbounded (no server-side default), and 0, a negative, non-numeric, empty or repeated limit, or one above 500 (including int64 overflow), is 400 usage, rejected and never clamped, before any read. after=<session id> continues the list past that session's position in list order: an unknown, empty or repeated after is 400 usage, never an empty page. parent_id=<session id> filters the array to that parent's children by exact match: an empty or repeated parent_id is 400 usage and an unknown parent is an empty array. The three combine with status and with each other; a request with none of them is answered unbounded as before, and a query string that does not parse is 400 usage.",
     "type": "array",
     "items": {
       "type": "object",
