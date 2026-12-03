@@ -4,7 +4,7 @@
 export FLOWSTATE_PR_MAX_LINES
 
 .PHONY: all build run test test-e2e fmt lint check clean help ai-commit check-ai-attribution list-ai-commits install-tools check-pr-size check-size-live install-hooks check-python-contract
-.PHONY: web-install web-build
+.PHONY: web-install web-build web-typecheck
 .PHONY: check-admission-commits check-admission merge-pr preflight preflight-guard
 .PHONY: reconcile check-reconciliation session-gate
 .PHONY: package-admission-runner install-admission-runner admission-runner-start admission-runner-stop admission-runner-status
@@ -198,6 +198,9 @@ web-build: ## Build the web console; fail unless every index.html src and href i
 	test -n "$$refs" || { echo "web-build: $$html references no script or stylesheet" >&2; exit 1; }; \
 	bad=$$(printf '%s\n' "$$refs" | grep -v '="/ui/'); \
 	test -z "$$bad" || { echo "web-build: $$html references assets outside /ui/:" >&2; printf '%s\n' "$$bad" >&2; exit 1; }
+
+web-typecheck: ## Typecheck the web console with vue-tsc under strict TypeScript
+	cd web && npm run typecheck
 
 #
 # Dependencies

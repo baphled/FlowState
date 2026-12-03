@@ -7,12 +7,17 @@
     "node": ">=22"
   },
   "scripts": {
-    "build": "vite build"
+    "build": "vite build",
+    "typecheck": "vue-tsc --noEmit"
   },
   "dependencies": {
     "vue": "3.5.47"
   },
   "devDependencies": {
-    "vite": "8.4.1"
+    "@types/node": "26.6.11",
+    "@vitejs/plugin-vue": "6.1.1",
+    "typescript": "6.0.3",
+    "vite": "8.4.1",
+    "vue-tsc": "3.3.14"
   }
 }

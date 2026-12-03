@@ -379,6 +379,9 @@ jobs:
       - name: Install web console dependencies
         run: make web-install
 
+      - name: Typecheck web console
+        run: make web-typecheck
+
       - name: Build web console under /ui/
         run: make web-build
 
