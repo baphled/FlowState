@@ -552,3 +552,71 @@ var _ = Describe("HTTP doctor parity with session doctor", Label("e2e"), func() 
 		Expect(d.Hooks.Unmatched).To(Equal([]server.DiagnosisHookInvocation{{Point: "tool.before", ID: "guard", Seq: 1}}))
 	})
 })
+
+// sessionPagePorts seeds eleven sessions and returns servePorts over their
+// store with the ids in list order; panics are setup failures.
+func sessionPagePorts() (server.Ports, *app.Store, []string) {
+	st, err := app.OpenStore(filepath.Join(GinkgoT().TempDir(), "session-page.db"))
+	must(err)
+	DeferCleanup(func() { must(st.Close()) })
+	for i := 0; i < 11; i++ {
+		_, err = app.CreateSession(context.Background(), st, "z.ai", "glm-5.3", app.DefaultHarness, "3f7a", "page")
+		must(err)
+	}
+	rows, err := app.ListSessions(context.Background(), st, "")
+	must(err)
+	ids := make([]string, len(rows))
+	for i, r := range rows {
+		ids[i] = r.ID
+	}
+	return servePorts(st, &flags{}), st, ids
+}
+
+// sessionIDs projects the server session DTO onto its ids.
+func sessionIDs(rows []server.Session) []string {
+	out := make([]string, len(rows))
+	for i, r := range rows {
+		out[i] = r.ID
+	}
+	return out
+}
+
+var _ = Describe("Serve sessions page wiring", func() {
+	DescribeTable("pages the seeded store through the SessionsPage port",
+		func(after, lo, hi int) {
+			ports, _, ids := sessionPagePorts()
+			afterID := ""
+			if after >= 0 {
+				afterID = ids[after]
+			}
+			got, err := ports.SessionsPage(context.Background(), server.SessionPage{AfterID: afterID, Limit: 5})
+			must(err)
+			Expect(sessionIDs(got)).To(Equal(ids[lo:hi]))
+		},
+		Entry("five from the start", -1, 0, 5),
+		Entry("five more after the fifth", 4, 5, 10),
+		Entry("the last one after the tenth", 9, 10, 11),
+	)
+
+	It("filters by parent through the page port", func() {
+		ports, st, ids := sessionPagePorts()
+		child, err := app.CreateChildSession(context.Background(), st, ids[0], "z.ai", "glm-5.3", app.DefaultHarness, "3f7a", "child")
+		must(err)
+		got, err := ports.SessionsPage(context.Background(), server.SessionPage{ParentID: ids[0], Limit: 1})
+		must(err)
+		Expect(sessionIDs(got)).To(Equal([]string{child.ID}))
+	})
+
+	It("maps an unknown cursor onto usage through the page port", func() {
+		ports, _, _ := sessionPagePorts()
+		_, err := ports.SessionsPage(context.Background(), server.SessionPage{AfterID: "01a1f000-0000-4000-8000-00000000dead", Limit: 5})
+		Expect(ports.ErrCode(err)).To(Equal("usage"))
+	})
+
+	It("keeps the wired ListSessions unbounded and unchanged", func() {
+		ports, _, ids := sessionPagePorts()
+		got, err := ports.ListSessions(context.Background(), "")
+		must(err)
+		Expect(sessionIDs(got)).To(Equal(ids))
+	})
+})

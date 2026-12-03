@@ -113,11 +113,7 @@ func servePorts(st *app.Store, fl *flags) server.Ports {
 		if err != nil {
 			return nil, err
 		}
-		out := make([]server.Session, len(rows))
-		for i, row := range rows {
-			out[i] = serveSession(row)
-		}
-		return out, nil
+		return serveSessions(rows), nil
 	}
 	inspect := func(ctx context.Context, id string) (server.Session, []server.Event, error) {
 		sess, events, err := app.InspectSession(ctx, st, id)
@@ -146,7 +142,10 @@ func servePorts(st *app.Store, fl *flags) server.Ports {
 	messagePort := func(ctx context.Context, id, sender, body string) (server.Message, error) {
 		return serveMessage(ctx, st, id, sender, body)
 	}
-	return server.Ports{ListSessions: list, InspectSession: inspect,
+	return server.Ports{ListSessions: list,
+		SessionsPage: func(ctx context.Context, page server.SessionPage) ([]server.Session, error) {
+			return serveSessionsPage(ctx, st, page)
+		}, InspectSession: inspect,
 		CloseSession: closePort, CancelSession: cancelPort, DiagnoseSession: func(ctx context.Context, id string) (server.Diagnosis, error) {
 			return serveDiagnose(ctx, st, id, fl.config.Compaction)
 		}, BudgetOverview: budgetPort, SetBudgetPool: setBudgetPort,
@@ -333,6 +332,29 @@ func receiptPort(ctx context.Context, path string) (server.ReceiptVerdict, error
 	}
 	return server.ReceiptVerdict{Path: path, Verdict: verdict}, nil
 }
+
+// serveSessionsPage maps the server-owned page DTO onto the app port's
+// scalar arguments, so the store's page type stays inside app; the rows
+// convert exactly as the unbounded list does.
+func serveSessionsPage(ctx context.Context, st *app.Store, page server.SessionPage) ([]server.Session, error) {
+	rows, err := app.ListSessionsPage(ctx, st, page.Status, page.ParentID, page.AfterID, page.Limit)
+	if err != nil {
+		return nil, err
+	}
+	return serveSessions(rows), nil
+}
+
+// serveSessions converts app session rows onto the server DTO in the order
+// the owning layer returned them; an empty input yields a non-nil empty
+// slice, which the route renders as [].
+func serveSessions(rows []app.Session) []server.Session {
+	out := make([]server.Session, len(rows))
+	for i, row := range rows {
+		out[i] = serveSession(row)
+	}
+	return out
+}
+
 func serveSession(r app.Session) server.Session {
 	return server.Session{ID: r.ID, CreatedAt: r.CreatedAt, UpdatedAt: r.UpdatedAt, Status: r.Status,
 		Provider: r.Provider, ModelID: r.ModelID, Harness: r.Harness, ConfigSHA: r.ConfigSHA, ParentID: r.ParentID}
