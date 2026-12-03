@@ -410,7 +410,11 @@ var _ = Describe("Subscription", func() {
 			fake.proc = func(context.Context) *fakeProc {
 				return &fakeProc{out: io.NopCloser(strings.NewReader(okEnd + "\n")), wait: func() error { <-gate; return nil }}
 			}
-			ch = p.Stream(context.Background(), userReq("hi"))
+			// A cancelable context, released at cleanup, lets the producer's final send
+			// exit instead of parking on a channel nobody reads.
+			ctx, cancel := context.WithCancel(context.Background())
+			DeferCleanup(cancel)
+			ch = p.Stream(ctx, userReq("hi"))
 		})
 
 		It("delivers nothing while the reap is pending", func() {

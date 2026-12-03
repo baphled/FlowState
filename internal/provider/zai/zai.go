@@ -231,7 +231,7 @@ func (p *Provider) Stream(ctx context.Context, req *provider.ChatRequest) <-chan
 		defer close(out)
 		body, err := p.post(ctx, req, true)
 		if err != nil {
-			out <- provider.StreamEvent{Err: err}
+			codingSend(ctx, out, provider.StreamEvent{Err: err})
 			return
 		}
 		defer body.Close()
@@ -292,12 +292,12 @@ func (p *Provider) emitSSELine(ctx context.Context, out chan<- provider.StreamEv
 	}
 	var chunk streamChunk
 	if jerr := json.Unmarshal([]byte(payload), &chunk); jerr != nil {
-		out <- provider.StreamEvent{Err: fmt.Errorf("zai: bad stream chunk: %w", jerr)}
+		codingSend(ctx, out, provider.StreamEvent{Err: fmt.Errorf("zai: bad stream chunk: %w", jerr)})
 		return true
 	}
 	usage, uerr := chunk.Usage.neutral()
 	if uerr != nil {
-		out <- provider.StreamEvent{Err: uerr}
+		codingSend(ctx, out, provider.StreamEvent{Err: uerr})
 		return true
 	}
 	if usage != nil {

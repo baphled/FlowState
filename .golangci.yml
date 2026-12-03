@@ -26,6 +26,11 @@ linters:
     - rowserrcheck
     - unconvert
     - whitespace
+    - containedctx
+    - errchkjson
+    - forcetypeassert
+    - nilerr
+    - noctx
   settings:
     ginkgolinter:
       forbid-focus-container: true
@@ -76,6 +81,61 @@ linters:
           - goconst
           - unparam
           - prealloc
+      - path: _test\.go
+        linters:
+          - containedctx
+          - errchkjson
+          - forcetypeassert
+          - nilerr
+          - noctx
+      # Deliberate nil returns after an error: a typed failure result, an advisory check or a skipped entry.
+      - path: cmd/flowstate/serve\.go
+        linters:
+          - nilerr
+        source: "^\\s*return nil$"
+      - path: cmd/flowstate/sessionrun\.go
+        linters:
+          - nilerr
+        source: "^\\s*return nil$"
+      - path: internal/app/delegateresume\.go
+        linters:
+          - nilerr
+        source: "reservation is not live"
+      - path: internal/app/execloop\.go
+        linters:
+          - nilerr
+        source: "unserialisable result"
+      - path: internal/provider/tool_contract\.go
+        linters:
+          - nilerr
+        source: "^\\s*return nil$"
+      - path: internal/provider/zai/anthropic_tools\.go
+        linters:
+          - nilerr
+        source: "^\\s*return true, nil$"
+      - path: internal/skill/load\.go
+        linters:
+          - nilerr
+        source: "^\\s*return nil$"
+      # Assertions on a type the same function just stored.
+      - path: cmd/flowstate/sessiondoctor\.go
+        linters:
+          - forcetypeassert
+        source: "\\[\"(unmatched|denials)\"\\]\\.\\(\\[\\]any\\)"
+      - path: internal/provider/zai/anthropic_tools\.go
+        linters:
+          - forcetypeassert
+        source: "last\\.Content\\.\\(\\[\\]anthropicBlock\\)"
+      # serve.go is locked by WEB and RUN; the listener has no context to pass yet.
+      - path: cmd/flowstate/serve\.go
+        linters:
+          - noctx
+        source: "net\\.Listen\\("
+      # hookEnded.parent is a per-call value that tells a cancel from a timeout, not stored state.
+      - path: internal/tool/hookrun_types\.go
+        linters:
+          - containedctx
+        source: "^\\s*parent\\s+context\\.Context$"
       # deferred Close on read/write paths is intentionally unchecked
       # (best-effort cleanup); explicit error paths handle failures.
       - linters:

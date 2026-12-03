@@ -4,7 +4,7 @@
 export FLOWSTATE_PR_MAX_LINES
 
 .PHONY: all build run test test-e2e fmt lint check clean help ai-commit check-ai-attribution list-ai-commits install-tools check-pr-size check-size-live install-hooks check-python-contract
-.PHONY: web-install web-build web-typecheck web-lint web-lint-selftest web-embed web-embed-check
+.PHONY: web-install web-build web-typecheck web-lint web-lint-selftest web-test web-test-contract web-test-contract-selftest web-embed web-embed-check
 .PHONY: check-admission-commits check-admission merge-pr preflight preflight-guard
 .PHONY: reconcile check-reconciliation session-gate
 .PHONY: package-admission-runner install-admission-runner admission-runner-start admission-runner-stop admission-runner-status
@@ -115,11 +115,11 @@ fmt: ## Format code
 	@echo "Formatting code..."
 	$(GOFMT) ./...
 
-lint: ## Run linters
+lint: ## Run linters, then prove the five defect linters fire on the probe module
 	@echo "Running linters..."
 	$(GOVET) ./...
 	@if command -v staticcheck >/dev/null 2>&1; then staticcheck ./...; fi
-	@if command -v golangci-lint >/dev/null 2>&1; then golangci-lint run; fi
+	@if command -v golangci-lint >/dev/null 2>&1; then golangci-lint run && sh scripts/lint_probe.sh "$$(command -v golangci-lint)"; fi
 	@if command -v deadcode >/dev/null 2>&1 && go list -f '{{if eq .Name "main"}}{{.ImportPath}}{{end}}' ./... 2>/dev/null | grep -q .; then deadcode ./...; fi
 
 check: fmt lint test test-e2e ## Run all checks
@@ -129,6 +129,9 @@ check: fmt lint test test-e2e ## Run all checks
 # go.mod names: the pinned linter cannot read export data from a newer Go,
 # which is how a machine with a newer system Go ends up with a linter that
 # reports nothing but typecheck errors.
+# Both lint targets end with scripts/lint_probe.sh: a clean run proves nothing fires,
+# so the probe lints a deliberately violating module and fails unless each of the five
+# defect linters reports its shape (the config tripwire covers drift; this covers inertia).
 GOLANGCI_LINT_VERSION := v2.11.3
 GOSEC_VERSION := v2.30.0
 REPO_GOTOOLCHAIN := go$(shell sed -n 's/^go //p' go.mod)
@@ -154,6 +157,7 @@ preflight: preflight-guard $(GOLANGCI_LINT) $(GOSEC) ## Run most blocking CI che
 	GOOS=windows $(GOVET) ./...
 	GOOS=darwin $(GOVET) ./...
 	"$(CURDIR)/$(GOLANGCI_LINT)" run
+	sh scripts/lint_probe.sh "$(CURDIR)/$(GOLANGCI_LINT)"
 	cfgdir=$$(mktemp -d) && { python3 -B scripts/base_checkers.py config --base "$(BASE_SHA)" --dest "$$cfgdir/golangci-contract.yml" && "$(CURDIR)/$(GOLANGCI_LINT)" run --config "$$cfgdir/golangci-contract.yml" --new-from-rev="$(BASE_SHA)" --whole-files; rc=$$?; rm -rf "$$cfgdir"; exit $$rc; }
 	out=$$(mktemp -d) && { python3 -B scripts/security_gate.py --base "$(BASE_SHA)" --scanner "$(CURDIR)/$(GOSEC)" --output "$$out/reports"; rc=$$?; rm -rf "$$out"; exit $$rc; }
 	@sh scripts/ensure_node_modules.sh
@@ -249,6 +253,45 @@ web-lint-selftest: ## Prove that web-lint rejects each violation: every fixture 
 	probe "$$eslint" multi-word-component-names --no-ignore "$$fixtures/Bad.vue"; \
 	probe "$$prettier" unformatted.ts --check "$$fixtures/unformatted.ts"; \
 	echo "web-lint-selftest: eslint rejects bad.js, bad-import.ts, bad-any.ts and Bad.vue and prettier rejects unformatted.ts, each with exit 1 and the expected finding"
+
+# web-test runs the console's Vitest suites once under jsdom: the test script of web/package.json is
+# `vitest run`, no watch mode, UI or coverage package. vitest.config.ts merges vite.config.ts, so
+# the specs run under the build's base and plugin-vue, and collects src/**/*.spec.ts only, with no
+# --passWithNoTests: nothing outside web/src is ever run and a tree without a spec fails instead of
+# passing. Vitest transforms without typechecking, so web-typecheck is the type gate. A focused or
+# skipped spec passes this run; the Given/one-expectation structure is a later checker's job.
+web-test: ## Run the web console's Vitest suites once under jsdom (src/**/*.spec.ts; no spec fails)
+	cd web && npm run test
+
+# web-test-contract runs the checker's unittest suite, then the checker on the real tree. The checker
+# (scripts/check_web_test_contract.py) is standard-library Python and lexical: it blanks comments, string,
+# template and regex literals before it counts, walks web/ outside node_modules, dist, eslint-fixtures
+# and test-contract-fixtures, and prints one FAIL <path>:<line> <finding-id> line per finding, every
+# finding, exiting 1 on any and 0 on none. The contract it reads: a spec is src/**/*.spec.ts; every it
+# sits in a describe whose title starts with `Given ` and holds exactly one expect( (expect.any( and its
+# kind do not count); no .only, .skip, .skipIf, .runIf, .todo, xit or xdescribe; no empty it or empty
+# describe; a file it cannot read or decode is the unreadable finding and a symlink is the symlink finding,
+# never followed, never a traceback. No allowlist, comment or marker silences a finding.
+web-test-contract: ## Check every web console spec against the test contract (the checker's unittest suite runs first)
+	python3 -B -m unittest discover -s scripts/tests -p test_check_web_test_contract.py
+	python3 -B scripts/check_web_test_contract.py
+
+# web-test-contract-selftest copies each fixture under web/test-contract-fixtures/ into a scratch src/
+# and passes only when the checker exits exactly 1 with that fixture's finding id alone (0 = an inert
+# rule, 2 or more = a crash read as a rejection, a second id = a fixture breaking two rows), then copies
+# web/src/views/HomeView.spec.ts the same way and requires exit 0. The copies sit in a scratch tree because
+# the fixtures live outside src/ on purpose (W2b.1's include never collects them) and a spec outside src/
+# is itself the wrong-file-name finding.
+web-test-contract-selftest: ## Prove that web-test-contract rejects each fixture with its finding alone and passes the smoke spec
+	@checker=scripts/check_web_test_contract.py; scratch=$$(mktemp -d); trap 'rm -rf "$$scratch"' EXIT; \
+	copy() { rm -rf "$$scratch/src"; mkdir -p "$$scratch/src/views"; cp "$$1" "$$scratch/src/views/"; out=$$(python3 -B "$$checker" "$$scratch" 2>&1); rc=$$?; }; \
+	rejects() { copy "web/test-contract-fixtures/$$1.spec.ts"; \
+	test "$$rc" -eq 1 || { echo "web-test-contract-selftest: $$1.spec.ts exited $$rc, expected exactly 1 (0 = inert rule, 2+ = crash):" >&2; printf '%s\n' "$$out" >&2; exit 1; }; \
+	test "$$(printf '%s\n' "$$out" | grep -c '^FAIL ')" -eq 1 && printf '%s\n' "$$out" | grep -qx "FAIL $$scratch/src/views/$$1.spec.ts:[0-9]* $$2" || { echo "web-test-contract-selftest: $$1.spec.ts must report exactly $$2, got:" >&2; printf '%s\n' "$$out" >&2; exit 1; }; }; \
+	accepts() { copy "$$1"; test "$$rc" -eq 0 || { echo "web-test-contract-selftest: $$1 exited $$rc, expected 0:" >&2; printf '%s\n' "$$out" >&2; exit 1; }; }; \
+	rejects focused it-only; rejects skipped it-skip; rejects empty empty-test; rejects multi-expectation multi-expectation; rejects unstructured no-given-context; \
+	accepts web/src/views/HomeView.spec.ts; \
+	echo "web-test-contract-selftest: focused, skipped, empty, multi-expectation and unstructured are each rejected with exactly their finding and HomeView.spec.ts passes"
 
 # The binary embeds internal/webui/assets (go:embed all:assets in internal/webui/webui.go), whose only
 # committed file is the .keep placeholder. The contents rule rejects every dot-file, so a binary built
