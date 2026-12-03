@@ -1410,3 +1410,254 @@ var _ = DescribeTable("Session list refuses a bad parameter before any port call
 	Entry("invalid-query-string", "%zz"),
 	Entry("invalid-query-string beside a valid limit", "limit=5&x=%zz"),
 )
+
+// The /ui/ prefix: D9 reserves it for the console and D10 exempts GET and
+// HEAD under it from the token through an outer mux. The specs hold with and
+// without a built console: make web-embed copies web/dist over
+// internal/webui/assets and go:embed compiles that tree into the test binary,
+// so consoleFiles() reads what the binary was built with, and each answer
+// below is the console's while a shell is embedded and the fail-closed 404
+// otherwise.
+
+const (
+	uiToken          = "tok-secret-1"
+	notBuiltBody     = `{"code":"usage","message":"web console not built"}`
+	unknownAssetBody = `{"code":"usage","message":"unknown asset"}`
+	uiAssets         = "../../internal/webui/assets"
+)
+
+// uiAnswer is one /ui/ answer: its status and body, and the three headers
+// the D10 conditions name.
+type uiAnswer struct {
+	status      int
+	body        string
+	contentType string
+	nosniff     string
+	policy      string
+	cache       string
+}
+
+// redirect is a redirect answer: status and target.
+type redirect struct {
+	status   int
+	location string
+}
+
+// uiRequest answers one request through Handler(), with an optional bearer.
+func uiRequest(s *Server, method, target, bearer string) uiAnswer {
+	rec := doRequest(s, method, target, bearer)
+	return uiAnswer{rec.Code, rec.Body.String(), rec.Header().Get("Content-Type"),
+		rec.Header().Get("X-Content-Type-Options"), rec.Header().Get("Content-Security-Policy"),
+		rec.Header().Get("Cache-Control")}
+}
+
+// consoleFiles is what the test binary embeds when a console is embedded:
+// the shell, and the name under /ui/ and the bytes of one hashed script.
+// All are empty while the committed placeholder is the whole tree.
+func consoleFiles() (index, asset string, assetBody []byte) {
+	shell, err := os.ReadFile(uiAssets + "/index.html")
+	if err != nil {
+		return "", "", nil
+	}
+	entries, err := os.ReadDir(uiAssets + "/assets")
+	must(err)
+	for _, entry := range entries {
+		if strings.HasSuffix(entry.Name(), ".js") {
+			assetBody, err = os.ReadFile(uiAssets + "/assets/" + entry.Name())
+			must(err)
+			return string(shell), "/ui/assets/" + entry.Name(), assetBody
+		}
+	}
+	return string(shell), "", nil
+}
+
+// consoleEmbedded reports whether the test binary embeds a built console.
+func consoleEmbedded() bool {
+	index, _, _ := consoleFiles()
+	return index != ""
+}
+
+// notBuiltAnswer is the fail-closed answer under /ui/.
+func notBuiltAnswer() uiAnswer {
+	return uiAnswer{http.StatusNotFound, notBuiltBody, "application/json", "nosniff", "", ""}
+}
+
+// shellOrNotBuilt is the answer of the shell at target while a console is
+// embedded, and the fail-closed answer otherwise.
+func shellOrNotBuilt() uiAnswer {
+	if !consoleEmbedded() {
+		return notBuiltAnswer()
+	}
+	index, _, _ := consoleFiles()
+	return uiAnswer{http.StatusOK, index, "text/html; charset=utf-8", "nosniff", "default-src 'self'", "no-cache"}
+}
+
+// assetTarget is the embedded script's path under /ui/, or a missing asset's
+// while none is embedded: both answer the console's own 404 then.
+func assetTarget(asset string) string {
+	if asset == "" {
+		return "/ui/assets/missing-abc12345.js"
+	}
+	return asset
+}
+
+var _ = Describe("The /ui/ prefix", func() {
+	BeforeEach(func() {
+		must(os.Setenv(TokenEnv, uiToken))
+		DeferCleanup(os.Unsetenv, TokenEnv)
+	})
+
+	DescribeTable("keeps every API route behind the token, byte for byte (api-still-401, outer-mux-leaves-api)",
+		func(method, target, bearer string, want reply) {
+			s, _ := sampleServer()
+			rec := doRequest(s, method, target, bearer)
+			Expect(reply{rec.Code, rec.Body.String()}).To(Equal(want))
+		},
+		Entry("GET /sessions without a header", http.MethodGet, "/sessions", "", reply{http.StatusUnauthorized, unauthorizedBody}),
+		Entry("GET /sessions with the bearer", http.MethodGet, "/sessions", uiToken,
+			reply{http.StatusOK, "[" + strings.Replace(closedJSON, `"status":"cancelled"`, `"status":"active"`, 1) + "]"}),
+		Entry("GET /health without a header", http.MethodGet, "/health", "", reply{http.StatusUnauthorized, unauthorizedBody}),
+		Entry("GET /health with the bearer", http.MethodGet, "/health", uiToken, reply{http.StatusOK, `{"status":"ok"}`}),
+		Entry("GET / without a header", http.MethodGet, "/", "", reply{http.StatusUnauthorized, unauthorizedBody}),
+		Entry("GET / with the bearer", http.MethodGet, "/", uiToken, reply{http.StatusNotFound, unknownRouteBody}),
+		Entry("GET /sessions/{id} without a header", http.MethodGet, "/sessions/01a1f000-0000-4000-8000-000000000001", "", reply{http.StatusUnauthorized, unauthorizedBody}),
+		Entry("GET /sessions/{id}/events without a header", http.MethodGet, "/sessions/01a1f000-0000-4000-8000-000000000001/events", "", reply{http.StatusUnauthorized, unauthorizedBody}),
+		Entry("GET /sessions/{id}/budget without a header", http.MethodGet, "/sessions/01a1f000-0000-4000-8000-000000000001/budget", "", reply{http.StatusUnauthorized, unauthorizedBody}),
+		Entry("GET /sessions/{id}/doctor without a header", http.MethodGet, "/sessions/01a1f000-0000-4000-8000-000000000001/doctor", "", reply{http.StatusUnauthorized, unauthorizedBody}),
+		Entry("POST /sessions without a header", http.MethodPost, "/sessions", "", reply{http.StatusUnauthorized, unauthorizedBody}),
+		Entry("POST /sessions/{id}/close without a header", http.MethodPost, "/sessions/01a1f000-0000-4000-8000-000000000001/close", "", reply{http.StatusUnauthorized, unauthorizedBody}),
+		Entry("POST /swarm/validate without a header", http.MethodPost, "/swarm/validate", "", reply{http.StatusUnauthorized, unauthorizedBody}),
+		Entry("POST /swarm/run without a header", http.MethodPost, "/swarm/run", "", reply{http.StatusUnauthorized, unauthorizedBody}),
+		Entry("POST /receipt/validate without a header", http.MethodPost, "/receipt/validate", "", reply{http.StatusUnauthorized, unauthorizedBody}),
+		Entry("HEAD /sessions stays 405 for the bearer", http.MethodHead, "/sessions", uiToken, reply{http.StatusMethodNotAllowed, methodNotAllowedBody}),
+	)
+
+	DescribeTable("answers a write under /ui/ through the token branch, never the console (post-ui)",
+		func(token, method, bearer string, want reply) {
+			must(os.Setenv(TokenEnv, token))
+			DeferCleanup(os.Unsetenv, TokenEnv)
+			s, _ := sampleServer()
+			rec := doRequest(s, method, "/ui/x", bearer)
+			Expect(reply{rec.Code, rec.Body.String()}).To(Equal(want))
+		},
+		Entry("a token configured and no header is 401", uiToken, http.MethodPost, "", reply{http.StatusUnauthorized, unauthorizedBody}),
+		Entry("a token configured and a valid bearer is 405 usage", uiToken, http.MethodPost, uiToken, reply{http.StatusMethodNotAllowed, methodNotAllowedBody}),
+		Entry("no token configured is 405 usage", "", http.MethodPost, "", reply{http.StatusMethodNotAllowed, methodNotAllowedBody}),
+		Entry("PUT without a header is 401", uiToken, http.MethodPut, "", reply{http.StatusUnauthorized, unauthorizedBody}),
+		Entry("DELETE with a valid bearer is 405 usage", uiToken, http.MethodDelete, uiToken, reply{http.StatusMethodNotAllowed, methodNotAllowedBody}),
+	)
+
+	It("redirects /ui to /ui/ with the 307 ServeMux gives a subtree root", func() {
+		s, _ := sampleServer()
+		rec := doRequest(s, http.MethodGet, "/ui", "")
+		Expect(redirect{rec.Code, rec.Header().Get("Location")}).To(Equal(redirect{http.StatusTemporaryRedirect, "/ui/"}))
+	})
+
+	It("redirects /ui/../sessions to /sessions before any handler runs (traversal)", func() {
+		s, _ := sampleServer()
+		rec := doRequest(s, http.MethodGet, "/ui/../sessions", "")
+		Expect(redirect{rec.Code, rec.Header().Get("Location")}).To(Equal(redirect{http.StatusTemporaryRedirect, "/sessions"}))
+	})
+
+	It("answers that redirect's target with 401 without a header (traversal)", func() {
+		s, _ := sampleServer()
+		rec := doRequest(s, http.MethodGet, "/ui/../sessions", "")
+		followed := doRequest(s, http.MethodGet, rec.Header().Get("Location"), "")
+		Expect(reply{followed.Code, followed.Body.String()}).To(Equal(reply{http.StatusUnauthorized, unauthorizedBody}))
+	})
+
+	DescribeTable("answers encoded traversal and a miss under assets with the console's own 404, never the API (traversal, assets-miss-is-404)",
+		func(target string) {
+			s, _ := sampleServer()
+			want := notBuiltAnswer()
+			if consoleEmbedded() {
+				want = uiAnswer{http.StatusNotFound, unknownAssetBody, "application/json", "nosniff", "", ""}
+			}
+			Expect(uiRequest(s, http.MethodGet, target, "")).To(Equal(want))
+		},
+		Entry("encoded dot segments", "/ui/%2e%2e/sessions"),
+		Entry("an encoded slash in a dot segment", "/ui/..%2fsessions"),
+		Entry("encoded traversal under assets", "/ui/assets/..%2f..%2fsessions"),
+		Entry("a missing asset", "/ui/assets/missing-abc12345.js"),
+		Entry("the assets directory", "/ui/assets/"),
+		Entry("the assets directory without its slash", "/ui/assets"),
+	)
+
+	It("never serves the placeholder: 404 usage \"web console not built\" while no shell is embedded, the shell otherwise (no-index)", func() {
+		s, _ := sampleServer()
+		Expect(uiRequest(s, http.MethodGet, "/ui/.keep", "")).To(Equal(shellOrNotBuilt()))
+	})
+
+	It("puts the token in no /ui/ answer, body or header (token-not-leaked)", func() {
+		s, _ := sampleServer()
+		_, asset, _ := consoleFiles()
+		var seen strings.Builder
+		for _, target := range []string{"/ui/", assetTarget(asset), "/ui/sessions?token=" + uiToken, "/ui/assets/missing-abc12345.js"} {
+			for _, method := range []string{http.MethodGet, http.MethodHead} {
+				rec := doRequest(s, method, target, "")
+				for name, values := range rec.Header() {
+					seen.WriteString(name + strings.Join(values, ""))
+				}
+				seen.WriteString(rec.Body.String())
+			}
+		}
+		Expect(seen.String()).NotTo(ContainSubstring(uiToken))
+	})
+
+	Describe("with a console embedded", Label("embedded"), func() {
+		DescribeTable("answers every /ui/ path with the shell as embedded, never data (no-data-under-ui)",
+			func(target string) {
+				s, _ := sampleServer()
+				Expect(uiRequest(s, http.MethodGet, target, "")).To(Equal(shellOrNotBuilt()))
+			},
+			Entry("the API's list route", "/ui/sessions"),
+			Entry("the API's health route", "/ui/health"),
+			Entry("the API's events route", "/ui/sessions/01a1f000-0000-4000-8000-000000000001/events"),
+			Entry("the API's swarm run route", "/ui/swarm/run"),
+			Entry("a session route", "/ui/sessions/01a1f000-0000-4000-8000-000000000001"),
+			Entry("a query string", "/ui/?token=abc"),
+		)
+
+		It("serves a hashed asset without a header (asset-no-header)", func() {
+			s, _ := sampleServer()
+			_, asset, body := consoleFiles()
+			want := notBuiltAnswer()
+			if asset != "" {
+				want = uiAnswer{http.StatusOK, string(body), "text/javascript; charset=utf-8", "nosniff", "", "public, max-age=31536000, immutable"}
+			}
+			Expect(uiRequest(s, http.MethodGet, assetTarget(asset), "")).To(Equal(want))
+		})
+
+		It("answers HEAD /ui/ with the shell's headers and no body, without a header (asset-no-header)", func() {
+			s, _ := sampleServer()
+			want := notBuiltAnswer()
+			want.body = ""
+			if consoleEmbedded() {
+				want = uiAnswer{http.StatusOK, "", "text/html; charset=utf-8", "nosniff", "default-src 'self'", "no-cache"}
+			}
+			Expect(uiRequest(s, http.MethodHead, "/ui/", "")).To(Equal(want))
+		})
+
+		DescribeTable("carries nosniff on every answer under /ui/ (headers)",
+			func(target string) {
+				s, _ := sampleServer()
+				Expect(uiRequest(s, http.MethodGet, target, "").nosniff).To(Equal("nosniff"))
+			},
+			Entry("the shell", "/ui/"),
+			Entry("a client route", "/ui/sessions/01a1f000-0000-4000-8000-000000000001"),
+			Entry("a missing asset", "/ui/assets/missing-abc12345.js"),
+			Entry("the assets directory", "/ui/assets/"),
+		)
+
+		It("caches a hashed asset immutably and the shell not at all, the CSP on the shell alone (headers)", func() {
+			s, _ := sampleServer()
+			_, asset, _ := consoleFiles()
+			shell, script := uiRequest(s, http.MethodGet, "/ui/", ""), uiRequest(s, http.MethodGet, assetTarget(asset), "")
+			want := [4]string{}
+			if asset != "" {
+				want = [4]string{"default-src 'self'", "no-cache", "", "public, max-age=31536000, immutable"}
+			}
+			Expect([4]string{shell.policy, shell.cache, script.policy, script.cache}).To(Equal(want))
+		})
+	})
+})

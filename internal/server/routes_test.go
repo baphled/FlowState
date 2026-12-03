@@ -16,6 +16,7 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
+	gtypes "github.com/onsi/gomega/types"
 	jsonschema "github.com/santhosh-tekuri/jsonschema/v6"
 )
 
@@ -129,6 +130,29 @@ func probeRequest(row Route, validate func(key string, v any) error) (*http.Requ
 	return httptest.NewRequest(row.Method, target, strings.NewReader(body)).WithContext(ctx), nil
 }
 
+// consolePattern is the /ui/ row's pattern: the one document route, which
+// the live probe answers only while a console is embedded.
+const consolePattern = "/ui/"
+
+// servedRows is the table Handler() serves in this test binary: while no
+// console is embedded the /ui/ row fails closed (the /ui/ specs in
+// server_test.go) and is not served.
+func servedRows() []Route {
+	if consoleEmbedded() {
+		return routes
+	}
+	return slices.DeleteFunc(slices.Clone(routes), func(row Route) bool { return row.Pattern == consolePattern })
+}
+
+// consoleRowAnswer is what the live probe answers for the /ui/ row: success
+// while a console is embedded, and the fail-closed status otherwise.
+func consoleRowAnswer() gtypes.GomegaMatcher {
+	if consoleEmbedded() {
+		return Succeed()
+	}
+	return MatchError("GET /ui/: live status 404 is outside the row's statuses [200]")
+}
+
 // probeAll drives every row of table through the live handler and joins the
 // failures.
 func probeAll(table []Route, serve func(*http.Request) (int, http.Header, string),
@@ -196,7 +220,7 @@ var _ = Describe("The HTTP route table against schemas/http.json", func() {
 
 	Describe("driving each row through Handler()", func() {
 		It("answers every row with a listed status and a body validating against its key", func() {
-			Expect(probeAll(routes, serveLive(s), validate)).NotTo(HaveOccurred())
+			Expect(probeAll(servedRows(), serveLive(s), validate)).NotTo(HaveOccurred())
 		})
 
 		It("fails a row whose route the live handler answers with the unknown-route shape", func() {
@@ -281,10 +305,14 @@ var _ = Describe("The HTTP route table against schemas/http.json", func() {
 				http.MethodGet, "/health", "s3cret", "s3cret", reply{http.StatusOK, `{"status":"ok"}`}),
 			Entry("HEAD /health is 405 usage with no token configured",
 				http.MethodHead, "/health", "", "", reply{http.StatusMethodNotAllowed, methodNotAllowedBody}),
+			Entry("HEAD /sessions is 405 usage with no token configured",
+				http.MethodHead, "/sessions", "", "", reply{http.StatusMethodNotAllowed, methodNotAllowedBody}),
 			Entry("GET / is 404 usage with no token configured",
 				http.MethodGet, "/", "", "", reply{http.StatusNotFound, unknownRouteBody}),
 			Entry("GET /nope is 404 usage with no token configured",
 				http.MethodGet, "/nope", "", "", reply{http.StatusNotFound, unknownRouteBody}),
+			Entry("GET /session-view is 404 usage with no token configured, never a shell",
+				http.MethodGet, "/session-view", "", "", reply{http.StatusNotFound, unknownRouteBody}),
 		)
 
 		DescribeTable("shapes validate against api-error",
@@ -298,6 +326,35 @@ var _ = Describe("The HTTP route table against schemas/http.json", func() {
 			Entry("reservation_unsettled with the session state",
 				`{"code":"reservation_unsettled","message":"boom","session":{"id":"x","status":"cancelled"}}`),
 		)
+	})
+
+	// The /ui/ row probes like every other row: its answer is the console
+	// shell, a document validateAnswer checks as the web-console key.
+	Describe("the /ui/ row", func() {
+		It("is served with the shell while a console is embedded, and fails closed when not", func() {
+			Expect(probeAll([]Route{route(http.MethodGet, consolePattern, "", "web-console")}, serveLive(s), validate)).
+				To(consoleRowAnswer())
+		})
+
+		It("fails when the live handler answers the unknown-route shape for /ui/", func() {
+			err := probeAll([]Route{route(http.MethodGet, consolePattern, "", "web-console")},
+				func(*http.Request) (int, http.Header, string) {
+					return http.StatusNotFound, http.Header{}, unknownRouteBody
+				}, validate)
+			Expect(err).To(MatchError("GET /ui/: the live handler answers the unknown-route shape"))
+		})
+
+		It("fails when /ui/ answers session data under text/html", func() {
+			err := probeAll([]Route{route(http.MethodGet, consolePattern, "", "web-console")}, func(*http.Request) (int, http.Header, string) {
+				return http.StatusOK, http.Header{"Content-Type": {"text/html"}}, closedJSON
+			}, validate)
+			Expect(err).To(MatchError(ContainSubstring("web-console")))
+		})
+
+		It("accepts the shell under text/html as the web-console key", func() {
+			Expect(validateAnswer("web-console", http.Header{"Content-Type": {"text/html; charset=utf-8"}},
+				"<!doctype html><html></html>", validate)).NotTo(HaveOccurred())
+		})
 	})
 
 	Describe("the POST /sessions request and response", func() {

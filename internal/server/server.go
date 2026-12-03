@@ -15,11 +15,22 @@ import (
 	"os"
 	"strings"
 	"time"
+
+	"github.com/baphled/flowstate/internal/webui"
 )
 
 // maxBodyBytes caps every request body (1 MiB); Handler enforces it once
 // for all routes and decodeStrict reports an over-limit read as usage.
 const maxBodyBytes = 1 << 20
+
+// uiPattern mounts the web console under D9's reserved prefix and uiPrefix
+// is stripped before the console sees the path. The method-qualified
+// pattern takes GET and HEAD only (Go 1.22+), so every other method under
+// /ui/ falls to the "/" pattern and the token middleware.
+const (
+	uiPattern = "GET /ui/"
+	uiPrefix  = "/ui/"
+)
 
 // TokenEnv names the optional bearer-token variable; empty disables auth.
 const TokenEnv = "FLOWSTATE_SERVE_TOKEN"
@@ -31,7 +42,8 @@ func New(p Ports) *Server {
 
 // Handler routes /health, /sessions, the /sessions/{id}[/action]
 // subtree and the path-based swarm/receipt endpoints behind the
-// token middleware.
+// token middleware, and serves the embedded web console under /ui/
+// outside it (D9, D10).
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/health", s.methodOnly(http.MethodGet, s.handleHealth))
@@ -43,7 +55,38 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/", s.methodOnly(http.MethodGet, func(w http.ResponseWriter, _ *http.Request) {
 		s.writeErrorStatus(w, http.StatusNotFound, "usage", "unknown route")
 	}))
-	return s.withToken(s.withBodyLimit(mux))
+
+	// The outer mux is the console/API discriminator: only GET and HEAD under
+	// /ui/ reach the console without a token, and every other request, to
+	// /ui/ included, takes the "/" pattern and the token middleware.
+	outer := http.NewServeMux()
+	outer.Handle(uiPattern, http.StripPrefix(uiPrefix, s.console()))
+	outer.Handle("/", s.withToken(s.withBodyLimit(mux)))
+	return outer
+}
+
+// console is the embedded web console, or the fail-closed answer while
+// webui.New refuses the embedded tree: a binary built without the console
+// (the committed placeholder is a dot-file) answers 404 usage "web console
+// not built" under /ui/ instead of serving any of it.
+func (s *Server) console() http.Handler {
+	h, err := webui.New()
+	if err != nil {
+		return http.HandlerFunc(s.handleConsoleNotBuilt)
+	}
+	return h
+}
+
+// handleConsoleNotBuilt answers 404 usage "web console not built" with
+// nosniff, as every /ui/ answer carries it; a HEAD writes no body.
+func (s *Server) handleConsoleNotBuilt(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	if r.Method == http.MethodHead {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusNotFound)
+		return
+	}
+	s.writeErrorStatus(w, http.StatusNotFound, "usage", "web console not built")
 }
 
 // withBodyLimit wraps every request body in http.MaxBytesReader so no

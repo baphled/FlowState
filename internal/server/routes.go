@@ -10,13 +10,12 @@ import (
 )
 
 // The HTTP route table is the Go side of the contract schemas/http.json
-// freezes (PLAN-WEB-001 W1a, REQ-WEB-02). Handler() does not consume it:
-// that needs server.go, owned by W1d, so a route added to the mux or
-// dispatched inside handleSessions without a row here is not detected by
-// the drift spec (routes_test.go); every PR that adds a route compares the
-// mux against this table in review. GET / is the catch-all (404 usage
-// "unknown route"), the unknown-route shape the probe compares against, and
-// is not a row.
+// freezes (PLAN-WEB-001 W1a, REQ-WEB-02). Handler() does not consume it, so
+// a route added to the mux or dispatched inside handleSessions without a row
+// here is not detected by the drift spec (routes_test.go); every PR that adds
+// a route compares the mux against this table in review. GET / is the
+// catch-all (404 usage "unknown route"), the unknown-route shape the probe
+// compares against, and is not a row.
 
 // apiErrorKey is the schemas/http.json key every route's error answer
 // shares; it is bound to all rows and so has no row of its own.
@@ -60,6 +59,9 @@ var routes = []Route{
 	route(http.MethodPost, "/swarm/validate", "swarm-validate-request", "swarm-validate"),
 	route(http.MethodPost, "/swarm/run", "swarm-run-request", "swarm-run"),
 	route(http.MethodPost, "/receipt/validate", "receipt-validate-request", "receipt-validate"),
+	// The console is the one document route: GET /ui/ answers the shell (404
+	// usage "web console not built" while none is embedded) and HEAD is served.
+	route(http.MethodGet, "/ui/", "", "web-console"),
 }
 
 // route builds a row whose only success status is 200, as every current
@@ -236,11 +238,20 @@ func probeRoute(row Route, req *http.Request, serve func(*http.Request) (int, ht
 	return validateAnswer(row.Response, header, body, validate)
 }
 
-// validateAnswer validates a JSON body against key. An SSE body (the
+// validateAnswer validates a JSON body against key. A document answer (the
+// text/html console shell) validates as the JSON string of its body, so its
+// key pins the shell and rules out JSON data. An SSE body (the
 // text/event-stream answer of a stream route) validates every data: frame
 // but the last as one item of the array schema; the closing frame names
 // the session and its terminal status.
 func validateAnswer(key string, header http.Header, body string, validate func(key string, v any) error) error {
+	if strings.HasPrefix(header.Get("Content-Type"), "text/html") {
+		document, err := json.Marshal(body)
+		if err != nil {
+			return fmt.Errorf("%s: quote the document: %w", key, err)
+		}
+		return validateJSON(key, string(document), validate)
+	}
 	if !strings.HasPrefix(header.Get("Content-Type"), "text/event-stream") {
 		return validateJSON(key, body, validate)
 	}
