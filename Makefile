@@ -115,11 +115,11 @@ fmt: ## Format code
 	@echo "Formatting code..."
 	$(GOFMT) ./...
 
-lint: ## Run linters
+lint: ## Run linters, then prove the five defect linters fire on the probe module
 	@echo "Running linters..."
 	$(GOVET) ./...
 	@if command -v staticcheck >/dev/null 2>&1; then staticcheck ./...; fi
-	@if command -v golangci-lint >/dev/null 2>&1; then golangci-lint run; fi
+	@if command -v golangci-lint >/dev/null 2>&1; then golangci-lint run && sh scripts/lint_probe.sh "$$(command -v golangci-lint)"; fi
 	@if command -v deadcode >/dev/null 2>&1 && go list -f '{{if eq .Name "main"}}{{.ImportPath}}{{end}}' ./... 2>/dev/null | grep -q .; then deadcode ./...; fi
 
 check: fmt lint test test-e2e ## Run all checks
@@ -129,6 +129,9 @@ check: fmt lint test test-e2e ## Run all checks
 # go.mod names: the pinned linter cannot read export data from a newer Go,
 # which is how a machine with a newer system Go ends up with a linter that
 # reports nothing but typecheck errors.
+# Both lint targets end with scripts/lint_probe.sh: a clean run proves nothing fires,
+# so the probe lints a deliberately violating module and fails unless each of the five
+# defect linters reports its shape (the config tripwire covers drift; this covers inertia).
 GOLANGCI_LINT_VERSION := v2.11.3
 GOSEC_VERSION := v2.30.0
 REPO_GOTOOLCHAIN := go$(shell sed -n 's/^go //p' go.mod)
@@ -154,6 +157,7 @@ preflight: preflight-guard $(GOLANGCI_LINT) $(GOSEC) ## Run most blocking CI che
 	GOOS=windows $(GOVET) ./...
 	GOOS=darwin $(GOVET) ./...
 	"$(CURDIR)/$(GOLANGCI_LINT)" run
+	sh scripts/lint_probe.sh "$(CURDIR)/$(GOLANGCI_LINT)"
 	cfgdir=$$(mktemp -d) && { python3 -B scripts/base_checkers.py config --base "$(BASE_SHA)" --dest "$$cfgdir/golangci-contract.yml" && "$(CURDIR)/$(GOLANGCI_LINT)" run --config "$$cfgdir/golangci-contract.yml" --new-from-rev="$(BASE_SHA)" --whole-files; rc=$$?; rm -rf "$$cfgdir"; exit $$rc; }
 	out=$$(mktemp -d) && { python3 -B scripts/security_gate.py --base "$(BASE_SHA)" --scanner "$(CURDIR)/$(GOSEC)" --output "$$out/reports"; rc=$$?; rm -rf "$$out"; exit $$rc; }
 	@sh scripts/ensure_node_modules.sh
