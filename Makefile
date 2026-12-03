@@ -4,7 +4,7 @@
 export FLOWSTATE_PR_MAX_LINES
 
 .PHONY: all build run test test-e2e fmt lint check clean help ai-commit check-ai-attribution list-ai-commits install-tools check-pr-size check-size-live install-hooks check-python-contract
-.PHONY: web-install web-build web-typecheck
+.PHONY: web-install web-build web-typecheck web-lint web-lint-selftest
 .PHONY: check-admission-commits check-admission merge-pr preflight preflight-guard
 .PHONY: reconcile check-reconciliation session-gate
 .PHONY: package-admission-runner install-admission-runner admission-runner-start admission-runner-stop admission-runner-status
@@ -188,6 +188,16 @@ check-documentation: ## Check committed documentation (BASE_SHA=PR base)
 # included, so a comment cannot satisfy it. web-install guards both manifest files: without
 # them npm resolves the repository root package.json (commitlint) instead and reports success.
 #
+# web-lint runs the ESLint binary that npm ci installed inside web/ and nothing else: never one that
+# npx downloads, a global install or a parent directory supplies, so a missing web/node_modules
+# fails the target instead of linting with a different linter. ESLint core lints JavaScript only;
+# TypeScript and Vue files are parsed once typescript-eslint and eslint-plugin-vue arrive (W2a.5).
+# The files under web/eslint-fixtures/ are intentionally violating and ignored by web-lint.
+# web-lint-selftest lints one with --no-ignore and passes only when ESLint exits exactly 1 with the
+# expected no-unused-vars finding, so an inert rule set (exit 0) and a crash or config error (exit 2)
+# both fail it. A second probe feeds the same violation to ESLint under an ordinary file name
+# without --no-ignore, so a config that ignores every file fails it as well.
+#
 
 web-install: ## Install web console dependencies with npm ci (fails on lockfile drift)
 	@for f in package.json package-lock.json; do test -f web/$$f || { echo "web-install: web/$$f is missing" >&2; exit 1; }; done
@@ -211,6 +221,20 @@ web-build: ## Build the web console; fail unless the router history base is the 
 
 web-typecheck: ## Typecheck the web console with vue-tsc under strict TypeScript
 	cd web && npm run typecheck
+
+web-lint: ## Lint the web console JavaScript with ESLint (flat config, recommended rules)
+	@test -x web/node_modules/.bin/eslint || { echo "web-lint: web/node_modules/.bin/eslint is missing; run make web-install" >&2; exit 1; }
+	cd web && ./node_modules/.bin/eslint .
+
+web-lint-selftest: ## Prove that web-lint rejects a violation: ESLint on the fixture must exit exactly 1 (0 = inert, 2 = crash)
+	@cd web || exit 1; eslint=./node_modules/.bin/eslint; fixture=eslint-fixtures/bad.js; \
+	test -x "$$eslint" || { echo "web-lint-selftest: $$eslint is missing; run make web-install" >&2; exit 1; }; \
+	check() { if out=$$("$$eslint" "$$@" 2>&1); then rc=0; else rc=$$?; fi; \
+		test "$$rc" -eq 1 || { echo "web-lint-selftest: eslint $$* exited $$rc, expected exactly 1 (0 = inert linter, 2 = crash or config error):" >&2; printf '%s\n' "$$out" >&2; exit 1; }; \
+		printf '%s' "$$out" | grep -q 'no-unused-vars' || { echo "web-lint-selftest: eslint $$* exited 1 without the expected no-unused-vars finding:" >&2; printf '%s\n' "$$out" >&2; exit 1; }; }; \
+	check --no-ignore "$$fixture"; \
+	check --stdin --stdin-filename lint-probe.js < "$$fixture"; \
+	echo "web-lint-selftest: eslint rejects $$fixture with no-unused-vars in both probes (exit 1)"
 
 #
 # Dependencies

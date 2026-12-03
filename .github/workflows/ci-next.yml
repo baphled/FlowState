@@ -379,6 +379,12 @@ jobs:
       - name: Install web console dependencies
         run: make web-install
 
+      - name: Lint web console JavaScript
+        run: make web-lint
+
+      - name: Prove the web console linter rejects a violation
+        run: make web-lint-selftest
+
       - name: Typecheck web console
         run: make web-typecheck
 

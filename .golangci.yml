@@ -62,6 +62,10 @@ linters:
     misspell:
       locale: UK
   exclusions:
+    # The web console's npm tree may carry Go source (eslint's flatted does);
+    # the Go toolchain has no business inside it (W2a.4 r19).
+    paths:
+      - web/node_modules
     rules:
       # Legacy plain tests are migrating to Ginkgo per rules/BDD_WORKFLOW.md;
       # style rules are relaxed there but behaviour rules still apply.
