@@ -50,6 +50,7 @@ var _ = Describe("zai coding route selection", func() {
 
 	It("selects the anthropic endpoint via ZAI_CODING_ROUTE=anthropic", func() {
 		srv, path := routeServer()
+		defer srv.Close()
 		zai.TestHookSetAnthropicBaseURL(srv.URL + "/api/anthropic")
 		GinkgoT().Setenv("ZAI_PLAN", "coding")
 		GinkgoT().Setenv("ZAI_CODING_ROUTE", "anthropic")
