@@ -377,5 +377,10 @@
       "path": { "type": "string" },
       "verdict": { "type": "string", "enum": ["valid", "invalid"] }
     }
+  },
+  "web-console": {
+    "description": "Response of GET /ui/ and of every GET or HEAD under /ui/ outside /ui/assets/: the console shell (index.html), served as embedded and byte for byte as text/html with X-Content-Type-Options nosniff, Content-Security-Policy default-src 'self' and Cache-Control no-cache. A content-hashed build asset under /ui/assets/ is served immutably (Cache-Control public, max-age=31536000, immutable) with its own type; a missing asset or a directory is 404 api-error, never a listing and never HTML. Observed when W1d added the entry: a binary built without the console (every build until the web build is embedded) answers 404 usage \"web console not built\" under /ui/. GET and HEAD under /ui/ are the only requests exempt from the bearer token; every other method under /ui/ is 401 usage \"unauthorized\" without a header when a token is configured and 405 usage \"method not allowed\" otherwise, and /ui redirects to /ui/ with 307.",
+    "type": "string",
+    "pattern": "^(?i)<!doctype html"
   }
 }

@@ -1,0 +1,6 @@
+Placeholder for the embedded web console tree (internal/webui/assets; PLAN-WEB-001 W1d).
+
+`make web-embed` replaces this directory with the built web/dist/ and so removes this file:
+the contents rule in internal/webui/webui.go rejects every dot-file, so a binary built from
+this placeholder alone answers 404 usage "web console not built" under /ui/. Nothing built is
+committed: .gitignore keeps every file here but this one ignored.

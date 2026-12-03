@@ -70,3 +70,10 @@ __pycache__/
 
 # The shipped worked example keeps its profiles.
 !docs/examples/swarm/.flowstate/
+
+# Embedded web console (internal/webui/assets): make web-embed copies the built web/dist/ into the
+# embed tree and nothing built is committed. Only the .keep placeholder is tracked, so go:embed always
+# has a tree to compile; the contents rule rejects that dot-file, so a binary built from it serves no file
+# under /ui/.
+/internal/webui/assets/*
+!/internal/webui/assets/.keep

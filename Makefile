@@ -4,6 +4,7 @@
 export FLOWSTATE_PR_MAX_LINES
 
 .PHONY: all build run test test-e2e fmt lint check clean help ai-commit check-ai-attribution list-ai-commits install-tools check-pr-size check-size-live install-hooks check-python-contract
+.PHONY: web-install web-build web-typecheck web-lint web-lint-selftest web-embed web-embed-check
 .PHONY: check-admission-commits check-admission merge-pr preflight preflight-guard
 .PHONY: reconcile check-reconciliation session-gate
 .PHONY: package-admission-runner install-admission-runner admission-runner-start admission-runner-stop admission-runner-status
@@ -176,6 +177,100 @@ check-documentation: ## Check committed documentation (BASE_SHA=PR base)
 	node --test scripts/tests/docs_contract.test.mjs
 	node scripts/check_docs.mjs --base "$(BASE_SHA)"
 
+
+#
+# Web console (vite + vue). Every path outside /ui/ is an API path, so the build must
+# reference assets under /ui/ only. The base check is an independent oracle: it reads the
+# built index.html, not vite.config.ts. The router history must sit on that same Vite base,
+# which the built bundle inlines, so web-build checks the router source instead: it fails
+# unless router/index.ts creates its history with createWebHistory(import.meta.env.BASE_URL)
+# and names no other base. The check reads every createWebHistory( occurrence, comments
+# included, so a comment cannot satisfy it. web-install guards both manifest files: without
+# them npm resolves the repository root package.json (commitlint) instead and reports success.
+#
+# web-lint runs the ESLint binary that npm ci installed inside web/ and nothing else: never one that
+# npx downloads, a global install or a parent directory supplies, so a missing web/node_modules
+# fails the target instead of linting with a different linter. ESLint lints the JavaScript, the
+# TypeScript and the Vue single-file components with the three recommended rule sets, and
+# eslint.config.js adds the layer direction as no-restricted-imports pattern groups keyed on the
+# file's own directory under src/, which hold before those directories exist. The target then
+# runs Prettier --check over the console's own files, never the lockfile or the fixtures: an
+# unformatted file fails it like a lint error.
+# The files under web/eslint-fixtures/ are intentionally violating and ignored by web-lint.
+# web-lint-selftest lints each with --no-ignore and passes only when the tool exits exactly 1 with
+# the expected finding, so an inert rule set (exit 0) and a crash or config error (exit 2) both
+# fail it; each layer finding is asserted by its import path, so a dropped pattern group fails it
+# too. A stdin probe feeds the same violation to ESLint under an ordinary file name without
+# --no-ignore, so a config that ignores every file fails it as well.
+#
+
+web-install: ## Install web console dependencies with npm ci (fails on lockfile drift)
+	@for f in package.json package-lock.json; do test -f web/$$f || { echo "web-install: web/$$f is missing" >&2; exit 1; }; done
+	cd web && npm ci --ignore-scripts
+
+web-build: ## Build the web console; fail unless the router history base is the Vite base and index.html refs /ui/ only
+	@router=web/src/router/index.ts; \
+	test -f "$$router" || { echo "web-build: $$router is missing" >&2; exit 1; }; \
+	bases=$$(grep -oE 'createWebHistory\([^)]*\)' "$$router"); \
+	test "$$bases" = 'createWebHistory(import.meta.env.BASE_URL)' || { \
+		echo "web-build: $$router must create its history with createWebHistory(import.meta.env.BASE_URL) and no other base; found:" >&2; \
+		printf '%s\n' "$${bases:-(no createWebHistory call)}" >&2; exit 1; }
+	rm -rf web/dist
+	cd web && npm run build
+	@html=web/dist/index.html; \
+	test -f "$$html" || { echo "web-build: $$html was not built" >&2; exit 1; }; \
+	refs=$$(grep -oE '(src|href)="[^"]*"' "$$html"); \
+	test -n "$$refs" || { echo "web-build: $$html references no script or stylesheet" >&2; exit 1; }; \
+	bad=$$(printf '%s\n' "$$refs" | grep -v '="/ui/'); \
+	test -z "$$bad" || { echo "web-build: $$html references assets outside /ui/:" >&2; printf '%s\n' "$$bad" >&2; exit 1; }
+
+web-typecheck: ## Typecheck the web console with vue-tsc under strict TypeScript
+	cd web && npm run typecheck
+
+web-lint: ## Lint the web console: ESLint recommended rules over .js, .ts and .vue, the layer direction, then Prettier --check
+	@test -x web/node_modules/.bin/eslint || { echo "web-lint: web/node_modules/.bin/eslint is missing; run make web-install" >&2; exit 1; }
+	@test -x web/node_modules/.bin/prettier || { echo "web-lint: web/node_modules/.bin/prettier is missing; run make web-install" >&2; exit 1; }
+	cd web && ./node_modules/.bin/eslint .
+	cd web && ./node_modules/.bin/prettier --check src '*.ts' '*.js' index.html '*.json' '!package-lock.json'
+
+web-lint-selftest: ## Prove that web-lint rejects each violation: every fixture must exit exactly 1 with its expected finding (0 = inert, 2 = crash)
+	@cd web || exit 1; eslint=./node_modules/.bin/eslint; prettier=./node_modules/.bin/prettier; fixtures=eslint-fixtures; \
+	test -x "$$eslint" || { echo "web-lint-selftest: $$eslint is missing; run make web-install" >&2; exit 1; }; \
+	test -x "$$prettier" || { echo "web-lint-selftest: $$prettier is missing; run make web-install" >&2; exit 1; }; \
+	probe() { bin=$$1; want=$$2; shift 2; if out=$$("$$bin" "$$@" 2>&1); then rc=0; else rc=$$?; fi; \
+		test "$$rc" -eq 1 || { echo "web-lint-selftest: $${bin##*/} $$* exited $$rc, expected exactly 1 (0 = inert, 2 = crash or config error):" >&2; printf '%s\n' "$$out" >&2; exit 1; }; \
+		printf '%s' "$$out" | grep -q "$$want" || { echo "web-lint-selftest: $${bin##*/} $$* exited 1 without the expected $$want finding:" >&2; printf '%s\n' "$$out" >&2; exit 1; }; }; \
+	probe "$$eslint" no-unused-vars --no-ignore "$$fixtures/bad.js"; \
+	probe "$$eslint" no-unused-vars --stdin --stdin-filename lint-probe.js < "$$fixtures/bad.js"; \
+	probe "$$eslint" stores/x --no-ignore "$$fixtures/src/api/bad-import.ts"; \
+	probe "$$eslint" internal/x --no-ignore "$$fixtures/src/api/bad-import.ts"; \
+	probe "$$eslint" stores/x --stdin --stdin-filename src/api/probe.ts < "$$fixtures/src/api/bad-import.ts"; \
+	probe "$$eslint" no-explicit-any --no-ignore "$$fixtures/src/api/bad-any.ts"; \
+	probe "$$eslint" multi-word-component-names --no-ignore "$$fixtures/Bad.vue"; \
+	probe "$$prettier" unformatted.ts --check "$$fixtures/unformatted.ts"; \
+	echo "web-lint-selftest: eslint rejects bad.js, bad-import.ts, bad-any.ts and Bad.vue and prettier rejects unformatted.ts, each with exit 1 and the expected finding"
+
+# The binary embeds internal/webui/assets (go:embed all:assets in internal/webui/webui.go), whose only
+# committed file is the .keep placeholder. The contents rule rejects every dot-file, so a binary built
+# from a fresh checkout answers 404 usage "web console not built" under /ui/ and serves none of the
+# tree. web-embed replaces that tree, placeholder included, with the built web/dist, and .gitignore
+# keeps the copies out of a commit: nothing built is ever committed. web-embed-check then runs the
+# specs labelled embedded against the tree the test binary really embeds. It fails first when
+# index.html is absent, so the fail-closed answers make test accepts cannot satisfy it, and a file
+# the contents rule rejects (a source map, a dot-file, anything unhashed) makes the specs fail.
+# Back to the placeholder: git clean -fdX internal/webui/assets && git checkout -- internal/webui/assets/.keep
+#
+
+web-embed: ## Replace internal/webui/assets with the built web console (make web-build first)
+	@test -f web/dist/index.html || { echo "web-embed: web/dist/index.html is missing; run make web-build" >&2; exit 1; }
+	rm -rf internal/webui/assets
+	mkdir -p internal/webui/assets
+	cp -R web/dist/. internal/webui/assets/
+
+web-embed-check: ## Prove the embedded console: index.html must be embedded and the embedded-labelled specs must pass
+	@test -f internal/webui/assets/index.html || \
+		{ echo "web-embed-check: internal/webui/assets/index.html is absent; run make web-build web-embed" >&2; exit 1; }
+	$(GOCMD) run github.com/onsi/ginkgo/v2/ginkgo --race --label-filter=embedded ./internal/webui ./internal/server
 
 #
 # Dependencies
