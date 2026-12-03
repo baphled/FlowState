@@ -2,6 +2,18 @@
 
 All notable changes to the FlowState project will be documented in this file.
 
+## [1.19.0](https://github.com/baphled/FlowState/compare/v1.18.0...v1.19.0) (2026-12-03)
+
+### Features
+
+* **build:** register internal/webui as a transport adapter package ([#571](https://github.com/baphled/FlowState/issues/571)) ([17bcc2a](https://github.com/baphled/FlowState/commit/17bcc2a31b40b15495c195130cdd4e4dbe5a712d))
+* **server:** add resumable event-stream framing ([#573](https://github.com/baphled/FlowState/issues/573)) ([43a735b](https://github.com/baphled/FlowState/commit/43a735bdbb97947525df312f5368e2417501cc75))
+* **server:** bound and filter the sessions route ([#577](https://github.com/baphled/FlowState/issues/577)) ([8f985cf](https://github.com/baphled/FlowState/commit/8f985cff82ea276731a9f54a74edfd1d43926cdf))
+* **server:** bound the events route with a limit parameter ([#575](https://github.com/baphled/FlowState/issues/575)) ([cc360fc](https://github.com/baphled/FlowState/commit/cc360fc05e86709ad46521a6fc5f1b8288b91ee7))
+* **server:** page the event log at the store and app ports ([#574](https://github.com/baphled/FlowState/issues/574)) ([a549c47](https://github.com/baphled/FlowState/commit/a549c47249e8ee7dfd4ff8d2009ace53bf7a6292))
+* **server:** page the session list at the store and app ports ([#576](https://github.com/baphled/FlowState/issues/576)) ([1d8b131](https://github.com/baphled/FlowState/commit/1d8b1313506d47c2928d30e1d299fb3e23090eda))
+* **server:** pin the http surface as a json schema with a drift spec ([#572](https://github.com/baphled/FlowState/issues/572)) ([77c7815](https://github.com/baphled/FlowState/commit/77c78152b8ab027ebe94581216faf4893e277b75))
+
 ## [1.18.0](https://github.com/baphled/FlowState/compare/v1.17.0...v1.18.0) (2026-12-02)
 
 ### Features
