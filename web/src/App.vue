@@ -1,10 +1,8 @@
 <script setup lang="ts">
-// The application shell. W2a.3 mounts the router here.
-const title = 'FlowState';
+// The application shell. The route table in src/router decides what renders here.
+import { RouterView } from 'vue-router';
 </script>
 
 <template>
-  <main>
-    <h1>{{ title }}</h1>
-  </main>
+  <RouterView />
 </template>
