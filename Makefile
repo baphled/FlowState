@@ -4,7 +4,7 @@
 export FLOWSTATE_PR_MAX_LINES
 
 .PHONY: all build run test test-e2e fmt lint check clean help ai-commit check-ai-attribution list-ai-commits install-tools check-pr-size check-size-live install-hooks check-python-contract
-.PHONY: web-install web-build web-typecheck web-lint web-lint-selftest
+.PHONY: web-install web-build web-typecheck web-lint web-lint-selftest web-embed web-embed-check
 .PHONY: check-admission-commits check-admission merge-pr preflight preflight-guard
 .PHONY: reconcile check-reconciliation session-gate
 .PHONY: package-admission-runner install-admission-runner admission-runner-start admission-runner-stop admission-runner-status
@@ -249,6 +249,28 @@ web-lint-selftest: ## Prove that web-lint rejects each violation: every fixture 
 	probe "$$eslint" multi-word-component-names --no-ignore "$$fixtures/Bad.vue"; \
 	probe "$$prettier" unformatted.ts --check "$$fixtures/unformatted.ts"; \
 	echo "web-lint-selftest: eslint rejects bad.js, bad-import.ts, bad-any.ts and Bad.vue and prettier rejects unformatted.ts, each with exit 1 and the expected finding"
+
+# The binary embeds internal/webui/assets (go:embed all:assets in internal/webui/webui.go), whose only
+# committed file is the .keep placeholder. The contents rule rejects every dot-file, so a binary built
+# from a fresh checkout answers 404 usage "web console not built" under /ui/ and serves none of the
+# tree. web-embed replaces that tree, placeholder included, with the built web/dist, and .gitignore
+# keeps the copies out of a commit: nothing built is ever committed. web-embed-check then runs the
+# specs labelled embedded against the tree the test binary really embeds. It fails first when
+# index.html is absent, so the fail-closed answers make test accepts cannot satisfy it, and a file
+# the contents rule rejects (a source map, a dot-file, anything unhashed) makes the specs fail.
+# Back to the placeholder: git clean -fdX internal/webui/assets && git checkout -- internal/webui/assets/.keep
+#
+
+web-embed: ## Replace internal/webui/assets with the built web console (make web-build first)
+	@test -f web/dist/index.html || { echo "web-embed: web/dist/index.html is missing; run make web-build" >&2; exit 1; }
+	rm -rf internal/webui/assets
+	mkdir -p internal/webui/assets
+	cp -R web/dist/. internal/webui/assets/
+
+web-embed-check: ## Prove the embedded console: index.html must be embedded and the embedded-labelled specs must pass
+	@test -f internal/webui/assets/index.html || \
+		{ echo "web-embed-check: internal/webui/assets/index.html is absent; run make web-build web-embed" >&2; exit 1; }
+	$(GOCMD) run github.com/onsi/ginkgo/v2/ginkgo --race --label-filter=embedded ./internal/webui ./internal/server
 
 #
 # Dependencies
