@@ -181,7 +181,11 @@ check-documentation: ## Check committed documentation (BASE_SHA=PR base)
 #
 # Web console (vite + vue). Every path outside /ui/ is an API path, so the build must
 # reference assets under /ui/ only. The base check is an independent oracle: it reads the
-# built index.html, not vite.config.ts. web-install guards both manifest files: without
+# built index.html, not vite.config.ts. The router history must sit on that same Vite base,
+# which the built bundle inlines, so web-build checks the router source instead: it fails
+# unless router/index.ts creates its history with createWebHistory(import.meta.env.BASE_URL)
+# and names no other base. The check reads every createWebHistory( occurrence, comments
+# included, so a comment cannot satisfy it. web-install guards both manifest files: without
 # them npm resolves the repository root package.json (commitlint) instead and reports success.
 #
 
@@ -189,7 +193,13 @@ web-install: ## Install web console dependencies with npm ci (fails on lockfile 
 	@for f in package.json package-lock.json; do test -f web/$$f || { echo "web-install: web/$$f is missing" >&2; exit 1; }; done
 	cd web && npm ci --ignore-scripts
 
-web-build: ## Build the web console; fail unless every index.html src and href is under /ui/
+web-build: ## Build the web console; fail unless the router history base is the Vite base and index.html refs /ui/ only
+	@router=web/src/router/index.ts; \
+	test -f "$$router" || { echo "web-build: $$router is missing" >&2; exit 1; }; \
+	bases=$$(grep -oE 'createWebHistory\([^)]*\)' "$$router"); \
+	test "$$bases" = 'createWebHistory(import.meta.env.BASE_URL)' || { \
+		echo "web-build: $$router must create its history with createWebHistory(import.meta.env.BASE_URL) and no other base; found:" >&2; \
+		printf '%s\n' "$${bases:-(no createWebHistory call)}" >&2; exit 1; }
 	rm -rf web/dist
 	cd web && npm run build
 	@html=web/dist/index.html; \
