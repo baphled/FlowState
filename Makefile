@@ -190,13 +190,18 @@ check-documentation: ## Check committed documentation (BASE_SHA=PR base)
 #
 # web-lint runs the ESLint binary that npm ci installed inside web/ and nothing else: never one that
 # npx downloads, a global install or a parent directory supplies, so a missing web/node_modules
-# fails the target instead of linting with a different linter. ESLint core lints JavaScript only;
-# TypeScript and Vue files are parsed once typescript-eslint and eslint-plugin-vue arrive (W2a.5).
+# fails the target instead of linting with a different linter. ESLint lints the JavaScript, the
+# TypeScript and the Vue single-file components with the three recommended rule sets, and
+# eslint.config.js adds the layer direction as no-restricted-imports pattern groups keyed on the
+# file's own directory under src/, which hold before those directories exist. The target then
+# runs Prettier --check over the console's own files, never the lockfile or the fixtures: an
+# unformatted file fails it like a lint error.
 # The files under web/eslint-fixtures/ are intentionally violating and ignored by web-lint.
-# web-lint-selftest lints one with --no-ignore and passes only when ESLint exits exactly 1 with the
-# expected no-unused-vars finding, so an inert rule set (exit 0) and a crash or config error (exit 2)
-# both fail it. A second probe feeds the same violation to ESLint under an ordinary file name
-# without --no-ignore, so a config that ignores every file fails it as well.
+# web-lint-selftest lints each with --no-ignore and passes only when the tool exits exactly 1 with
+# the expected finding, so an inert rule set (exit 0) and a crash or config error (exit 2) both
+# fail it; each layer finding is asserted by its import path, so a dropped pattern group fails it
+# too. A stdin probe feeds the same violation to ESLint under an ordinary file name without
+# --no-ignore, so a config that ignores every file fails it as well.
 #
 
 web-install: ## Install web console dependencies with npm ci (fails on lockfile drift)
@@ -222,19 +227,28 @@ web-build: ## Build the web console; fail unless the router history base is the 
 web-typecheck: ## Typecheck the web console with vue-tsc under strict TypeScript
 	cd web && npm run typecheck
 
-web-lint: ## Lint the web console JavaScript with ESLint (flat config, recommended rules)
+web-lint: ## Lint the web console: ESLint recommended rules over .js, .ts and .vue, the layer direction, then Prettier --check
 	@test -x web/node_modules/.bin/eslint || { echo "web-lint: web/node_modules/.bin/eslint is missing; run make web-install" >&2; exit 1; }
+	@test -x web/node_modules/.bin/prettier || { echo "web-lint: web/node_modules/.bin/prettier is missing; run make web-install" >&2; exit 1; }
 	cd web && ./node_modules/.bin/eslint .
+	cd web && ./node_modules/.bin/prettier --check src '*.ts' '*.js' index.html '*.json' '!package-lock.json'
 
-web-lint-selftest: ## Prove that web-lint rejects a violation: ESLint on the fixture must exit exactly 1 (0 = inert, 2 = crash)
-	@cd web || exit 1; eslint=./node_modules/.bin/eslint; fixture=eslint-fixtures/bad.js; \
+web-lint-selftest: ## Prove that web-lint rejects each violation: every fixture must exit exactly 1 with its expected finding (0 = inert, 2 = crash)
+	@cd web || exit 1; eslint=./node_modules/.bin/eslint; prettier=./node_modules/.bin/prettier; fixtures=eslint-fixtures; \
 	test -x "$$eslint" || { echo "web-lint-selftest: $$eslint is missing; run make web-install" >&2; exit 1; }; \
-	check() { if out=$$("$$eslint" "$$@" 2>&1); then rc=0; else rc=$$?; fi; \
-		test "$$rc" -eq 1 || { echo "web-lint-selftest: eslint $$* exited $$rc, expected exactly 1 (0 = inert linter, 2 = crash or config error):" >&2; printf '%s\n' "$$out" >&2; exit 1; }; \
-		printf '%s' "$$out" | grep -q 'no-unused-vars' || { echo "web-lint-selftest: eslint $$* exited 1 without the expected no-unused-vars finding:" >&2; printf '%s\n' "$$out" >&2; exit 1; }; }; \
-	check --no-ignore "$$fixture"; \
-	check --stdin --stdin-filename lint-probe.js < "$$fixture"; \
-	echo "web-lint-selftest: eslint rejects $$fixture with no-unused-vars in both probes (exit 1)"
+	test -x "$$prettier" || { echo "web-lint-selftest: $$prettier is missing; run make web-install" >&2; exit 1; }; \
+	probe() { bin=$$1; want=$$2; shift 2; if out=$$("$$bin" "$$@" 2>&1); then rc=0; else rc=$$?; fi; \
+		test "$$rc" -eq 1 || { echo "web-lint-selftest: $${bin##*/} $$* exited $$rc, expected exactly 1 (0 = inert, 2 = crash or config error):" >&2; printf '%s\n' "$$out" >&2; exit 1; }; \
+		printf '%s' "$$out" | grep -q "$$want" || { echo "web-lint-selftest: $${bin##*/} $$* exited 1 without the expected $$want finding:" >&2; printf '%s\n' "$$out" >&2; exit 1; }; }; \
+	probe "$$eslint" no-unused-vars --no-ignore "$$fixtures/bad.js"; \
+	probe "$$eslint" no-unused-vars --stdin --stdin-filename lint-probe.js < "$$fixtures/bad.js"; \
+	probe "$$eslint" stores/x --no-ignore "$$fixtures/src/api/bad-import.ts"; \
+	probe "$$eslint" internal/x --no-ignore "$$fixtures/src/api/bad-import.ts"; \
+	probe "$$eslint" stores/x --stdin --stdin-filename src/api/probe.ts < "$$fixtures/src/api/bad-import.ts"; \
+	probe "$$eslint" no-explicit-any --no-ignore "$$fixtures/src/api/bad-any.ts"; \
+	probe "$$eslint" multi-word-component-names --no-ignore "$$fixtures/Bad.vue"; \
+	probe "$$prettier" unformatted.ts --check "$$fixtures/unformatted.ts"; \
+	echo "web-lint-selftest: eslint rejects bad.js, bad-import.ts, bad-any.ts and Bad.vue and prettier rejects unformatted.ts, each with exit 1 and the expected finding"
 
 #
 # Dependencies
