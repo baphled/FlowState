@@ -166,6 +166,146 @@ var _ = Describe("Events snapshot", func() {
 	})
 })
 
+// allSeqs is the paging specs' log, 11 events seq 0-10: limit=5 leaves a
+// second full page and a last short one.
+var allSeqs = []int64{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10}
+
+// pagedEvents is that log as events, one per seq of allSeqs.
+func pagedEvents() []Event {
+	stamp := time.Date(2026, 11, 20, 12, 0, 0, 0, time.UTC)
+	events := make([]Event, 0, len(allSeqs))
+	for _, seq := range allSeqs {
+		events = append(events, Event{SessionID: streamID, Seq: seq, CreatedAt: stamp, Actor: "engine", Type: "turn.start",
+			Payload: json.RawMessage(`{"n":` + strconv.FormatInt(seq, 10) + `}`), PayloadSHA: "9c2a"})
+	}
+	return events
+}
+
+// eventCalls counts the reads of a paging fake's two event ports.
+type eventCalls struct{ after, page int }
+
+// pagingServer wires the 11-event log to a paging EventsPage that serves the
+// rows past the cursor up to limit, and counts the reads of both event ports,
+// so a spec can tell which port answered and prove a refused limit reached
+// neither.
+func pagingServer() (*Server, *fakePorts, *eventCalls) {
+	f := &fakePorts{streamEvents: pagedEvents()}
+	p, calls := f.ports(), &eventCalls{}
+	after := p.EventsAfter
+	p.EventsAfter = func(ctx context.Context, id string, seq int64) ([]Event, error) {
+		calls.after++
+		return after(ctx, id, seq)
+	}
+	p.EventsPage = func(_ context.Context, _ string, seq int64, limit int) ([]Event, error) {
+		calls.page++
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		if f.streamErr != nil {
+			return nil, f.streamErr
+		}
+		out := make([]Event, 0, limit)
+		for _, e := range f.streamEvents {
+			if e.Seq > seq {
+				if out = append(out, e); len(out) == limit {
+					break
+				}
+			}
+		}
+		return out, nil
+	}
+	return New(p), f, calls
+}
+
+// seqsOf decodes a session-events array and lists its seqs in wire order.
+func seqsOf(body string) []int64 {
+	var items []struct {
+		Seq int64 `json:"seq"`
+	}
+	must(json.Unmarshal([]byte(body), &items))
+	seqs := make([]int64, len(items))
+	for i, item := range items {
+		seqs[i] = item.Seq
+	}
+	return seqs
+}
+
+// The page port answers at most limit events past the cursor, each seq once
+// and in order, so a client walks the log a page at a time. after is
+// unchanged: absent means cursor 0, so seq 0 needs after=-1.
+var _ = DescribeTable("Events snapshot pages",
+	func(query string, want []int64) {
+		s, _, _ := pagingServer()
+		rec := doRequest(s, http.MethodGet, "/sessions/"+streamID+"/events"+query, "")
+		Expect(seqsOf(rec.Body.String())).To(Equal(want))
+	},
+	Entry("limit=5 after=-1 answers seq 0-4", "?after=-1&limit=5", allSeqs[:5]),
+	Entry("limit=5 with after absent answers seq 1-5, the cursor 0 excluding seq 0", "?limit=5", allSeqs[1:6]),
+	Entry("limit=5 after=4 answers seq 5-9", "?after=4&limit=5", allSeqs[5:10]),
+	Entry("limit=5 after=9 answers the last event alone", "?after=9&limit=5", allSeqs[10:]),
+	Entry("limit=1 after=-1 answers seq 0 alone", "?after=-1&limit=1", allSeqs[:1]),
+	Entry("limit=1000 over 11 events answers all of them", "?after=-1&limit=1000", allSeqs),
+)
+
+// A limit is the client's choice, never a server default: no limit reads the
+// whole log through the unbounded port exactly as before the limit existed.
+var _ = Describe("Events snapshot limit", func() {
+	It("validates a page against the session-events schema", func() {
+		s, _, _ := pagingServer()
+		Expect(schemaError("session-events", doRequest(s, http.MethodGet, "/sessions/"+streamID+"/events?limit=5", "").Body.String())).To(Succeed())
+	})
+
+	It("answers a page past the last seq as a bare empty array", func() {
+		s, _, _ := pagingServer()
+		rec := doRequest(s, http.MethodGet, "/sessions/"+streamID+"/events?after=10&limit=5", "")
+		Expect(rec.Body.String()).To(Equal("[]"))
+	})
+
+	It("reads a page through the page port alone", func() {
+		s, _, calls := pagingServer()
+		doRequest(s, http.MethodGet, "/sessions/"+streamID+"/events?limit=5", "")
+		Expect(*calls).To(Equal(eventCalls{page: 1}))
+	})
+
+	It("answers a request without limit with the whole log", func() {
+		s, _, _ := pagingServer()
+		rec := doRequest(s, http.MethodGet, "/sessions/"+streamID+"/events?after=-1", "")
+		Expect(seqsOf(rec.Body.String())).To(Equal(allSeqs))
+	})
+
+	It("reads a request without limit through the unbounded port, so no server-side default applies", func() {
+		s, _, calls := pagingServer()
+		doRequest(s, http.MethodGet, "/sessions/"+streamID+"/events", "")
+		Expect(*calls).To(Equal(eventCalls{after: 1}))
+	})
+
+	// Unreachable through servePorts, which always wires EventsPage: the
+	// route still answers a clear page instead of a nil-func panic.
+	It("falls back to the unbounded port when EventsPage is not wired, without panicking", func() {
+		s, f := streamServer()
+		f.streamEvents = pagedEvents()
+		rec := doRequest(s, http.MethodGet, "/sessions/"+streamID+"/events?after=-1&limit=5", "")
+		Expect(seqsOf(rec.Body.String())).To(Equal(allSeqs))
+	})
+
+	It("maps a page port error for an unknown session onto 404 session_not_found", func() {
+		s, f, _ := pagingServer()
+		f.streamErr = errFakeMissing
+		rec := doRequest(s, http.MethodGet, "/sessions/"+streamID+"/events?limit=5", "")
+		Expect(reply{rec.Code, rec.Body.String()}).To(Equal(reply{http.StatusNotFound,
+			`{"code":"session_not_found","message":"unknown session 01a1f000-0000-4000-8000-000000000002"}`}))
+	})
+
+	It("writes nothing for a page read cancelled by a client disconnect", func() {
+		s, f, _ := pagingServer()
+		f.streamErr = context.Canceled
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		rec := httptest.NewRecorder()
+		s.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/sessions/"+streamID+"/events?limit=5", nil).WithContext(ctx))
+		Expect(rec.Body.String()).To(BeEmpty())
+	})
+})
+
 var _ = Describe("Events SSE stream", func() {
 	It("emits the seeded events in order as id-framed SSE frames", func() {
 		s, f := streamServer()
@@ -195,6 +335,16 @@ var _ = Describe("Events SSE stream", func() {
 		f.setStatus("completed")
 		rec := doRequest(s, http.MethodGet, "/sessions/"+streamID+"/events/stream?after=1", "")
 		Expect(rec.Body.String()).To(Equal(streamEvent2Frame + streamTerminalJSON))
+	})
+
+	// The stream follows the log, so it must stay unbounded: with 11 events
+	// and after=0 it frames all ten past the cursor, not the five limit names.
+	It("ignores limit, streaming every frame as before", func() {
+		s, f := streamServer()
+		f.streamEvents = pagedEvents()
+		f.setStatus("completed")
+		rec := doRequest(s, http.MethodGet, "/sessions/"+streamID+"/events/stream?after=0&limit=5", "")
+		Expect(strings.Count(rec.Body.String(), "id: ")).To(Equal(len(allSeqs)-1), "the stream applied the limit")
 	})
 
 	It("resumes from Last-Event-ID when no after cursor is given", func() {
@@ -440,6 +590,39 @@ var _ = DescribeTable("Events after cursor",
 	Entry("stream unparseable cursor", "/events/stream?after=%zz", "invalid query string"),
 	Entry("stream empty value", "/events/stream?after=", "after must be an integer"),
 	Entry("stream repeated cursor", "/events/stream?after=1&after=2", "after must be given once"),
+)
+
+// A bad limit is rejected, never clamped: each is 400 usage naming the rule,
+// and it reaches no port. Each refusal is one spec per facet.
+var _ = DescribeTable("Events snapshot refuses a bad limit",
+	func(query, message string) {
+		s, _, _ := pagingServer()
+		rec := doRequest(s, http.MethodGet, "/sessions/"+streamID+"/events?"+query, "")
+		Expect(reply{rec.Code, rec.Body.String()}).To(Equal(reply{http.StatusBadRequest,
+			`{"code":"usage","message":"` + message + `"}`}))
+	},
+	Entry("limit-zero", "limit=0", "limit must be between 1 and 1000"),
+	Entry("limit-negative", "limit=-1", "limit must be between 1 and 1000"),
+	Entry("limit-non-numeric", "limit=abc", "limit must be an integer"),
+	Entry("limit-empty", "limit=", "limit must be an integer"),
+	Entry("limit-over-cap", "limit=1001", "limit must be between 1 and 1000"),
+	Entry("limit-overflow", "limit=9223372036854775808", "limit must be an integer"),
+	Entry("limit-repeated", "limit=5&limit=6", "limit must be given once"),
+)
+
+var _ = DescribeTable("Events snapshot refuses a bad limit before any port call",
+	func(query string) {
+		s, _, calls := pagingServer()
+		doRequest(s, http.MethodGet, "/sessions/"+streamID+"/events?"+query, "")
+		Expect(*calls).To(Equal(eventCalls{}))
+	},
+	Entry("limit-zero", "limit=0"),
+	Entry("limit-negative", "limit=-1"),
+	Entry("limit-non-numeric", "limit=abc"),
+	Entry("limit-empty", "limit="),
+	Entry("limit-over-cap", "limit=1001"),
+	Entry("limit-overflow", "limit=9223372036854775808"),
+	Entry("limit-repeated", "limit=5&limit=6"),
 )
 
 // A malformed Last-Event-ID is refused as a plain JSON usage error: the

@@ -186,3 +186,43 @@ var _ = Describe("a run ended by the skill_required code over HTTP (ADR-013 pack
 		Expect(rec.Body.String()).To(Equal(`{"code":"skill_required","message":"skill_required"}`))
 	})
 })
+
+// guardFour is cancelAware's wrapper for the four-argument page port: a
+// context error is classified by the request context it was raised under,
+// exactly as guardTwo and guardThree do for the shorter ports.
+var _ = Describe("guardFour", func() {
+	// failing is a page port that answers id and err, ignoring the cursor and the limit.
+	failing := func(id string, err error) func(context.Context, string, int64, int) (string, error) {
+		return func(context.Context, string, int64, int) (string, error) { return id, err }
+	}
+
+	It("turns a context error raised under a done request context into the client-gone cause", func() {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		_, err := guardFour(failing("s1", context.Canceled))(ctx, "s1", 4, 5)
+		Expect(err).To(BeIdenticalTo(errClientGone))
+	})
+
+	It("turns a context error raised under a shutdown context into the shutting-down cause", func() {
+		ctx, cancel := context.WithCancelCause(context.Background())
+		DeferCleanup(func() { cancel(nil) })
+		cancel(errShuttingDown)
+		_, err := guardFour(failing("s1", context.DeadlineExceeded))(ctx, "s1", 4, 5)
+		Expect(err).To(BeIdenticalTo(errShuttingDown))
+	})
+
+	It("leaves a context error alone while the request context is still live", func() {
+		_, err := guardFour(failing("s1", context.Canceled))(context.Background(), "s1", 4, 5)
+		Expect(err).To(MatchError(context.Canceled))
+	})
+
+	It("passes any other error through unchanged", func() {
+		_, err := guardFour(failing("s1", errFakeMissing))(context.Background(), "s1", 4, 5)
+		Expect(err).To(BeIdenticalTo(errFakeMissing))
+	})
+
+	It("passes the port's result through", func() {
+		got, _ := guardFour(failing("s1", nil))(context.Background(), "s1", 4, 5)
+		Expect(got).To(Equal("s1"))
+	})
+})
