@@ -29,10 +29,22 @@ var streamTerminalStatuses = map[string]bool{
 	"completed": true, "cancelled": true, "failed": true,
 }
 
-// eventsHandler answers GET /sessions/{id}/events?after=N with committed
-// events past the strictly-greater cursor as the session-events array.
-// The cursor defaults to 0; seqs are 0-based, so seq 0 needs cursor -1.
-// Last-Event-ID is read by the stream route only.
+// eventsLimitCap is the largest page the snapshot route answers; a limit
+// above it is refused, never clamped.
+const eventsLimitCap = 1000
+
+// eventsHandler answers GET /sessions/{id}/events?after=N&limit=N with
+// committed events past the strictly-greater cursor as the session-events
+// array, ordered by seq. The cursor defaults to 0; seqs are 0-based, so seq 0
+// needs cursor -1. Last-Event-ID is read by the stream route only.
+//
+// Without limit the log past the cursor is read through EventsAfter exactly
+// as before (no server-side default). With a limit EventsPage answers at most
+// that many events, shorter only on the last page; the next cursor is the
+// last seq sent. A limit that is not a base-10 integer 1..eventsLimitCap is
+// 400 usage before any port call, never clamped. An unwired EventsPage
+// (unreachable: servePorts always sets it) falls back to EventsAfter instead
+// of a nil-func panic.
 func (s *Server) eventsHandler(id string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		after, problem := parseAfterCursor(r)
@@ -40,7 +52,18 @@ func (s *Server) eventsHandler(id string) http.HandlerFunc {
 			s.writeErrorStatus(w, http.StatusBadRequest, "usage", problem)
 			return
 		}
-		events, err := s.ports.EventsAfter(r.Context(), id, after)
+		limit, given, problem := parseLimitQuery(r, eventsLimitCap)
+		if problem != "" {
+			s.writeErrorStatus(w, http.StatusBadRequest, "usage", problem)
+			return
+		}
+		var events []Event
+		var err error
+		if given && s.ports.EventsPage != nil {
+			events, err = s.ports.EventsPage(r.Context(), id, after, limit)
+		} else {
+			events, err = s.ports.EventsAfter(r.Context(), id, after)
+		}
 		if err != nil {
 			s.writeError(w, err)
 			return
@@ -272,6 +295,32 @@ func parseCursorQuery(r *http.Request) (after int64, given bool, problem string)
 		return 0, false, "after must be an integer"
 	}
 	return n, true, ""
+}
+
+// parseLimitQuery parses the optional page size against the cap maxLimit: only
+// an absent key is unbounded. A limit given more than once, not a base-10 int64 (non-numeric,
+// empty or overflow) or outside 1..max is refused with a usage message
+// naming the rule, never clamped; "" means the limit is valid.
+func parseLimitQuery(r *http.Request, maxLimit int) (limit int, given bool, problem string) {
+	vals, qerr := url.ParseQuery(r.URL.RawQuery) // not URL.Query: sql-guard selector scan
+	if qerr != nil {
+		return 0, false, "invalid query string"
+	}
+	values := vals["limit"]
+	if len(values) == 0 {
+		return 0, false, ""
+	}
+	if len(values) > 1 {
+		return 0, false, "limit must be given once"
+	}
+	n, err := strconv.ParseInt(values[0], 10, 64)
+	if err != nil {
+		return 0, false, "limit must be an integer"
+	}
+	if n < 1 || n > int64(maxLimit) {
+		return 0, false, fmt.Sprintf("limit must be between 1 and %d", maxLimit)
+	}
+	return int(n), true, ""
 }
 
 // parseLastEventID validates the Last-Event-ID header values: exactly one,
