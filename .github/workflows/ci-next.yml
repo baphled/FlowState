@@ -388,6 +388,9 @@ jobs:
       - name: Typecheck web console
         run: make web-typecheck
 
+      - name: Test web console
+        run: make web-test
+
       - name: Build web console under /ui/
         run: make web-build
 
