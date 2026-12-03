@@ -2,6 +2,18 @@
 
 All notable changes to the FlowState project will be documented in this file.
 
+## [1.21.0](https://github.com/baphled/FlowState/compare/v1.20.0...v1.21.0) (2026-12-03)
+
+### Features
+
+* **build:** enable five defect linters with a tripwire ([#586](https://github.com/baphled/FlowState/issues/586)) ([4af6abe](https://github.com/baphled/FlowState/commit/4af6abe69f30d505afa5a868bb16f8fc17a1a439))
+* **build:** enforce the web console test contract ([#587](https://github.com/baphled/FlowState/issues/587)) ([7941155](https://github.com/baphled/FlowState/commit/7941155496c85b985169d01da6fefd1916af316d))
+* **build:** prove the defect linters fire with a probe ([#588](https://github.com/baphled/FlowState/issues/588)) ([9ec3d8f](https://github.com/baphled/FlowState/commit/9ec3d8f28773728a42632ca06f1a5955010cbd6c))
+* **build:** spec the web console shell and router with shuffle ([#589](https://github.com/baphled/FlowState/issues/589)) ([d869ccd](https://github.com/baphled/FlowState/commit/d869ccda51224acd4f4cce4a1c9118b26eedeebc))
+* **build:** test the web console with vitest ([#585](https://github.com/baphled/FlowState/issues/585)) ([25f5481](https://github.com/baphled/FlowState/commit/25f5481868e1efe79a6a0f548733ab3638fa0e2c))
+* **provider:** close the anthropic and registry test leaks ([#590](https://github.com/baphled/FlowState/issues/590)) ([66f703f](https://github.com/baphled/FlowState/commit/66f703fe98eb318cf16c005bd73aa28a064b6db5))
+* **provider:** guard adapter sends and prove no goroutine leaks ([#584](https://github.com/baphled/FlowState/issues/584)) ([d8949bd](https://github.com/baphled/FlowState/commit/d8949bd085ba77a46f0f53fd801f2b9bbc5e44fd))
+
 ## [1.20.0](https://github.com/baphled/FlowState/compare/v1.19.0...v1.20.0) (2026-12-03)
 
 ### Features
