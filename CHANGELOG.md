@@ -2,6 +2,17 @@
 
 All notable changes to the FlowState project will be documented in this file.
 
+## [1.20.0](https://github.com/baphled/FlowState/compare/v1.19.0...v1.20.0) (2026-12-03)
+
+### Features
+
+* **build:** lint and format the web console typescript and vue ([#582](https://github.com/baphled/FlowState/issues/582)) ([c508ef3](https://github.com/baphled/FlowState/commit/c508ef31b3c3518cfd316f84f733299051cebaf4))
+* **build:** lint the web console javascript ([#581](https://github.com/baphled/FlowState/issues/581)) ([6b12169](https://github.com/baphled/FlowState/commit/6b12169ef7df2c6e840fe316f26d09dff2b6e8b1))
+* **build:** route the web console shell with vue-router and pinia ([#580](https://github.com/baphled/FlowState/issues/580)) ([0794dff](https://github.com/baphled/FlowState/commit/0794dffd020c0bd2d68142f8f5c4d8481d4a510a))
+* **build:** scaffold the vite web build and wire it into ci ([#578](https://github.com/baphled/FlowState/issues/578)) ([1b2c1c1](https://github.com/baphled/FlowState/commit/1b2c1c1c75949d22374fc71ee7e4a7e474960652))
+* **build:** typecheck the web console with vue and typescript ([#579](https://github.com/baphled/FlowState/issues/579)) ([456500c](https://github.com/baphled/FlowState/commit/456500c24fffc90f672aed23846fd87b689dde9d))
+* **server:** embed the web console under the reserved ui prefix ([#583](https://github.com/baphled/FlowState/issues/583)) ([cb3cc64](https://github.com/baphled/FlowState/commit/cb3cc648db1d086a9de7b57e4073d0b2f64d935b))
+
 ## [1.19.0](https://github.com/baphled/FlowState/compare/v1.18.0...v1.19.0) (2026-12-03)
 
 ### Features
