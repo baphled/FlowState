@@ -5,11 +5,13 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"path/filepath"
 	"testing"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	"go.uber.org/goleak"
 
 	"github.com/baphled/flowstate/internal/store"
 	"github.com/baphled/flowstate/internal/tool"
@@ -308,4 +310,26 @@ var _ = Describe("CancelSession", func() {
 		_, err := CancelSession(context.Background(), st, childID)
 		Expect(ErrorCode(err)).To(Equal(CodeSessionTerminal))
 	})
+})
+
+// Ginkgo's output interceptor (--procs>1) starts these two goroutines at the start of every node,
+// including AfterSuite, after the baseline was taken.
+const (
+	ginkgoInterceptorSelect = "github.com/onsi/ginkgo/v2/internal.(*genericOutputInterceptor).ResumeIntercepting.func1"
+	ginkgoInterceptorCopy   = "github.com/onsi/ginkgo/v2/internal.(*genericOutputInterceptor).ResumeIntercepting.func1.1"
+)
+
+var leakBaseline goleak.Option
+
+var _ = BeforeSuite(func() { leakBaseline = goleak.IgnoreCurrent() })
+
+var _ = AfterSuite(func() {
+	http.DefaultTransport.(*http.Transport).CloseIdleConnections()
+	err := goleak.Find(leakBaseline,
+		goleak.IgnoreAnyFunction(ginkgoInterceptorSelect),
+		goleak.IgnoreAnyFunction(ginkgoInterceptorCopy),
+		// Specs open sql.DB handles and never close them; every handle parks one opener goroutine.
+		goleak.IgnoreTopFunction("database/sql.(*DB).connectionOpener"),
+	)
+	Expect(err).NotTo(HaveOccurred())
 })
