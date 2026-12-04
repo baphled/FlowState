@@ -1,0 +1,14 @@
+[
+  {
+    "name": "Initial JS, gzip",
+    "path": "dist/assets/index-*.js",
+    "limit": "120 KB",
+    "gzip": true
+  },
+  {
+    "name": "Total route, every script and stylesheet, gzip",
+    "path": ["dist/assets/**/*.js", "dist/assets/**/*.css"],
+    "limit": "250 KB",
+    "gzip": true
+  }
+]

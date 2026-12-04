@@ -1257,10 +1257,12 @@ var _ = Describe("The failover events of the loop", func() {
 
 // switchingStreamer queues switches on the run's failover state as an adapter-side decorator would, around its
 // deltas: push before the first, later before the third; arm, when set, makes the next store call of the run fail.
+// release, when set, is closed once the run that asked for the stream has returned; a nil channel never fires.
 type switchingStreamer struct {
 	fakeStreamer
 	push, later []FailoverSwitch
 	arm         *failOnceCtx
+	release     <-chan struct{}
 }
 
 func (s *switchingStreamer) Stream(ctx context.Context, _ *provider.ChatRequest) <-chan provider.StreamEvent {
@@ -1274,12 +1276,26 @@ func (s *switchingStreamer) Stream(ctx context.Context, _ *provider.ChatRequest)
 	out := make(chan provider.StreamEvent)
 	go func() {
 		defer close(out)
+		// The first event goes out unconditionally; a later one waits for its reader or for the run to end, as an
+		// adapter's send waits for the request's end. The run's own context cannot be that signal: arm makes it
+		// read as done for as long as the run is live, and a stream that closed then would let the loop's decorator
+		// consume the arm instead of the failing store call these specs are about.
+		send := func(ev provider.StreamEvent) bool {
+			select {
+			case out <- ev:
+				return true
+			case <-s.release:
+				return false
+			}
+		}
 		out <- provider.StreamEvent{Content: "one"}
-		out <- provider.StreamEvent{Content: "two"} // received only once the first event has been handled
+		if !send(provider.StreamEvent{Content: "two"}) { // received only once the first event has been handled
+			return
+		}
 		for _, sw := range s.later {
 			st.push(sw)
 		}
-		out <- provider.StreamEvent{Content: "three"}
+		send(provider.StreamEvent{Content: "three"})
 	}()
 	return out
 }
@@ -1361,9 +1377,12 @@ var _ = Describe("The failover events of the text-only turn", func() {
 
 	Describe("a failed provider.failover append", func() {
 		// armed fails the append of the switch only: the failing call is the first store call after the stream starts.
+		// The run abandons the stream after that call, so its release is closed once the run has returned.
 		armed := func() failoverTurnRun {
 			ctx := &failOnceCtx{Context: context.Background()}
-			return turnOn(ctx, &switchingStreamer{push: oneSwitch, arm: ctx}, chained(""))
+			release := make(chan struct{})
+			defer close(release)
+			return turnOn(ctx, &switchingStreamer{push: oneSwitch, arm: ctx, release: release}, chained(""))
 		}
 
 		It("fails the turn as a provider failure", func() {
@@ -1382,9 +1401,12 @@ var _ = Describe("The failover events of the text-only turn", func() {
 })
 
 var _ = Describe("A failed provider.failover append in the loop", func() {
+	// The run abandons the stream after its failing store call, so its release is closed once the run has returned.
 	armed := func() (ExecLoopConfig, error) {
 		ctx := &failOnceCtx{Context: context.Background()}
-		cfg := loopOn(&switchingStreamer{push: oneSwitch, arm: ctx}, chained(""))
+		release := make(chan struct{})
+		defer close(release)
+		cfg := loopOn(&switchingStreamer{push: oneSwitch, arm: ctx, release: release}, chained(""))
 		_, err := RunExecLoop(ctx, cfg)
 		return cfg, err
 	}

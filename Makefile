@@ -4,7 +4,7 @@
 export FLOWSTATE_PR_MAX_LINES
 
 .PHONY: all build run test test-e2e fmt lint check clean help ai-commit check-ai-attribution list-ai-commits install-tools check-pr-size check-size-live install-hooks check-python-contract
-.PHONY: web-install web-build web-typecheck web-lint web-lint-selftest web-test web-test-contract web-test-contract-selftest web-embed web-embed-check
+.PHONY: web-install web-build web-typecheck web-lint web-lint-selftest web-test web-test-contract web-test-contract-selftest web-size web-embed web-embed-check
 .PHONY: check-admission-commits check-admission merge-pr preflight preflight-guard
 .PHONY: reconcile check-reconciliation session-gate
 .PHONY: package-admission-runner install-admission-runner admission-runner-start admission-runner-stop admission-runner-status
@@ -292,6 +292,36 @@ web-test-contract-selftest: ## Prove that web-test-contract rejects each fixture
 	rejects focused it-only; rejects skipped it-skip; rejects empty empty-test; rejects multi-expectation multi-expectation; rejects unstructured no-given-context; \
 	accepts web/src/views/HomeView.spec.ts; \
 	echo "web-test-contract-selftest: focused, skipped, empty, multi-expectation and unstructured are each rejected with exactly their finding and HomeView.spec.ts passes"
+
+# web-size is the console's budget gate on the built tree, so run make web-build first: it fails
+# when web/dist/index.html is absent instead of measuring a stale bundle. Two halves, each failing
+# closed. First size-limit with web/size-limit.json: the gzip bytes of the entry chunk (Initial JS,
+# 120 KB) and of every script and stylesheet of the build (Total route, 250 KB), the provisional
+# PLAN-WEB-001 section 7 targets, hard until W3 recalibrates them. size-limit searches for dot-files
+# only, so the target names the plan's config with --config. It exits 1 without a plugin, which is
+# why @size-limit/file is a dependency: it measures built files, and no bundler runs here. The
+# target first proves the gate live: with every limit lowered to 1 KB size-limit must exit exactly
+# 1 (0 = an inert gate, 2 or more = a crash), then it applies the budget. Second the perf harness
+# (web/src/perf/budget.e2e.ts), which make web-test never collects: the unit config includes
+# src/**/*.spec.ts only, so the target starts Vitest through its Node API on that config with the
+# include overridden to the e2e label. The harness mounts the real shell 30 times (D7: at least 30
+# runs), prints one perf-budget-report line holding every metric's name, sample count, p50 and p95
+# with its raw samples, and fails on a hard gate exceeded, today the shell's DOM nodes (1,500). Its
+# timings and the Core Web Vitals are reported, not gated, until D7 is calibrated. The vitals come
+# from a synthetic timeline, because jsdom has no PerformanceObserver: they prove the harness, not
+# the console. Last, a budget no CI step enforces is no budget: the target fails unless a step that
+# pull requests reach runs make web-size, read from the workflow by scripts/ci_coverage.py.
+web-size: ## Enforce the web console budgets on the built bundle: size-limit bytes, then the perf harness (make web-build first)
+	@test -f web/dist/index.html || { echo "web-size: web/dist/index.html is missing; run make web-build" >&2; exit 1; }
+	@test -x web/node_modules/.bin/size-limit || { echo "web-size: web/node_modules/.bin/size-limit is missing; run make web-install" >&2; exit 1; }
+	@python3 -B -c "import sys; from scripts import ci_coverage as c; t = c.make_targets(c.workflow_commands(open('.github/workflows/ci-next.yml').read())); sys.exit(0 if 'web-size' in t else 1)" || \
+		{ echo "web-size: no step that pull requests reach in .github/workflows/ci-next.yml runs make web-size; a budget no CI step enforces is no budget" >&2; exit 1; }
+	@cd web || exit 1; size_limit=./node_modules/.bin/size-limit; \
+	if out=$$($$size_limit --config size-limit.json --limit "1 KB" 2>&1); then rc=0; else rc=$$?; fi; \
+	test "$$rc" -eq 1 || { echo "web-size: size-limit --limit '1 KB' exited $$rc, expected exactly 1 (0 = inert gate, 2+ = crash):" >&2; printf '%s\n' "$$out" >&2; exit 1; }
+	@echo "web-size: size-limit rejects an over-budget bundle (--limit '1 KB' exits 1)"
+	cd web && ./node_modules/.bin/size-limit --config size-limit.json
+	cd web && node --input-type=module -e "import { startVitest } from 'vitest/node'; await startVitest('test', [], { include: ['src/**/*.e2e.ts'], watch: false, silent: false, hookTimeout: 60000, testTimeout: 60000 })"
 
 # The binary embeds internal/webui/assets (go:embed all:assets in internal/webui/webui.go), whose only
 # committed file is the .keep placeholder. The contents rule rejects every dot-file, so a binary built
