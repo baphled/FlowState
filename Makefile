@@ -263,9 +263,10 @@ web-lint-selftest: ## Prove that web-lint rejects each violation: every fixture 
 	probe "$$eslint" internal/x --no-ignore "$$fixtures/src/api/bad-import.ts"; \
 	probe "$$eslint" stores/x --stdin --stdin-filename src/api/probe.ts < "$$fixtures/src/api/bad-import.ts"; \
 	probe "$$eslint" no-explicit-any --no-ignore "$$fixtures/src/api/bad-any.ts"; \
+	probe "$$eslint" jsdoc/require-jsdoc --no-ignore "$$fixtures/src/api/missing-jsdoc.ts"; \
 	probe "$$eslint" multi-word-component-names --no-ignore "$$fixtures/Bad.vue"; \
 	probe "$$prettier" unformatted.ts --check "$$fixtures/unformatted.ts"; \
-	echo "web-lint-selftest: eslint rejects bad.js, bad-import.ts, bad-any.ts and Bad.vue and prettier rejects unformatted.ts, each with exit 1 and the expected finding"
+	echo "web-lint-selftest: eslint rejects bad.js, bad-import.ts, bad-any.ts, missing-jsdoc.ts and Bad.vue and prettier rejects unformatted.ts, each with exit 1 and the expected finding"
 
 # web-test runs the console's Vitest suites once under jsdom: the test script of web/package.json is
 # `vitest run`, no watch mode, UI or coverage package. vitest.config.ts merges vite.config.ts, so
