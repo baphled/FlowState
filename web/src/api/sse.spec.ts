@@ -109,11 +109,27 @@ describe('sse parser', () => {
   });
 
   describe('Given a terminal frame followed by more bytes', () => {
-    it('ends iteration with no further yields', async () => {
+    it('yields the terminal frame carrying its status', async () => {
+      const frames = await collect(
+        parseSseStream(fixture([bytes(terminal + ev(1))]).body).frames,
+      );
+      expect(frames).toEqual([{ kind: 'terminal', status: 'completed' }]);
+    });
+
+    it('ends iteration after it with no further yields', async () => {
       const frames = await collect(
         parseSseStream(fixture([bytes(ev(0) + terminal + ev(1))]).body).frames,
       );
-      expect(frames.length).toBe(1);
+      expect(frames.map((f) => f.kind)).toEqual(['event', 'terminal']);
+    });
+  });
+
+  describe('Given a terminal frame whose status is not a string', () => {
+    it('throws a protocol error instead of yielding it', async () => {
+      const { frames } = parseSseStream(
+        fixture([bytes('data: {"session_id":"s","status":5}\n\n')]).body,
+      );
+      await expect(collect(frames)).rejects.toBeInstanceOf(SseProtocolError);
     });
   });
 

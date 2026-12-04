@@ -6,9 +6,11 @@ export type SessionEvent = SessionEvents[number];
 /** The terminal frame `data: {session_id,status}`; the schema has no key for it. */
 export type TerminalFrame = { session_id: string; status: string };
 
-/** What the parser yields. The terminal frame ends iteration and the error frame throws. */
+/** What the parser yields. The terminal frame is yielded, then ends iteration; the error frame throws. */
 export type SseFrame =
-  { kind: 'event'; id: number; event: SessionEvent } | { kind: 'keepalive' };
+  | { kind: 'event'; id: number; event: SessionEvent }
+  | { kind: 'keepalive' }
+  | { kind: 'terminal'; status: string };
 
 /** The server's final error frame `{code,message}`, thrown with its code intact. */
 export class SseServerError extends Error {
@@ -134,7 +136,15 @@ export function parseSseStream(
             const frame = parseJson(raw.data, 'frame');
             if ('code' in frame)
               throw new SseServerError(frame as unknown as ApiError);
-            if ('status' in frame) return;
+            if ('status' in frame) {
+              const { status } = frame as unknown as TerminalFrame;
+              if (typeof status !== 'string')
+                throw new SseProtocolError(
+                  'terminal frame: status is not a string',
+                );
+              yield { kind: 'terminal', status };
+              return;
+            }
             throw new SseProtocolError(
               'frame: neither event, terminal nor error',
             );
