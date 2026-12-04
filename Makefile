@@ -4,7 +4,7 @@
 export FLOWSTATE_PR_MAX_LINES
 
 .PHONY: all build run test test-e2e fmt lint check clean help ai-commit check-ai-attribution list-ai-commits install-tools check-pr-size check-size-live install-hooks check-python-contract
-.PHONY: web-install web-contract web-build web-typecheck web-lint web-lint-selftest web-test web-test-contract web-test-contract-selftest web-size web-embed web-embed-check web-e2e
+.PHONY: web-install web-contract web-build web-typecheck web-lint web-lint-selftest web-test web-coverage web-test-contract web-test-contract-selftest web-size web-embed web-embed-check web-e2e
 .PHONY: check-admission-commits check-admission merge-pr preflight preflight-guard
 .PHONY: reconcile check-reconciliation session-gate
 .PHONY: package-admission-runner install-admission-runner admission-runner-start admission-runner-stop admission-runner-status
@@ -275,6 +275,12 @@ web-lint-selftest: ## Prove that web-lint rejects each violation: every fixture 
 # skipped spec passes this run; the Given/one-expectation structure is a later checker's job.
 web-test: ## Run the web console's Vitest suites once under jsdom (src/**/*.spec.ts; no spec fails)
 	cd web && npm run test
+
+# web-coverage runs the same suites under v8 coverage (@vitest/coverage-v8) and fails if ANY source
+# file under web/src is below its per-file threshold (literals in web/vitest.config.ts), so an
+# untested new file fails directly. Text reporter only: no report directory. web-test stays the fast default.
+web-coverage: ## Run the web console's Vitest suites under v8 coverage; fail if any src file is below its per-file floor
+	cd web && npx vitest run --coverage
 
 # web-test-contract runs the checker's unittest suite, then the checker on the real tree. The checker
 # (scripts/check_web_test_contract.py) is standard-library Python and lexical: it blanks comments, string,
