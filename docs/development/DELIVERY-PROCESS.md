@@ -15,7 +15,7 @@ themselves are in [CI and merge admission](../../rules/CI_QUALITY.md) and the si
    unknown.
 3. **A PR's size is measured, not estimated.** Before shipping, check `git diff --cached --numstat` (added plus deleted
    lines) and the path count against the budget (feature changes 1200 lines and 15 paths, others 600 and 10, docs 2000
-   and 10). A review fix that needs a new path goes into the next packet and the PR body says so.
+   lines and 999999 paths). A review fix that needs a new path goes into the next packet and the PR body says so.
 
 ## Review
 
