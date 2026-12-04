@@ -62,7 +62,8 @@ __pycache__/
 .env
 
 # Local agent tool state and retired prototype directories. None of these is part of FlowState:
-# the repository keeps no agent-tool configuration or evidence (see rules/ and Dropbox metadata).
+# the repository keeps no evidence or tool state. Reviewed contributor skills are committed at .agents/skills/
+# (rules in rules/, receipts in Dropbox metadata).
 .omo/
 .opencode/
 .sisyphus/
