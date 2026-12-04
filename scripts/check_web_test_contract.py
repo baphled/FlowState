@@ -27,7 +27,7 @@ from itertools import chain
 import os
 import re
 
-SKIP = {'node_modules', 'dist', 'eslint-fixtures', 'test-contract-fixtures'}
+SKIP = {'node_modules', 'dist', 'eslint-fixtures', 'test-contract-fixtures', 'e2e'}
 SPEC = ('.spec.ts', '.test.ts')
 ITS = {'it', 'test', 'xit'}
 DESCRIBES = {'describe', 'xdescribe'}

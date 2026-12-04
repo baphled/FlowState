@@ -385,6 +385,9 @@ jobs:
       - name: Prove the web console linter rejects a violation
         run: make web-lint-selftest
 
+      - name: Generate the web console schema client
+        run: make web-contract
+
       - name: Typecheck web console
         run: make web-typecheck
 
@@ -401,6 +404,12 @@ jobs:
 
       - name: Enforce the web console budgets on the built bundle
         run: make web-size
+
+      - name: Install Playwright Chromium
+        run: cd web && npx playwright install --with-deps chromium
+
+      - name: Drive the built binary through the e2e fixture
+        run: make web-e2e
 
   build:
     name: Build
