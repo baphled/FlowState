@@ -394,6 +394,9 @@ jobs:
       - name: Test web console
         run: make web-test
 
+      - name: Enforce the web console per-file coverage floor
+        run: make web-coverage
+
       - name: Check the web console test contract
         run: make web-test-contract
 

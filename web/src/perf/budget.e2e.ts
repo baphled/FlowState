@@ -32,6 +32,7 @@ export const BUDGET = {
   cls: 0.05,
 } as const;
 
+/** The name of every metric the report carries: three web vitals and three shell measurements. */
 export type MetricName =
   | 'CLS'
   | 'INP'
@@ -40,6 +41,7 @@ export type MetricName =
   | 'shell-dom-nodes'
   | 'shell-warm-navigate-ms';
 
+/** One metric's samples with their nearest-rank p50 and p95, its gate and its budget. */
 export interface Distribution {
   readonly metric: MetricName;
   /** ms for a duration, nodes for a count, the empty string for a unitless score (CLS). */
@@ -57,6 +59,7 @@ export interface Distribution {
   readonly p95: number;
 }
 
+/** The whole measurement: the profile it ran under and one distribution per metric name. */
 export interface Report {
   readonly profile: {
     readonly environment: string;
@@ -72,6 +75,10 @@ export function percentile(sorted: readonly number[], p: number): number {
   return sorted[Math.ceil((p / 100) * sorted.length) - 1] ?? Number.NaN;
 }
 
+/**
+ * Builds a metric's distribution from its raw samples. A hard gate without a budget throws, since
+ * it would enforce nothing.
+ */
 export function distribution(
   metric: MetricName,
   unit: Distribution['unit'],
@@ -156,8 +163,10 @@ export async function measureShell(run: number): Promise<ShellSample> {
   }
 }
 
+/** The Core Web Vitals the harness reads through web-vitals. */
 export type VitalName = 'CLS' | 'INP' | 'LCP';
 
+/** One reported value of a Core Web Vital. */
 export interface Vital {
   readonly name: VitalName;
   readonly value: number;

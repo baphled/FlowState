@@ -1,4 +1,5 @@
 import js from '@eslint/js';
+import pluginJsdoc from 'eslint-plugin-jsdoc';
 import pluginVue from 'eslint-plugin-vue';
 import tseslint from 'typescript-eslint';
 
@@ -65,6 +66,37 @@ export default [
         'stores',
         'features',
       ]),
+    },
+  },
+  // Every top-level exported declaration of a console .ts source carries a /** */ block. The
+  // explicit contexts drive the rule (`require` turns every default kind off), so a method or constructor needs no
+  // block of its own and a class's block documents it. Specs and the generated contract are exempt;
+  // .vue files are outside the glob.
+  {
+    files: ['**/src/**/*.ts'],
+    ignores: ['**/*.spec.ts', '**/src/contract/**'],
+    plugins: { jsdoc: pluginJsdoc },
+    rules: {
+      'jsdoc/require-jsdoc': [
+        'error',
+        {
+          require: {
+            ArrowFunctionExpression: false,
+            ClassDeclaration: false,
+            ClassExpression: false,
+            FunctionDeclaration: false,
+            FunctionExpression: false,
+            MethodDefinition: false,
+          },
+          contexts: [
+            'ExportNamedDeclaration > FunctionDeclaration',
+            'ExportNamedDeclaration > ClassDeclaration',
+            'ExportNamedDeclaration > TSInterfaceDeclaration',
+            'ExportNamedDeclaration > TSTypeAliasDeclaration',
+            'ExportNamedDeclaration > VariableDeclaration',
+          ],
+        },
+      ],
     },
   },
 ];

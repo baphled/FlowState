@@ -12,12 +12,12 @@ describe('App', () => {
       window.history.replaceState(null, '', '/');
     });
 
-    it('renders the FlowState heading at /ui/sessions/abc', async () => {
+    it('mounts the routed shell with exactly one page heading at /ui/sessions/abc', async () => {
       document.body.innerHTML = '<div id="app"></div>';
       window.history.replaceState(null, '', '/ui/sessions/abc');
       await import('./main');
       await flushPromises();
-      expect(document.querySelector('#app h1')?.textContent).toBe('FlowState');
+      expect(document.querySelectorAll('#app h1').length).toBe(1);
     });
   });
 });

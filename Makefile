@@ -4,7 +4,7 @@
 export FLOWSTATE_PR_MAX_LINES
 
 .PHONY: all build run test test-e2e fmt lint check clean help ai-commit check-ai-attribution list-ai-commits install-tools check-pr-size check-size-live install-hooks check-python-contract
-.PHONY: web-install web-contract web-build web-typecheck web-lint web-lint-selftest web-test web-test-contract web-test-contract-selftest web-size web-embed web-embed-check web-e2e
+.PHONY: web-install web-contract web-build web-typecheck web-lint web-lint-selftest web-test web-coverage web-test-contract web-test-contract-selftest web-size web-embed web-embed-check web-e2e
 .PHONY: check-admission-commits check-admission merge-pr preflight preflight-guard
 .PHONY: reconcile check-reconciliation session-gate
 .PHONY: package-admission-runner install-admission-runner admission-runner-start admission-runner-stop admission-runner-status
@@ -263,9 +263,10 @@ web-lint-selftest: ## Prove that web-lint rejects each violation: every fixture 
 	probe "$$eslint" internal/x --no-ignore "$$fixtures/src/api/bad-import.ts"; \
 	probe "$$eslint" stores/x --stdin --stdin-filename src/api/probe.ts < "$$fixtures/src/api/bad-import.ts"; \
 	probe "$$eslint" no-explicit-any --no-ignore "$$fixtures/src/api/bad-any.ts"; \
+	probe "$$eslint" jsdoc/require-jsdoc --no-ignore "$$fixtures/src/api/missing-jsdoc.ts"; \
 	probe "$$eslint" multi-word-component-names --no-ignore "$$fixtures/Bad.vue"; \
 	probe "$$prettier" unformatted.ts --check "$$fixtures/unformatted.ts"; \
-	echo "web-lint-selftest: eslint rejects bad.js, bad-import.ts, bad-any.ts and Bad.vue and prettier rejects unformatted.ts, each with exit 1 and the expected finding"
+	echo "web-lint-selftest: eslint rejects bad.js, bad-import.ts, bad-any.ts, missing-jsdoc.ts and Bad.vue and prettier rejects unformatted.ts, each with exit 1 and the expected finding"
 
 # web-test runs the console's Vitest suites once under jsdom: the test script of web/package.json is
 # `vitest run`, no watch mode, UI or coverage package. vitest.config.ts merges vite.config.ts, so
@@ -275,6 +276,12 @@ web-lint-selftest: ## Prove that web-lint rejects each violation: every fixture 
 # skipped spec passes this run; the Given/one-expectation structure is a later checker's job.
 web-test: ## Run the web console's Vitest suites once under jsdom (src/**/*.spec.ts; no spec fails)
 	cd web && npm run test
+
+# web-coverage runs the same suites under v8 coverage (@vitest/coverage-v8) and fails if ANY source
+# file under web/src is below its per-file threshold (literals in web/vitest.config.ts), so an
+# untested new file fails directly. Text reporter only: no report directory. web-test stays the fast default.
+web-coverage: ## Run the web console's Vitest suites under v8 coverage; fail if any src file is below its per-file floor
+	cd web && npx vitest run --coverage
 
 # web-test-contract runs the checker's unittest suite, then the checker on the real tree. The checker
 # (scripts/check_web_test_contract.py) is standard-library Python and lexical: it blanks comments, string,
@@ -303,8 +310,9 @@ web-test-contract-selftest: ## Prove that web-test-contract rejects each fixture
 	test "$$(printf '%s\n' "$$out" | grep -c '^FAIL ')" -eq 1 && printf '%s\n' "$$out" | grep -qx "FAIL $$scratch/src/views/$$1.spec.ts:[0-9]* $$2" || { echo "web-test-contract-selftest: $$1.spec.ts must report exactly $$2, got:" >&2; printf '%s\n' "$$out" >&2; exit 1; }; }; \
 	accepts() { copy "$$1"; test "$$rc" -eq 0 || { echo "web-test-contract-selftest: $$1 exited $$rc, expected 0:" >&2; printf '%s\n' "$$out" >&2; exit 1; }; }; \
 	rejects focused it-only; rejects skipped it-skip; rejects empty empty-test; rejects multi-expectation multi-expectation; rejects unstructured no-given-context; \
+	rejects rendered-text-literal rendered-text-literal; rejects tautology tautology; \
 	accepts web/src/views/HomeView.spec.ts; \
-	echo "web-test-contract-selftest: focused, skipped, empty, multi-expectation and unstructured are each rejected with exactly their finding and HomeView.spec.ts passes"
+	echo "web-test-contract-selftest: focused, skipped, empty, multi-expectation, unstructured, rendered-text-literal and tautology are each rejected with exactly their finding and HomeView.spec.ts passes"
 
 # web-size is the console's budget gate on the built tree, so run make web-build first: it fails
 # when web/dist/index.html is absent instead of measuring a stale bundle. Two halves, each failing
