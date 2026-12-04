@@ -5,7 +5,7 @@ import { describe, expect, it } from 'vitest';
 describe('HomeView', () => {
   describe('Given the placeholder view', () => {
     it.skip('renders the heading', () => {
-      expect(1).toBe(1);
+      expect([0].length).toBe(1);
     });
   });
 });

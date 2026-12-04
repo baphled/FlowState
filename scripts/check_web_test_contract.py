@@ -20,7 +20,14 @@ finding ids are fixed and no allowlist, comment or marker silences one:
   empty-context        a describe with no it beneath it
   multi-expectation    more than one expect( in an it body (expect.any( and its kind do not count)
   no-expectation       a non-empty it body without expect(
+  rendered-text-literal
+                       expect(<chain ending .text(), .textContent, ?.textContent or .html()>) with a
+                       toBe/toEqual/toContain/toMatch argument that is a string, number or regex literal
+  tautology            expect(<string, number or boolean literal>) with a literal matcher argument
   unreadable symlink
+
+The last two are substance rules and catch the DIRECT literal form only: a literal first bound to a
+variable, or an assertion on a computed value, is allowed (a reviewer catches the former).
 """
 import argparse
 from itertools import chain
@@ -54,6 +61,15 @@ MODIFIER = re.compile(r'\.([\w$]+)')
 TITLE = re.compile(r"""\s*(?P<q>['"`])(?P<title>(?:\\.|(?!(?P=q))[^\\])*)(?P=q)""")
 EXPECT = re.compile(r'(?<![\w$.])expect\s*\(')
 BRACKET = re.compile(r'[(){}\[\]]')
+STRING = r"""'(?:\\.|[^'\\\n])*'|"(?:\\.|[^"\\\n])*"|`(?:\\.|[^`\\$])*`"""
+NUMBER = r'[-+]?(?:\d[\d_]*\.?[\d_]*(?:[eE][-+]?\d+)?|\.\d+)n?'
+REGEX = r'/(?:\\.|\[(?:\\.|[^\]\\])*\]|[^/\\\n\[])+/[a-z]*'
+TEXT_LITERAL = re.compile(rf'(?:{STRING}|{NUMBER}|{REGEX})\Z')
+ANY_LITERAL = re.compile(rf'(?:{STRING}|{NUMBER}|{REGEX}|true|false)\Z')
+# The receiver chain of a rendered-text read: .text(), .html(), .textContent or ?.textContent, each
+# optionally followed by a non-null `!`; the matcher that follows the expect( call.
+RENDERED = re.compile(r'\.\s*(?:(?:text|html)\s*\(\s*\)|textContent)\s*!?\Z')
+MATCHER = re.compile(r'\s*\.\s*(?:not\s*\.\s*)?(?:toBe|toEqual|toContain|toMatch)\s*\(')
 
 
 def blanked(source):
@@ -81,7 +97,7 @@ def body_span(stripped, open_, close):
     """
     depth = 1
     for bracket in BRACKET.finditer(stripped, open_ + 1, close):
-        if depth == 1 and bracket.group() == '{':
+        if all((depth == 1, bracket.group() == '{')):
             return bracket.end(), matching(stripped, bracket.start())
         depth += DEPTH[bracket.group()]
     arrow = stripped.find('=>', open_, close)
@@ -96,7 +112,7 @@ def calls(stripped, source):
         while stripped[close + 1:close + 2] == '(':  # it.each(table)(title, fn): the last group is the arguments
             open_, close = close + 1, matching(stripped, close + 1)
         title = TITLE.match(source, open_ + 1)
-        out.append((match.start(), 'it' if match[1] == 'test' else match[1], MODIFIER.findall(match[2]),
+        out.append((match.start(), {'test': 'it'}.get(match[1], match[1]), MODIFIER.findall(match[2]),
                     title['title'] if title else '', body_span(stripped, open_, close), (open_, close)))
     return out
 
@@ -120,6 +136,25 @@ def contract(path, source, stripped):
     return found
 
 
+def substance(path, source, stripped):
+    """The two substance rules over every expect( of one spec, on the direct literal form only."""
+    found = []
+    for match in EXPECT.finditer(stripped):
+        open_ = match.end() - 1
+        close = matching(stripped, open_)
+        matcher = MATCHER.match(stripped, close + 1)
+        if not matcher:
+            continue
+        end = matching(stripped, matcher.end() - 1)
+        actual, expected = source[open_ + 1:close].strip(), source[matcher.end():end].strip()
+        line = source.count('\n', 0, match.start()) + 1
+        if all((RENDERED.search(stripped[open_ + 1:close].rstrip()), TEXT_LITERAL.match(expected))):
+            found.append((path, line, 'rendered-text-literal'))
+        elif all((ANY_LITERAL.match(actual), ANY_LITERAL.match(expected))):
+            found.append((path, line, 'tautology'))
+    return found
+
+
 def file_findings(path, root):
     """Every finding in one spec: a symlink (never followed), unreadable bytes, its calls, its name."""
     if os.path.islink(path):
@@ -132,8 +167,9 @@ def file_findings(path, root):
     except UnicodeDecodeError as error:
         return [(path, error.object[:error.start].count(b'\n') + 1, 'unreadable')]
     rel = os.path.relpath(path, root).replace(os.sep, '/')
-    return contract(path, source, blanked(source)) + [(path, 1, 'wrong-file-name')] * (
-        not rel.startswith('src/') or rel.endswith('.test.ts'))
+    stripped = blanked(source)
+    return contract(path, source, stripped) + substance(path, source, stripped) + [(path, 1, 'wrong-file-name')] * (
+        any((not rel.startswith('src/'), rel.endswith('.test.ts'))))
 
 
 def check(root):

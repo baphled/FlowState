@@ -309,8 +309,9 @@ web-test-contract-selftest: ## Prove that web-test-contract rejects each fixture
 	test "$$(printf '%s\n' "$$out" | grep -c '^FAIL ')" -eq 1 && printf '%s\n' "$$out" | grep -qx "FAIL $$scratch/src/views/$$1.spec.ts:[0-9]* $$2" || { echo "web-test-contract-selftest: $$1.spec.ts must report exactly $$2, got:" >&2; printf '%s\n' "$$out" >&2; exit 1; }; }; \
 	accepts() { copy "$$1"; test "$$rc" -eq 0 || { echo "web-test-contract-selftest: $$1 exited $$rc, expected 0:" >&2; printf '%s\n' "$$out" >&2; exit 1; }; }; \
 	rejects focused it-only; rejects skipped it-skip; rejects empty empty-test; rejects multi-expectation multi-expectation; rejects unstructured no-given-context; \
+	rejects rendered-text-literal rendered-text-literal; rejects tautology tautology; \
 	accepts web/src/views/HomeView.spec.ts; \
-	echo "web-test-contract-selftest: focused, skipped, empty, multi-expectation and unstructured are each rejected with exactly their finding and HomeView.spec.ts passes"
+	echo "web-test-contract-selftest: focused, skipped, empty, multi-expectation, unstructured, rendered-text-literal and tautology are each rejected with exactly their finding and HomeView.spec.ts passes"
 
 # web-size is the console's budget gate on the built tree, so run make web-build first: it fails
 # when web/dist/index.html is absent instead of measuring a stale bundle. Two halves, each failing
