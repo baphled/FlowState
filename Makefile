@@ -199,7 +199,10 @@ check-documentation: ## Check committed documentation (BASE_SHA=PR base)
 # eslint.config.js adds the layer direction as no-restricted-imports pattern groups keyed on the
 # file's own directory under src/, which hold before those directories exist. The target then
 # runs Prettier --check over the console's own files, never the lockfile or the fixtures: an
-# unformatted file fails it like a lint error.
+# unformatted file fails it like a lint error. eslint.config.js ends with eslint-config-prettier,
+# which turns off the ESLint formatting rules Prettier owns, so ESLint judges behaviour and
+# Prettier alone judges layout. ESLint runs with --max-warnings 0: a warning fails the target like
+# an error, so no rule can be relaxed to "warn" to get a file through the gate.
 # The files under web/eslint-fixtures/ are intentionally violating and ignored by web-lint.
 # web-lint-selftest lints each with --no-ignore and passes only when the tool exits exactly 1 with
 # the expected finding, so an inert rule set (exit 0) and a crash or config error (exit 2) both
@@ -244,10 +247,10 @@ web-build: ## Build the web console; fail unless the router history base is the 
 web-typecheck: ## Typecheck the web console with vue-tsc under strict TypeScript
 	cd web && npm run typecheck
 
-web-lint: ## Lint the web console: ESLint recommended rules over .js, .ts and .vue, the layer direction, then Prettier --check
+web-lint: ## Lint the web console strictly: ESLint over .js, .ts and .vue, zero warnings allowed, then Prettier --check
 	@test -x web/node_modules/.bin/eslint || { echo "web-lint: web/node_modules/.bin/eslint is missing; run make web-install" >&2; exit 1; }
 	@test -x web/node_modules/.bin/prettier || { echo "web-lint: web/node_modules/.bin/prettier is missing; run make web-install" >&2; exit 1; }
-	cd web && ./node_modules/.bin/eslint .
+	cd web && ./node_modules/.bin/eslint . --max-warnings 0
 	cd web && ./node_modules/.bin/prettier --check src '*.ts' '*.js' index.html '*.json' '!package-lock.json'
 
 web-lint-selftest: ## Prove that web-lint rejects each violation: every fixture must exit exactly 1 with its expected finding (0 = inert, 2 = crash)
