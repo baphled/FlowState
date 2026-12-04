@@ -2,6 +2,13 @@
 
 All notable changes to the FlowState project will be documented in this file.
 
+## [1.23.0](https://github.com/baphled/FlowState/compare/v1.22.0...v1.23.0) (2026-12-04)
+
+### Features
+
+* **build:** drive the console e2e against the real binary with a fake provider ([#593](https://github.com/baphled/FlowState/issues/593)) ([ebfe01d](https://github.com/baphled/FlowState/commit/ebfe01dfe2721db59adf06a7d806d6c73a32b828))
+* **build:** generate the web console schema client from the http contract ([#594](https://github.com/baphled/FlowState/issues/594)) ([bbd8258](https://github.com/baphled/FlowState/commit/bbd8258cd2170f74c42a10cecb319de324f0eefc))
+
 ## [1.22.0](https://github.com/baphled/FlowState/compare/v1.21.0...v1.22.0) (2026-12-04)
 
 ### Features
