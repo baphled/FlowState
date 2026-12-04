@@ -4,7 +4,7 @@
 export FLOWSTATE_PR_MAX_LINES
 
 .PHONY: all build run test test-e2e fmt lint check clean help ai-commit check-ai-attribution list-ai-commits install-tools check-pr-size check-size-live install-hooks check-python-contract
-.PHONY: web-install web-build web-typecheck web-lint web-lint-selftest web-test web-test-contract web-test-contract-selftest web-size web-embed web-embed-check
+.PHONY: web-install web-build web-typecheck web-lint web-lint-selftest web-test web-test-contract web-test-contract-selftest web-size web-embed web-embed-check web-e2e
 .PHONY: check-admission-commits check-admission merge-pr preflight preflight-guard
 .PHONY: reconcile check-reconciliation session-gate
 .PHONY: package-admission-runner install-admission-runner admission-runner-start admission-runner-stop admission-runner-status
@@ -441,3 +441,15 @@ help: ## Show this help
 	@echo "Usage: make [target]"
 	@echo ""
 	@grep -hE '^[a-zA-Z_-]+:.*?## .*$$' Makefile | sort | awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-15s\033[0m %s\n", $$1, $$2}'
+
+# web-e2e drives the REAL built binary (`flowstate serve`, built into ./build by the existing build
+# target) from Playwright against a loopback fake provider that the binary reaches only through
+# ZAI_BASE_URL (web/e2e/fixture). The guard runs first and fails on any .only, .skip, .fixme or .todo
+# on test or describe in an e2e spec: Playwright's forbidOnly covers .only alone and never fails a
+# skipped, fixme or empty test. Browsers install with: cd web && npx playwright install --with-deps chromium
+web-e2e: ## Run the Playwright e2e suite against the built binary and the fake provider (guard first)
+	@bad=$$(grep -rnE '\b(test|describe)(\.[A-Za-z]+)*\.(only|skip|fixme|todo)\b' --include='*.spec.ts' web/e2e); \
+	test -z "$$bad" || { echo "web-e2e: focused or skipped e2e tests are forbidden:" >&2; printf '%s\n' "$$bad" >&2; exit 1; }
+	@test -x web/node_modules/.bin/playwright || { echo "web-e2e: web/node_modules/.bin/playwright is missing; run make web-install" >&2; exit 1; }
+	$(MAKE) build
+	cd web && FLOWSTATE_E2E_BIN="$(CURDIR)/$(BUILD_DIR)/$(BINARY_NAME)" ./node_modules/.bin/playwright test

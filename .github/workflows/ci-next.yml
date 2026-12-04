@@ -402,6 +402,12 @@ jobs:
       - name: Enforce the web console budgets on the built bundle
         run: make web-size
 
+      - name: Install Playwright Chromium
+        run: cd web && npx playwright install --with-deps chromium
+
+      - name: Drive the built binary through the e2e fixture
+        run: make web-e2e
+
   build:
     name: Build
     runs-on: ubuntu-latest
