@@ -2,6 +2,16 @@
 
 All notable changes to the FlowState project will be documented in this file.
 
+## [1.22.0](https://github.com/baphled/FlowState/compare/v1.21.0...v1.22.0) (2026-12-04)
+
+### Features
+
+* **build:** budget the web console bundle and measure its vitals ([#592](https://github.com/baphled/FlowState/issues/592)) ([e888cbb](https://github.com/baphled/FlowState/commit/e888cbb744825515c268960969fa2360be480803))
+
+### Bug Fixes
+
+* **app:** free the failover test fake's parked goroutines ([#591](https://github.com/baphled/FlowState/issues/591)) ([ad0621e](https://github.com/baphled/FlowState/commit/ad0621e8bd3065140f137ef7425ea02306022ce9))
+
 ## [1.21.0](https://github.com/baphled/FlowState/compare/v1.20.0...v1.21.0) (2026-12-03)
 
 ### Features
