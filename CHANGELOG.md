@@ -2,6 +2,15 @@
 
 All notable changes to the FlowState project will be documented in this file.
 
+## [1.24.0](https://github.com/baphled/FlowState/compare/v1.23.0...v1.24.0) (2026-12-04)
+
+### Features
+
+* **build:** enforce a per-file vitest coverage floor on the web console ([#596](https://github.com/baphled/FlowState/issues/596)) ([a6e5196](https://github.com/baphled/FlowState/commit/a6e51966643accbdc3a35b00da2a1fcf976d40ce))
+* **build:** parse the console event stream into typed frames ([#595](https://github.com/baphled/FlowState/issues/595)) ([940d2f9](https://github.com/baphled/FlowState/commit/940d2f94afa4b6eb8fa245c2eff85f2770eabad7))
+* **lint:** require jsdoc docstrings on the web console's exports ([#598](https://github.com/baphled/FlowState/issues/598)) ([2c783a8](https://github.com/baphled/FlowState/commit/2c783a857f84646f074e25127f60c2451e043f82))
+* **tests:** reject cheating assertions in the web test contract ([#597](https://github.com/baphled/FlowState/issues/597)) ([b60286a](https://github.com/baphled/FlowState/commit/b60286a847f52d9d1683e712eac26b400f202051))
+
 ## [1.23.0](https://github.com/baphled/FlowState/compare/v1.22.0...v1.23.0) (2026-12-04)
 
 ### Features
