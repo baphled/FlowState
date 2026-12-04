@@ -15,8 +15,11 @@ Split vertically along contracts; every intermediate PR must remain tested and u
   is a ceiling for genuinely wide packets, not a target.
 - Changed paths are capped by `FLOWSTATE_PR_MAX_FILES` in the same trusted
   `.env.ci` (currently 10), selected by the same commit type: `FEAT` carries
-  15 so a complete surface is not split below reviewable granularity. Every
-  other kind uses the default; completeness never excuses unrelated files.
+  15 so a complete surface is not split below reviewable granularity, and
+  `DOCS` carries 999999 (the largest value the checker accepts), so a
+  documentation set is bounded by its line and byte caps rather than its path
+  count. Every other kind uses the default; completeness never excuses
+  unrelated files.
 - Tests, documentation, dependency files, generated files and deletions all count.
 - Moves count as deletion plus addition; changed text/binary bytes share a 128 KiB cap.
 - A changed blob larger than 1 MiB fails closed. No label, title, environment flag,
