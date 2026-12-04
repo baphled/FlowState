@@ -58,6 +58,10 @@ class WebTestContract(unittest.TestCase):
     def test_compliant_spec_passes(self):
         self.assertEqual(self.scan({SPEC: COMPLIANT}), (0, ''))
 
+    def test_playwright_e2e_spec_is_not_reported(self):
+        flow = "test('a flow', async () => {\n  expect(1).toBe(1);\n  expect(2).toBe(2);\n});\n"
+        self.assertEqual(self.scan({'e2e/turn.spec.ts': flow}), (0, ''))
+
     def test_it_only(self):
         self.assert_rejected(COMPLIANT.replace("it('renders", "it.only('renders"), 'it-only')
 
