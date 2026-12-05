@@ -12,7 +12,9 @@
  * content is wrapped in a `RouterLink` to its session page (`/sessions/<id>`), the anchor INSIDE
  * the row: the row keeps `role="listitem"` and `data-session-id`, so the list structure is
  * unchanged while each row is reachable by keyboard and pointer (W4a.9). The list container
- * takes `tabindex="-1"` so focus can land on it. The "Load more" button is present only while
+ * takes `tabindex="-1"` so focus can land on it. The page header carries a "New session" link to
+ * the create page (`/sessions/new`, W4c), outside StateView, so a session can be created from any
+ * list state. The "Load more" button is present only while
  * `hasMore`; its `loading` comes from a LOCAL flag set around the awaited `loadMore`, because the
  * store status stays `ready` during paging, and the loading button then swallows a second
  * activation. When the page that lands is the last one the button is removed: focus that was on
@@ -68,7 +70,10 @@ async function loadMore(): Promise<void> {
 
 <template>
   <main>
-    <h1>Sessions</h1>
+    <header>
+      <h1>Sessions</h1>
+      <RouterLink to="/sessions/new">New session</RouterLink>
+    </header>
     <StateView :status="store.status" :message="store.error?.message">
       <template #retry>
         <BaseButton @click="retry">Retry</BaseButton>
