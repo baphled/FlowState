@@ -1,10 +1,20 @@
 import { createRouter, createWebHistory } from 'vue-router';
 import type { RouteRecordRaw } from 'vue-router';
+import SessionsList from '../features/sessions/SessionsList.vue';
+import SessionPage from '../features/sessions/SessionPage.vue';
 import HomeView from '../views/HomeView.vue';
 
-const routes: RouteRecordRaw[] = [
-  // The catch-all: until features add their own routes, every path renders the
-  // placeholder view, which reads no URL parameter.
+/**
+ * The console's route table. Each feature's pages come BEFORE the catch-all, so their paths
+ * resolve to them and not to it: `/sessions` is the list page and `/sessions/:id` the session
+ * page, whose `{id}` the page reads from the route. The catch-all stays for every path without a
+ * route of its own.
+ */
+export const routes: RouteRecordRaw[] = [
+  { path: '/sessions', name: 'sessions', component: SessionsList },
+  { path: '/sessions/:id', name: 'session', component: SessionPage },
+  // The catch-all: every path without a route of its own renders the placeholder view,
+  // which reads no URL parameter.
   { path: '/:pathMatch(.*)*', component: HomeView },
 ];
 

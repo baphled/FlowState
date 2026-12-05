@@ -1,0 +1,26 @@
+/*
+ * FlowState console design tokens: named :root custom properties, the only place a colour,
+ * spacing, radius or focus-ring value is chosen.
+ *
+ * PROVISIONAL VALUES. jsdom cannot compute colour contrast, so these await W6a's real-browser
+ * WCAG-AA contrast check and may change there. They are defined, not yet imported: a component
+ * that needs one before tokens.css is loaded names its own fallback.
+ */
+:root {
+  /* Colour roles. */
+  --fs-color-fg: #1f2328;
+  --fs-color-bg: #ffffff;
+  --fs-color-accent: #0969da;
+  --fs-color-danger: #d1242f;
+  --fs-color-muted: #59636e;
+
+  /* Spacing scale, 4px base. */
+  --fs-space-1: 0.25rem; /* 4px */
+  --fs-space-2: 0.5rem; /* 8px */
+  --fs-space-3: 1rem; /* 16px */
+  --fs-space-4: 2rem; /* 32px */
+
+  /* Shape. */
+  --fs-radius: 0.375rem; /* 6px */
+  --fs-focus-ring: 2px solid var(--fs-color-accent);
+}

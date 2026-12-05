@@ -1,0 +1,60 @@
+<script setup lang="ts">
+/**
+ * SessionPage (W4a.8): the session detail page, the delivered pieces composed for the route's
+ * `{id}`: the fields (W4a.4's `SessionDetail`), the live timeline (W4a.5) and the action controls
+ * (W4a.7) beneath. The id is read from the route (`useRoute`): untrusted input, which each child's
+ * store percent-encodes and refuses when empty, blank or dot-only. An optional bearer `token` is
+ * handed to the timeline and the actions; nothing is sent while it is unset.
+ *
+ * The page does NOT load the detail. `SessionDetail` owns the W4a.3 store's load (mount, prop
+ * change and clear), so there is exactly one load per id; the page only READS the same singleton
+ * store for the `status` it binds to the controls' `sessionStatus`, so a terminal session's close
+ * is disabled, and reloads it when the controls report a `closed`: one `loadDetail` for the same
+ * id and token, after which the fields and the status refresh and close disables. `diagnosed` has
+ * no listener here: the doctor changes nothing the page holds, and the controls show their own
+ * outcome. The router mounts one route at a time, so the children's clear-on-unmount is safe.
+ *
+ * The page root is a plain element, not a `main`: `SessionDetail` carries the page's landmark and
+ * heading, and the timeline and the controls keep the same landmark context they were audited in.
+ */
+import { computed } from 'vue';
+import { useRoute } from 'vue-router';
+import { useSessionDetailStore } from '../../stores/session/detail';
+import SessionActions from './SessionActions.vue';
+import SessionDetail from './SessionDetail.vue';
+import SessionTimeline from './SessionTimeline.vue';
+
+/** The props of SessionPage. */
+interface Props {
+  /** The bearer token handed to the timeline and the actions and sent on the reload after a close; nothing is sent while it is unset. */
+  token?: string;
+}
+
+const props = defineProps<Props>();
+const route = useRoute();
+const detail = useSessionDetailStore();
+
+/** The route's session id, `{id}` of `/sessions/:id`, as one string whatever the matcher held: empty when the route names none, which every store refuses before any request. */
+const id = computed(() => String(route.params.id ?? ''));
+
+/** The detail store's current status for the controls' close rule: empty until the detail is held, so close stays enabled. */
+const sessionStatus = computed(() => detail.detail?.status ?? '');
+
+/** Reloads the route's session once the controls closed it, so the status refreshes and close disables. */
+function reload(): void {
+  void detail.loadDetail(id.value, { token: props.token });
+}
+</script>
+
+<template>
+  <div>
+    <SessionDetail :session-id="id" />
+    <SessionTimeline :session-id="id" :token="token" />
+    <SessionActions
+      :session-id="id"
+      :session-status="sessionStatus"
+      :token="token"
+      @closed="reload"
+    />
+  </div>
+</template>

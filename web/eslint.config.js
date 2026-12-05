@@ -1,4 +1,5 @@
 import js from '@eslint/js';
+import eslintConfigPrettier from 'eslint-config-prettier';
 import pluginJsdoc from 'eslint-plugin-jsdoc';
 import pluginVue from 'eslint-plugin-vue';
 import tseslint from 'typescript-eslint';
@@ -99,4 +100,15 @@ export default [
       ],
     },
   },
+  // Last, and only after every rule set above, so that it wins: eslint-config-prettier turns off
+  // the ESLint and eslint-plugin-vue FORMATTING rules whose territory belongs to Prettier (make
+  // web-lint runs prettier --check right after this), so the two tools never disagree about layout
+  // and a file Prettier accepts is not reported for its line breaks or attribute placement. The
+  // semantic rules above and in the recommended sets (no-explicit-any, the layer
+  // no-restricted-imports, vue/multi-word-component-names, jsdoc/require-jsdoc) are untouched, and
+  // make web-lint-selftest proves each still fires. The one non-layout rule it also switches off
+  // is no-unexpected-multiline, which Prettier's own output can trip: its real hazard, a statement
+  // missing its semicolon before `[`, `(` or a template literal, cannot pass prettier --check,
+  // which writes those semicolons.
+  eslintConfigPrettier,
 ];
