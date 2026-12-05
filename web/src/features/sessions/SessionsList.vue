@@ -8,7 +8,10 @@
  *
  * The rows are the store's frozen `rows` in STORE ORDER (oldest first: the route pages forward
  * ascending and `loadMore` appends below), keyed by id and only ever read, each showing its id,
- * status, provider, model and `created_at_utc` as-is (formatting is deferred). The list container
+ * status, provider, model and `created_at_utc` as-is (formatting is deferred). Each row's
+ * content is wrapped in a `RouterLink` to its session page (`/sessions/<id>`), the anchor INSIDE
+ * the row: the row keeps `role="listitem"` and `data-session-id`, so the list structure is
+ * unchanged while each row is reachable by keyboard and pointer (W4a.9). The list container
  * takes `tabindex="-1"` so focus can land on it. The "Load more" button is present only while
  * `hasMore`; its `loading` comes from a LOCAL flag set around the awaited `loadMore`, because the
  * store status stays `ready` during paging, and the loading button then swallows a second
@@ -18,6 +21,7 @@
  * `alert` beneath the list while the rows stay listed.
  */
 import { nextTick, onMounted, ref, useTemplateRef } from 'vue';
+import { RouterLink } from 'vue-router';
 import BaseButton from '../../components/BaseButton.vue';
 import StateView from '../../components/StateView.vue';
 import { useSessionsStore } from '../../stores/session/sessions';
@@ -76,11 +80,13 @@ async function loadMore(): Promise<void> {
           role="listitem"
           :data-session-id="row.id"
         >
-          <span data-field="id">{{ row.id }}</span>
-          <span data-field="status">{{ row.status }}</span>
-          <span data-field="provider">{{ row.provider }}</span>
-          <span data-field="model_id">{{ row.model_id }}</span>
-          <span data-field="created_at_utc">{{ row.created_at_utc }}</span>
+          <RouterLink :to="`/sessions/${row.id}`">
+            <span data-field="id">{{ row.id }}</span>
+            <span data-field="status">{{ row.status }}</span>
+            <span data-field="provider">{{ row.provider }}</span>
+            <span data-field="model_id">{{ row.model_id }}</span>
+            <span data-field="created_at_utc">{{ row.created_at_utc }}</span>
+          </RouterLink>
         </div>
       </div>
       <BaseButton
