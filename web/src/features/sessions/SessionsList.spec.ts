@@ -1,4 +1,9 @@
-import { flushPromises, mount, type VueWrapper } from '@vue/test-utils';
+import {
+  flushPromises,
+  mount,
+  type DOMWrapper,
+  type VueWrapper,
+} from '@vue/test-utils';
 import {
   afterEach,
   beforeEach,
@@ -9,13 +14,16 @@ import {
   type Mock,
 } from 'vitest';
 import { nextTick, reactive } from 'vue';
+import { createMemoryHistory, createRouter, type Router } from 'vue-router';
 import type { Session } from '../../contract/http';
+import { routes } from '../../router';
 import {
   SessionsHttpError,
   type SessionsError,
   type SessionsStatus,
 } from '../../stores/session/sessions';
 import { axeViolations } from '../../testing/axe';
+import SessionPage from './SessionPage.vue';
 import SessionsList from './SessionsList.vue';
 
 // The W4a.2 oracle: one Given per clause and one expectation per spec, each a store call, a row
@@ -24,6 +32,11 @@ import SessionsList from './SessionsList.vue';
 // replaced (vi.mock; @pinia/testing is not a dependency) by a REACTIVE fixture exposing the W4a.1
 // surface the page reads, so a change made through the proxy re-renders the page as a store
 // change would, and the two loaders are spies the page's calls are counted on.
+//
+// W4a.9: every mount installs a router, since a row's `RouterLink` needs one. It is a memory
+// history under BASE, deliberately not the Vite base, over the console's REAL route table, so each
+// row link resolves to the console's own session record; an expected `href` is computed from that
+// router's base and a navigation is read from its current route, never from a console constant.
 
 /** The store surface the fixture provides, as the page consumes it: the W4a.1 refs as plain fields and the two loaders as spies. */
 interface Surface {
@@ -73,6 +86,13 @@ const NEXT = ['s-4', 's-1'];
 const SERVER_TEXT = 'the session store is unavailable';
 /** The server's own text in a failed later page: the page shows it beneath the rows. */
 const PAGE_TEXT = 'the next page could not be read';
+/**
+ * The history base the spec's router is created with: not the Vite base, so a row `href` matches
+ * only by following the router the page is mounted with.
+ */
+const BASE = '/spec/';
+/** The list's own route, where the spec's router stands when the page mounts. */
+const LIST_PATH = '/sessions';
 
 /** The data-region names present in the document, in DOM order. */
 const regions = (): string[] =>
@@ -101,13 +121,41 @@ const follows = (before: Element, after: Element): boolean =>
   (before.compareDocumentPosition(after) & Node.DOCUMENT_POSITION_FOLLOWING) !==
   0;
 
+/** The anchor of the row listing `id`: the link inside its listitem. */
+const linkOf = (view: VueWrapper, id: string): DOMWrapper<Element> =>
+  view.find(`[role="listitem"][data-session-id="${id}"] a`);
+
+/** The first row anchor of the page, as the element focus is set on. */
+const firstLink = (view: VueWrapper): HTMLAnchorElement =>
+  view.find('[role="listitem"] a').element as HTMLAnchorElement;
+
+/**
+ * The `href` the router gives the session page of `id`: the base of the history it was created
+ * with, then the path. The page never sees that base, so an anchor carries it only by resolving
+ * through the router.
+ */
+const hrefOf = (router: Router, id: string): string =>
+  `${router.options.history.base}/sessions/${id}`;
+
+/** True when `row` holds exactly one child, a real HTML anchor: its content wrapped in the link. */
+const wrapped = (row: Element): boolean =>
+  row.children.length === 1 &&
+  row.firstElementChild instanceof HTMLAnchorElement;
+
 describe('SessionsList', () => {
   let store: Surface;
+  let router: Router;
   let wrapper: VueWrapper | undefined;
 
-  /** Mounts the page on document.body (axe rejects a detached subtree). */
+  /**
+   * Mounts the page on document.body (axe rejects a detached subtree) with the spec's router
+   * installed, so the row links resolve.
+   */
   function attach(): VueWrapper {
-    wrapper = mount(SessionsList, { attachTo: document.body });
+    wrapper = mount(SessionsList, {
+      attachTo: document.body,
+      global: { plugins: [router] },
+    });
     return wrapper;
   }
 
@@ -138,7 +186,7 @@ describe('SessionsList', () => {
     });
   }
 
-  beforeEach(() => {
+  beforeEach(async () => {
     store = reactive({
       rows: [],
       status: 'loading',
@@ -149,6 +197,11 @@ describe('SessionsList', () => {
       loadMore: vi.fn(() => Promise.resolve()),
     });
     mocked.store = store;
+    // A fresh router per spec, in a memory history under BASE and standing on the list route, so
+    // every row link resolves and navigates against the console's own route table.
+    router = createRouter({ history: createMemoryHistory(BASE), routes });
+    await router.push(LIST_PATH);
+    await router.isReady();
   });
 
   afterEach(() => {
@@ -300,6 +353,89 @@ describe('SessionsList', () => {
     });
   });
 
+  // W4a.9: the row links, under the same ready rows.
+  describe('Given status ready with three rows linked to their session pages', () => {
+    /** The listed row the activation specs follow: the middle one, so a link every row copied from the first fails. */
+    const PICKED = 1;
+
+    /** Activates the anchor of the `PICKED` row, lets its navigation land, and answers the row's id. */
+    async function follow(view: VueWrapper): Promise<string> {
+      const id = store.rows[PICKED]?.id;
+      if (id === undefined) throw new Error('SessionsList.spec: no picked row');
+      await linkOf(view, id).trigger('click');
+      await flushPromises();
+      return id;
+    }
+
+    beforeEach(() => {
+      ready(false);
+    });
+
+    it('wraps the content of every row in exactly one real anchor', () => {
+      const view = attach();
+      expect(
+        view.findAll('[role="listitem"]').filter((row) => wrapped(row.element)),
+      ).toHaveLength(store.rows.length);
+    });
+
+    it('gives each row anchor the href of its session page under the router base', () => {
+      const view = attach();
+      expect(IDS.map((id) => linkOf(view, id).attributes('href'))).toEqual(
+        IDS.map((id) => hrefOf(router, id)),
+      );
+    });
+
+    it('keeps the row around its anchor as the listitem carrying data-session-id', () => {
+      const view = attach();
+      expect(
+        view.findAll('[role="listitem"][data-session-id] > a'),
+      ).toHaveLength(store.rows.length);
+    });
+
+    it('keeps every row inside the single role=list', () => {
+      const view = attach();
+      expect(view.findAll('[role="list"] > [role="listitem"]')).toHaveLength(
+        store.rows.length,
+      );
+    });
+
+    it('lets keyboard focus land on a row anchor', () => {
+      const view = attach();
+      const anchor = firstLink(view);
+      anchor.focus();
+      expect(document.activeElement).toBe(anchor);
+    });
+
+    it('resolves the activated row to the session page record', async () => {
+      const view = attach();
+      await follow(view);
+      expect(
+        router.currentRoute.value.matched.map(
+          (record) => record.components?.default,
+        ),
+      ).toEqual([SessionPage]);
+    });
+
+    it('carries the activated row id as the session route param', async () => {
+      const view = attach();
+      const id = await follow(view);
+      expect(router.currentRoute.value.params).toEqual({ id });
+    });
+
+    it('moves the router location to the activated row session path', async () => {
+      const view = attach();
+      const id = await follow(view);
+      expect(router.currentRoute.value.fullPath).toBe(`/sessions/${id}`);
+    });
+
+    it('yields no axe violation over the list', async () => {
+      const view = attach();
+      expect(await axeViolations(view.find('[role="list"]').element)).toEqual(
+        [],
+      );
+    });
+  });
+
   describe('Given hasMore', () => {
     beforeEach(() => {
       ready(true);
@@ -404,6 +540,22 @@ describe('SessionsList', () => {
       activate(view.find('button').element);
       await flushPromises();
       expect(document.activeElement).toBe(outside);
+    });
+  });
+
+  describe('Given focus on a row anchor when the last page lands', () => {
+    beforeEach(() => {
+      ready(true);
+      exhausted();
+    });
+
+    it('leaves document.activeElement on that anchor', async () => {
+      const view = attach();
+      const anchor = firstLink(view);
+      anchor.focus();
+      activate(view.find('button').element);
+      await flushPromises();
+      expect(document.activeElement).toBe(anchor);
     });
   });
 
