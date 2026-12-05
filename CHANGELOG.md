@@ -2,6 +2,27 @@
 
 All notable changes to the FlowState project will be documented in this file.
 
+## [1.25.0](https://github.com/baphled/FlowState/compare/v1.24.0...v1.25.0) (2026-12-05)
+
+### Features
+
+* **build:** add design tokens and the base button primitive ([#603](https://github.com/baphled/FlowState/issues/603)) ([1f6cf18](https://github.com/baphled/FlowState/commit/1f6cf18cd0eae53303edf4cdbccd304e76847906))
+* **build:** add the session detail store ([#608](https://github.com/baphled/FlowState/issues/608)) ([37dea3e](https://github.com/baphled/FlowState/commit/37dea3e064e96f93352e4c2f09bea9cc1ae5de45))
+* **build:** add the session doctor and close actions store ([#612](https://github.com/baphled/FlowState/issues/612)) ([b9e2573](https://github.com/baphled/FlowState/commit/b9e257314d0d26dc8256db239cc8e83ad582ed47))
+* **build:** add the session doctor and close controls ([#614](https://github.com/baphled/FlowState/issues/614)) ([03fe61c](https://github.com/baphled/FlowState/commit/03fe61cc0b9c41420f550a1789eb732f6477f272))
+* **build:** add the sessions list store with paging ([#605](https://github.com/baphled/FlowState/issues/605)) ([d145e9f](https://github.com/baphled/FlowState/commit/d145e9f2c8ecc9daf302c2f4f6ccebf76327c404))
+* **build:** add the state view async-state container ([#604](https://github.com/baphled/FlowState/issues/604)) ([aa51c9c](https://github.com/baphled/FlowState/commit/aa51c9c157df64e23e091426e71a5f2007630357))
+* **build:** compose the session page and route the console ([#615](https://github.com/baphled/FlowState/issues/615)) ([6cd63b2](https://github.com/baphled/FlowState/commit/6cd63b25228926f6d80a4e63391c38f435c5af1a))
+* **build:** link the session list rows to their detail pages ([#616](https://github.com/baphled/FlowState/issues/616)) ([dd69cf4](https://github.com/baphled/FlowState/commit/dd69cf49ddec09805d429158d5668381d7dc85ed))
+* **build:** make the web lint gate strict with prettier as formatter ([#607](https://github.com/baphled/FlowState/issues/607)) ([f49d10a](https://github.com/baphled/FlowState/commit/f49d10a912a52ac742a69afa0ae7f8324a89f4be))
+* **build:** qualify the virtual timeline at the javascript level ([#601](https://github.com/baphled/FlowState/issues/601)) ([495063a](https://github.com/baphled/FlowState/commit/495063a8e54c2e5e64115f11cecd88b4d3573efc))
+* **build:** render the event ring through a virtual timeline ([#600](https://github.com/baphled/FlowState/issues/600)) ([1a4e183](https://github.com/baphled/FlowState/commit/1a4e1835afcbd639fd91d8bfc5c550555ff225d4))
+* **build:** render the session detail view ([#609](https://github.com/baphled/FlowState/issues/609)) ([23749b3](https://github.com/baphled/FlowState/commit/23749b353d459178080a098c6bcd5b85b3173d61))
+* **build:** render the sessions list page ([#606](https://github.com/baphled/FlowState/issues/606)) ([b2789e5](https://github.com/baphled/FlowState/commit/b2789e5c0553e65ba5bd468a3f6de7f1b7e06629))
+* **build:** stream a session's events into a live timeline ([#611](https://github.com/baphled/FlowState/issues/611)) ([86c99ae](https://github.com/baphled/FlowState/commit/86c99ae2caaec7c6e633c02b53296510c08b8686))
+* **build:** stream session events into a bounded store with resume ([#599](https://github.com/baphled/FlowState/issues/599)) ([003dc07](https://github.com/baphled/FlowState/commit/003dc076398b4b92cd1f70fe595d3bdc1d5291c4))
+* **tests:** add an axe-core accessibility assertion for component tests ([#602](https://github.com/baphled/FlowState/issues/602)) ([28284cb](https://github.com/baphled/FlowState/commit/28284cb0bea9c41598a076cdc449f2d7695a193d))
+
 ## [1.24.0](https://github.com/baphled/FlowState/compare/v1.23.0...v1.24.0) (2026-12-04)
 
 ### Features
