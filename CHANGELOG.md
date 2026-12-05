@@ -2,6 +2,12 @@
 
 All notable changes to the FlowState project will be documented in this file.
 
+## [1.26.0](https://github.com/baphled/FlowState/compare/v1.25.0...v1.26.0) (2026-12-05)
+
+### Features
+
+* **build:** create a session from the console ([#617](https://github.com/baphled/FlowState/issues/617)) ([9aacf1c](https://github.com/baphled/FlowState/commit/9aacf1ce7783b98d94246c22d3d7a3626c2b9ade))
+
 ## [1.25.0](https://github.com/baphled/FlowState/compare/v1.24.0...v1.25.0) (2026-12-05)
 
 ### Features
