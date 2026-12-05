@@ -1,8 +1,9 @@
 import { afterEach, describe, expect, it } from 'vitest';
+import NewSessionView from '../features/sessions/NewSessionView.vue';
 import SessionsList from '../features/sessions/SessionsList.vue';
 import SessionPage from '../features/sessions/SessionPage.vue';
 import HomeView from '../views/HomeView.vue';
-import { router } from './index';
+import { router, routes } from './index';
 
 // The history-base proof W2a.3 deferred to W2b.3. The spec reads the real router under the
 // merged config, so import.meta.env.BASE_URL here is the Vite `base` of vite.config.ts. The
@@ -53,6 +54,27 @@ describe('router', () => {
 
     it('names the session route', () => {
       expect(router.resolve('/sessions/abc').name).toBe('session');
+    });
+  });
+
+  // W4c: the create route, a static path beside the param route it must outrank.
+  describe('Given the session create route', () => {
+    it('resolves /sessions/new to the NewSessionView record alone', () => {
+      expect(components('/sessions/new')).toEqual([NewSessionView]);
+    });
+
+    it('names the create route', () => {
+      expect(router.resolve('/sessions/new').name).toBe('session-new');
+    });
+
+    it('takes no param from the create path', () => {
+      expect(router.resolve('/sessions/new').params).toEqual({});
+    });
+
+    it('stands in the table before the session param route', () => {
+      const at = (path: string): number =>
+        routes.findIndex((record) => record.path === path);
+      expect(at('/sessions/new')).toBeLessThan(at('/sessions/:id'));
     });
   });
 
