@@ -1,8 +1,18 @@
 import { afterEach, describe, expect, it } from 'vitest';
+import SessionsList from '../features/sessions/SessionsList.vue';
+import SessionPage from '../features/sessions/SessionPage.vue';
+import HomeView from '../views/HomeView.vue';
 import { router } from './index';
 
 // The history-base proof W2a.3 deferred to W2b.3. The spec reads the real router under the
-// merged config, so import.meta.env.BASE_URL here is the Vite `base` of vite.config.ts.
+// merged config, so import.meta.env.BASE_URL here is the Vite `base` of vite.config.ts. The
+// route specs (W4a.8) read the same router's matcher through resolve: a path is judged by the
+// record it resolves to (its component, its name and its params), never by what a view renders.
+
+/** The default component of every record `path` resolves to, outermost first. */
+const components = (path: string): unknown[] =>
+  router.resolve(path).matched.map((record) => record.components?.default);
+
 describe('router', () => {
   describe('Given the router the shell installs', () => {
     afterEach(() => {
@@ -15,19 +25,45 @@ describe('router', () => {
       expect(router.options.history.base).toBe(viteBase);
     });
 
-    it('matches /sessions/abc to the catch-all route', () => {
+    it('writes a push of /sessions/abc under the base into the location', async () => {
       // resolve is the matcher a push goes through. It leaves no navigation behind, so the
       // location spec pushes for real in whichever order the shuffle runs it: vue-router drops
       // a repeated navigation to the route it is already on.
-      const matched = router.resolve('/sessions/abc').matched;
-      expect(matched.map((record) => record.path)).toEqual([
-        '/:pathMatch(.*)*',
-      ]);
-    });
-
-    it('writes a push of /sessions/abc under the base into the location', async () => {
       await router.push('/sessions/abc');
       expect(window.location.pathname).toBe('/ui/sessions/abc');
+    });
+  });
+
+  describe('Given the sessions routes', () => {
+    it('resolves /sessions to the SessionsList record alone', () => {
+      expect(components('/sessions')).toEqual([SessionsList]);
+    });
+
+    it('names the list route', () => {
+      expect(router.resolve('/sessions').name).toBe('sessions');
+    });
+
+    it('resolves /sessions/abc to the SessionPage record alone', () => {
+      expect(components('/sessions/abc')).toEqual([SessionPage]);
+    });
+
+    it('takes the session id from the path', () => {
+      expect(router.resolve('/sessions/abc').params).toEqual({ id: 'abc' });
+    });
+
+    it('names the session route', () => {
+      expect(router.resolve('/sessions/abc').name).toBe('session');
+    });
+  });
+
+  describe('Given a path with no route of its own', () => {
+    it('resolves /nope to the catch-all HomeView record alone', () => {
+      expect(components('/nope')).toEqual([HomeView]);
+    });
+
+    it('resolves a path under the sessions prefix with two segments to the catch-all', () => {
+      // The session record takes ONE segment: nothing beneath a session is a session.
+      expect(components('/sessions/abc/timeline')).toEqual([HomeView]);
     });
   });
 });
