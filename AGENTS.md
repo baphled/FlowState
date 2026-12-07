@@ -11,68 +11,35 @@ assume prompt inheritance. Missing sources, changed scope or failed checks stop
 writes to the affected packet. Follow current roles, one item per agent and shared
 budgets. The coordinator arranges genuinely separate review.
 
-## Source and documentation contracts
+## Route by task
 
-Read [code ownership](rules/ARCHITECTURE.md), [documentation standards](rules/DOCUMENTATION.md)
-and [Ginkgo testing](rules/BDD_WORKFLOW.md). Keep domain/port/adaptor boundaries,
-explicit composition and cohesive packages. Named types belong in owning-package
-`types.go` or `*_types.go`; implementation and mutable variables stay elsewhere.
-No catch-all types/common/util packages or inline rule waivers.
+| Task | Governing files | Skill under `.agents/skills/` |
+| --- | --- | --- |
+| Go code, package boundaries, types | [`rules/ARCHITECTURE.md`](rules/ARCHITECTURE.md), [`rules/CODE_STYLE.md`](rules/CODE_STYLE.md) | [`go-development`](.agents/skills/go-development/SKILL.md) |
+| Go tests | [`rules/BDD_WORKFLOW.md`](rules/BDD_WORKFLOW.md) | [`ginkgo-testing`](.agents/skills/ginkgo-testing/SKILL.md) |
+| Python scripts | [`rules/PYTHON_SOURCE_CONTRACT.md`](rules/PYTHON_SOURCE_CONTRACT.md) | [`python-scripts`](.agents/skills/python-scripts/SKILL.md) |
+| Shell and Make | the [`Makefile`](Makefile) | [`shell-and-make`](.agents/skills/shell-and-make/SKILL.md) |
+| Workflows and CI | [`rules/CI_QUALITY.md`](rules/CI_QUALITY.md) | [`github-actions-ci`](.agents/skills/github-actions-ci/SKILL.md) |
+| Web console | [`rules/ARCHITECTURE.md`](rules/ARCHITECTURE.md) (the `internal/webui` row) | [`vue-typescript-web`](.agents/skills/vue-typescript-web/SKILL.md) |
+| Documentation | [`rules/DOCUMENTATION.md`](rules/DOCUMENTATION.md) | [`code-quality`](.agents/skills/code-quality/SKILL.md) |
+| Branches and commits | [`rules/branch-naming.md`](rules/branch-naming.md) | [`shell-and-make`](.agents/skills/shell-and-make/SKILL.md) |
+| PR size and scope | [`rules/PR_SCOPE.md`](rules/PR_SCOPE.md), [`docs/development/PR-BUDGETS.md`](docs/development/PR-BUDGETS.md) | [`code-quality`](.agents/skills/code-quality/SKILL.md) |
+| Shipping a change | [`docs/development/DELIVERY-PROCESS.md`](docs/development/DELIVERY-PROCESS.md), [`rules/CI_QUALITY.md#local-admission-preflight`](rules/CI_QUALITY.md#local-admission-preflight), [`rules/STATUS_ISSUER.md#packaged-development-runner`](rules/STATUS_ISSUER.md#packaged-development-runner) | [`shell-and-make`](.agents/skills/shell-and-make/SKILL.md) |
+| Reviewing | [`docs/development/REVIEW-DISPATCH.md`](docs/development/REVIEW-DISPATCH.md), [`docs/development/REVIEW-HANDOFF.md`](docs/development/REVIEW-HANDOFF.md), [`rules/REVIEW_SIGNATURE.md`](rules/REVIEW_SIGNATURE.md) | [`code-review`](.agents/skills/code-review/SKILL.md) |
+| Merge admission | [`rules/MERGE_ADMISSION.md`](rules/MERGE_ADMISSION.md) | [`code-review`](.agents/skills/code-review/SKILL.md) |
+| Security | [`rules/CI_QUALITY.md`](rules/CI_QUALITY.md) | [`secure-development`](.agents/skills/secure-development/SKILL.md) |
+| Planning | the start-here list | [`planning-and-design`](.agents/skills/planning-and-design/SKILL.md) |
 
-Document public APIs, invariants, ownership, errors and concurrency/cancellation
-where relevant. Update affected guides with the code. Check local links and
-examples against the candidate. A linter cannot establish semantic quality.
+## Always-rules
 
-Use Ginkgo v2/Gomega with one behavioural expectation per spec, explicit setup
-checks, isolated fixtures, cleanup and parallel randomized race tests. Preserve
-failure coverage during refactoring. No Cucumber/Godog/Gherkin or new plain TestX
-behavioural functions. Read the current Dropbox test rule before test work.
-
-## Delivery and evidence
-
-Read [CI and merge admission](rules/CI_QUALITY.md) before changing CI.
-Every mandatory Build prerequisite must succeed. Separate exact-head review,
-observed agent identity and merge authorisation remain required.
-
-Fetch actual `origin/next`; work in a registered feature worktree inside the
-verified bare root. Do not commit directly to `main`/`next` or transplant prototype
-runtime. An unmerged prerequisite needs an explicit scoped disposition in Dropbox.
-Keep PRs small and run the actual commands/hooks; never bypass protection. Work on one PR at a time, and
-read [the delivery process](docs/development/DELIVERY-PROCESS.md) for the review bar and the practices that keep
-delivery fast.
-Read [the PR review budget](rules/PR_SCOPE.md): one outcome, with the changed-line
-limit set by `FLOWSTATE_PR_MAX_LINES` in the protected target branch's `.env.ci`
-(currently 600), and at most 10 paths including tests/docs. Estimate before delegation; checkpoint
-and split before exceeding it. Refactoring is a separate prerequisite, not padding.
-
-```sh
-make check
-make check-size-live        # live working-tree budget check after each save, before ai-commit
-make check-pr-size BASE_SHA=<actual-pr-base-sha>
-make check-code-quality BASE_SHA=<actual-pr-base-sha>
-make check-documentation BASE_SHA=<actual-pr-base-sha>
-make install-hooks          # once per clone: repo-managed pre-commit/pre-push hooks
-make check-admission-commits BASE_SHA=<actual-pr-base-sha>
-make check-admission PR=<number> BASE_SHA=<actual-pr-base-sha> # after review and CI
-make session-start          # requires installed/configured admission runner; fails on startup errors
-```
-
-Read [admission preflight setup](rules/CI_QUALITY.md#local-admission-preflight).
-Before every push, validate actual parent-bound metadata and manifests, not only
-the admission unit tests. After a rebase/amend, refresh affected external records
-and obtain exact-head re-review. Before merge, attach the real `Agent-Review:`
-reference to the PR description and run the live read-only preflight. A local
-pass never substitutes for the trusted `flowstate/merge-admission` status.
-Install the [packaged admission runner](rules/STATUS_ISSUER.md#packaged-development-runner)
-before development. Never replace a missing publisher with a green source-test status.
-
-Keep packets, outputs, qualifications, AI attribution and review receipts only in
-Dropbox Metadata. Never guess a model/provider/harness or synthesize human review.
-Commit only the neutral Project-Metadata reference to a real external record.
-Native Git identity and GitHub checks/reviews remain native facts.
-
-Re-query exact-candidate checks and material review findings before any separately
-authorized merge. This contract grants no merge authority. After actual exact-head
-approval, clean only registered, safely pushed, clean worktrees; preserve hidden,
-ignored, untracked, unpushed work and unmerged branches. Installed harness identity,
-leases, budgets and live compliance are not proved by these offline source gates.
+- Work only in a registered feature worktree from fetched `origin/next`, never on
+  `main` or `next` (`/FlowState/Dev/AGENTS.md`).
+- One PR at a time ([`docs/development/DELIVERY-PROCESS.md`](docs/development/DELIVERY-PROCESS.md));
+  no hook skipped on a feature branch and no protection bypassed (`/FlowState/Dev/AGENTS.md`;
+  `/FlowState/Dev/governance/DELIVERY-PIPELINE.md` names the one release exemption).
+- Ginkgo v2 and Gomega only, no Cucumber, Godog or Gherkin
+  ([`rules/BDD_WORKFLOW.md`](rules/BDD_WORKFLOW.md)).
+- Packets, evidence, attribution and review receipts live only in Dropbox Metadata,
+  and a commit carries only the Project-Metadata reference (`/FlowState/Dev/AGENTS.md`).
+- This file grants no merge authority: separate exact-head review and the trusted
+  `flowstate/merge-admission` status are required ([`rules/CI_QUALITY.md`](rules/CI_QUALITY.md)).
