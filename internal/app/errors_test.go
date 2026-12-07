@@ -39,6 +39,14 @@ var _ = Describe("ErrorCode for the hook errors", func() {
 	})
 })
 
+// PLAN-RUN-001 R1a: the job refusals must not fall to ErrorCode's default arm, which the serve ports render as 500.
+var _ = DescribeTable("ErrorCode for the job refusals",
+	func(err error, code string) { Expect(ErrorCode(err)).To(Equal(code)) },
+	Entry("job_not_found", ErrJobNotFound, CodeJobNotFound),
+	Entry("command_conflict", ErrCommandConflict, CodeCommandConflict),
+	Entry("job_cap_reached", ErrJobCapReached, CodeJobCapReached),
+)
+
 // ADR-013 packet 5d pins the terminal code's contract by driving the mapping with the sentinel itself: nothing
 // produces ErrSkillRequired until packet 5c, the reminder turn.
 var _ = Describe("ErrorCode for the skill_required error (ADR-013 packet 5d)", func() {

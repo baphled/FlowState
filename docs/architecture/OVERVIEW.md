@@ -114,6 +114,14 @@ owner's delegation (as ADR-011 D11 did), and nothing produces them until ADR-012
 detached from cancellation): body fields override serve config, secret-looking
 keys are 400 `usage` (client input, unlike the config's `config_invalid`).
 
+The durable job routes of PLAN-RUN-001 are planned, not served: their `schemas/http.json` shapes carry
+`x-planned` until R1c dispatches them, and their three codes are in the table and in `app.ErrorCode` already.
+`job_not_found` is 404: the one job lookup is by path session ID and job ID inside that session's log, so a
+job of another session and an unknown job answer the same body. `command_conflict` is 409: the same
+`command_id` accepted with a different payload digest, answered with a fixed message carrying neither the
+payload nor the digest. `job_cap_reached` is 429: the serve-wide cap of concurrent jobs, a retryable refusal
+with a fixed message and no unlock remedy.
+
 ## Structured provider tools
 
 `internal/app` owns the M2 execution loop (`RunExecLoop`): a leased, fenced run replays
