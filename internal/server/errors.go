@@ -19,13 +19,17 @@ var ErrReservationUnsettled = errors.New("reservation_unsettled")
 // max_turns; config_invalid is a request the server's configuration refuses, such as a per-request
 // failover refusal (ADR-014 D9), and answers 400; internal is
 // explicit so the writeError guard resolves without a silent
-// fallback arm.
+// fallback arm. job_not_found, command_conflict and job_cap_reached are the durable job routes' codes
+// (PLAN-RUN-001 R1a): a job the path session's log does not record, a command_id accepted with a different
+// payload digest, and the serve-wide cap of concurrent jobs (429, retryable, distinct from session_busy and
+// from the 503 unavailable of shutdown, which is written outside this map).
 var statusByCode = map[string]int{
 	"usage": http.StatusBadRequest, "config_invalid": http.StatusBadRequest, "session_not_found": http.StatusNotFound,
 	"session_terminal": http.StatusConflict, "session_busy": http.StatusConflict, "session_cancelled": http.StatusConflict,
 	"budget_exceeded": http.StatusConflict, "max_turns": http.StatusConflict, "output_truncated": http.StatusConflict,
 	"skill_required": http.StatusConflict, "hook_stop": http.StatusConflict, "hook_refused": http.StatusUnprocessableEntity, "receipt_invalid": http.StatusUnprocessableEntity,
 	"provider_error": http.StatusBadGateway, "internal": http.StatusInternalServerError,
+	"job_not_found": http.StatusNotFound, "command_conflict": http.StatusConflict, "job_cap_reached": http.StatusTooManyRequests,
 	"reservation_unsettled": http.StatusInternalServerError}
 
 func statusFor(code string) int {
