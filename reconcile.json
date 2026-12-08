@@ -13,6 +13,7 @@
     "go.mod",
     ".env.ci",
     "reconcile.json",
+    "factory.toml",
     "scripts/base_checkers.py",
     "scripts/reconcile_*.py",
     "scripts/release_*.py",

@@ -17,7 +17,7 @@ VALID = {
 
 SENSITIVE = [".github/workflows/release.yml", "go.mod", "go.sum",
              "scripts/admission_service.py", "scripts/requirements-admission.txt"]
-GLOBS = [".github/**", ".githooks/**", "rules/**", "Makefile", "go.mod", ".env.ci", "reconcile.json",
+GLOBS = [".github/**", ".githooks/**", "rules/**", "Makefile", "go.mod", ".env.ci", "reconcile.json", "factory.toml",
          "scripts/base_checkers.py", "scripts/reconcile_*.py", "scripts/release_*.py", "scripts/admission_*.py",
          "scripts/review_*.py", "scripts/status_issuer.py", "scripts/requirements-admission.txt",
          "scripts/tests/test_reconcile_*.py", "scripts/tests/test_release_*.py",
