@@ -27,6 +27,8 @@ import { useSessionDetailStore } from '../../stores/session/detail';
 interface Props {
   /** The session to show: the `{id}` of the route, untrusted input the store percent-encodes and refuses when empty, blank or dot-only. */
   sessionId: string;
+  /** The bearer token sent with every detail load (mount, id change and retry); nothing is sent while it is unset. */
+  token?: string;
 }
 
 /** The StateView statuses a detail takes: its `empty` is never a detail state, so it is left out. */
@@ -63,7 +65,7 @@ const retryable = computed(
 
 /** Loads the current session again after a retryable failure. */
 function retry(): void {
-  void store.loadDetail(props.sessionId);
+  void store.loadDetail(props.sessionId, { token: props.token });
 }
 
 /** `value` when it has one, else the dash: a root session's empty `parent_id` still reads as a description. */
@@ -72,14 +74,14 @@ function shown(value: string | undefined): string {
 }
 
 onMounted(() => {
-  void store.loadDetail(props.sessionId);
+  void store.loadDetail(props.sessionId, { token: props.token });
 });
 
 // Not immediate: onMounted makes the first call, so the prop is never loaded twice at mount.
 watch(
   () => props.sessionId,
   (id) => {
-    void store.loadDetail(id);
+    void store.loadDetail(id, { token: props.token });
   },
 );
 
