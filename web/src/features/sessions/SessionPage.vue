@@ -51,7 +51,7 @@ function reload(): void {
 
 <template>
   <div>
-    <SessionDetail :session-id="id" />
+    <SessionDetail :session-id="id" :token="token" />
     <SessionTimeline :session-id="id" :token="token" />
     <SessionActions
       :session-id="id"

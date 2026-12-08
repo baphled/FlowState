@@ -33,6 +33,9 @@ test('signing in with the serve token lets the console create and list a session
       await page.waitForURL(SESSION_PAGE);
       const id = new URL(page.url()).pathname.split('/').pop() ?? '';
 
+      // The detail loaded with the token: the session page's definition list is visible.
+      await expect(page.locator('dl')).toBeVisible();
+
       const listed = await request.get(`${stack.serverURL}/sessions`, {
         headers: { Authorization: `Bearer ${TOKEN}` },
       });
