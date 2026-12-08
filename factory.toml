@@ -1,0 +1,256 @@
+# factory.toml: FlowState's profile for the software factory (schema factory-profile-v1).
+# Every value is the literal a pipeline, signer or runner script hard-coded on 7 December 2026, copied character for
+# character; pipeline/test_flowstate_fixture.py finds each one in its script and pins this file's sha256. FlowState's
+# factory.toml is this file, byte for byte.
+# Gates and commands take their inputs as $FACTORY_* variables (the tool binds them; nothing is substituted into the
+# text). Review texts and advisory messages name the values they are built with in braces. A path starting with ~ is
+# expanded when the file is loaded.
+
+schema = "factory-profile-v1"
+name = "FlowState"                      # the project as the review prompts name it
+
+[repository]
+slug = "baphled/FlowState"
+integration_branch = "next"             # pull requests target it; the profile is read from its remote copy
+release_branch = "main"                 # releases are cut from it
+release_worktree = "~/Projects/FlowState.git/main"  # the worktree the release command acts on
+remote = "origin"                       # the remote the integration branch is fetched from
+
+[evidence]
+root = "~/Dropbox"                      # the local folder that mirrors the reference tree
+tree = "FlowState"                      # the project's folder under root
+attempts = "Metadata/attempts"          # under tree: one folder per delivery
+ref_prefix = "dropbox:/FlowState"       # a reference is ref_prefix + "/" + a path under tree
+ref_pattern = 'dropbox:/FlowState/.*\.json$'  # the references the admission runner accepts (a Python regex)
+plans = "Knowledge/Plans"               # under tree
+plan_validator = "validate_plan.py"     # under plans: the plan validator the signer runs
+plan_index = "PLAN-INDEX.md"            # under plans: the table that pins the validator's digest
+packets_heading = "## 9. "              # the plan heading whose section lists the packets
+release_sets = "RELEASE-SETS.json"      # under plans: which packets ship together
+pack = "Dev"                            # under tree: the sealed governance pack
+pack_manifest = "SHA256SUMS.txt"        # inside pack: its seal
+pack_exempt = [".paper"]                # file name suffixes the manifest does not list
+active = "Metadata/ACTIVE.json"         # under tree: names the sealed pack's digest
+required_reads = ["/FlowState/Dev/00-AGENT-READ-FIRST.md", "/FlowState/Dev/AGENTS.md",
+                  "/FlowState/Dev/governance/OWNER-DECISIONS-AND-OPEN-QUESTIONS.md", "/FlowState/Metadata/ACTIVE.json"]
+repair_hint = "repair the pack under /FlowState/Dev/governance/CHANGE-LEDGER.md (backup, ledger row, validate, reseal, update ACTIVE)"
+read_source = "local-sync:dropbox-desktop"  # the record's label for where the reads came from
+
+[records]
+project_metadata_type = "flowstate-project-metadata-v1"
+agent_review_type = "flowstate-agent-review-v1"
+review_execution_type = "flowstate-review-execution-v1"
+plan_approval_type = "flowstate-plan-approval-v1"
+activation_type = "flowstate-activation-v1"
+delivery_type = "flowstate-packet-delivery-v1"
+admission_file = "admission.json"       # under a delivery's folder in attempts
+packet_file = "packet.json"
+plan_approval_file = "plan-approval.json"
+delivery_file = "delivery.json"
+agent_review_file = "agent-review-{head}.json"        # {head}: the reviewed commit
+review_execution_file = "review-execution-{head}.json"
+review_trailer = "Agent-Review"         # the pull request body's trailer for the review record
+
+[checks]
+required = ["Lint & Format", "Test (ubuntu-latest)", "Build"]
+admission_context = "flowstate/merge-admission"  # the status the admission publisher writes
+admission_result = "Merge Admission Result"  # the check that mirrors it (never a real failure)
+workflow = ".github/workflows/ci-next.yml"  # the integration branch's push workflow
+red_job_prefix = "Test ("             # its jobs whose failure stops new deliveries
+real_failure = '\[FAIL\]|^--- FAIL|^FAIL\b|panic:|\.go:[0-9]+:[0-9]+: |^make: \*\*\*|DATA RACE'  # log lines that mean a real failure
+infrastructure = '(?i)runner has received a shutdown signal|lost communication|exceeded the maximum execution time|operation was canceled|TLS handshake timeout|connection reset|503 Service|Unable to resolve action'  # log lines that earn one rerun; (?i) is grep's -i
+repair_env = "FLOWSTATE_REPAIR_NEXT"   # the variable that lets a repair delivery start on a red branch
+repair_note = "next-red-repair.txt"    # under the delivery's folder: the red run it records
+
+[services]
+publisher = "flowstate-admission.service"  # the admission publisher's user unit
+
+[paths]
+links = "~/.cache/flowstate-pipeline"  # where the scripts are linked
+work = "~/.cache/flowstate-pipeline"   # per-delivery state and logs
+scratch = "~/.cache/flowstate-scratch"  # temporary files
+tools = "~/.cache/flowstate-pipeline"  # the linter and scanner binaries (bin/ under it)
+keys = ""                              # empty means <home>/keys
+
+[commands]                             # empty means the built-in; argv runs without a shell
+records_env = "FLOWSTATE_ADMISSION_RECORDS"  # the variable that names the records file during a push
+push_env = {}                          # the project's git hooks expect no other variable
+
+[commands.free_disk]
+argv = ["go", "clean", "-cache"]       # the regenerable cache a nearly full disk costs
+
+[commands.commit]
+argv = ["make", "ai-commit", "FILE=$FACTORY_MSG", "RECORD=$FACTORY_RECORD"]
+filter = 'lines,|FAIL|rror|must be|subject'  # the commit's lint lines (ship.sh's grep, as a Python regex)
+output = "tail:4"
+
+[commands.push]
+argv = ["git", "push", "-f", "-u", "origin", "$FACTORY_BRANCH"]
+filter = '^(?!(?:PASS|OK|ok)).*(?:qualified|rejected|rror|->|FAIL)'  # what the hook prints, minus the suite's passes
+output = "tail:6"
+
+[commands.merge]
+argv = ["bash", "scripts/merge_pr.sh", "--pr", "$FACTORY_PR", "--base", "next"]
+output = "tail:1"
+
+[commands.release]
+argv = ["python3", "-B", "-m", "scripts.release_cli", "--worktree", "$FACTORY_RELEASE_WORKTREE"]
+log = "release.log"
+output = "tail:8"
+
+[commands.release_dry_run]
+argv = ["python3", "-B", "-m", "scripts.release_cli", "--worktree", "$FACTORY_RELEASE_WORKTREE", "--dry-run"]
+log = "dry-run.log"
+output = "tail:5"
+
+[review]
+default_agent = "QA-Engineer"
+plan_reviewers = ["plan-reviewer", "QA-Engineer"]
+review_model = "router/review"         # the review session's model
+agent_model = "flowstate/smart"        # a session's model when its agent file names none
+thinking = "high"                      # the thinking level a session runs with
+review_timeout = 1500                 # seconds before a review is stopped
+rebase_timeout = 900                   # seconds before a rebase confirmation is stopped
+rebase_agent = "QA-Engineer"
+intro = 'Exact-head review of {name} PR #{pr} "{title}". TIME BUDGET: {budget} minutes; you will be stopped at 25.'
+bot_reviewer = "copilot"               # the bot reviewer's login, matched without case
+bot_intro = "GitHub Copilot review of this head (verify each comment against the code: confirm with evidence and grade it, or refute it with evidence; a confirmed comment stays open until fixed):"
+rules = 'Rules: READ-ONLY (do not modify, commit, push or stash anything in the worktree). Create your own scratch directory with `export TMPDIR=$(mktemp -d ~/.cache/flowstate-scratch/review.XXXXXX)` and use ONLY $TMPDIR; never pick a scratch directory by glob or listing, and remove only $TMPDIR. Run every command in the FOREGROUND under `timeout 600`; no background jobs, no sleep loops; if a probe starts a process stop it by its exact PID, never by pattern. Tests must not reach a real service: no real API keys, never read ~/.config/flowstate or ~/.claude, never run the real `claude` binary; do not touch the installed admission runner or its systemd unit. Scratch copies via git archive | tar under $TMPDIR, never /tmp. Stay on what this diff touches.'
+bar = 'Review bar (owner rule, 2026-11-29): do NOT assume a defect exists. P0-P2 block the merge: report P2 only for a false claim that would mislead a reader, a behaviour that breaks a gate or a stated contract, or (for a design doc) something that would make an implementer build the wrong thing. Wording, style, stale line cites in dated text and gaps the PR body already states are P3. Design docs and ADRs get at most two review rounds; a delta round checks only the delta and is time-boxed to 10 minutes. One PR at a time: touch nothing outside this PR. FAIL FAST AND SAVE TOKENS (owner rule 2026-11-30): do NOT run `make preflight`, `make test`, `go test ./...` or the full suite: ship.sh, the pre-push hook and CI already run them on this exact head and the PR cannot merge if they fail. Run only the narrow package/spec tests your finding needs and your mutants. The first failing command ends that line of inquiry: report it and stop; do not retry, re-run or widen.'
+hunt = 'Defect hunt (owner rule 2026-12-02, so this review finds what GitHub Copilot finds before it does): besides the task, read EVERY changed function line by line and check each of these, naming file:line for any hit: (1) nil, missing or unavailable values reached after a lookup whose ok/err result is ignored; (2) goroutines and channels: every send can block forever if the reader leaves on cancel, every abandoned channel is drained or the sender selects on ctx; (3) every error-class or switch branch, including errors that arrive after partial output; (4) state that is latched, set or cleared: is it set only when the thing really happened, and cleared on every store that holds it (shared and local); (5) cancellation and timeouts mid-operation, including a stream closing without an error after cancel; (6) ordering rules the design states (earliest, first, last) applied in every code path, not one; (7) platform portability: CI runs Windows, so no Unix-only absolute paths such as /tmp in code or specs. Load and follow these skills: /home/baphled/.pi/agent/skills/defect-hunt/SKILL.md, /home/baphled/Projects/FlowState.git/.agents/skills/find-bugs/SKILL.md, /home/baphled/Projects/FlowState.git/.agents/skills/go-concurrency-patterns/SKILL.md, /home/baphled/Projects/FlowState.git/.agents/skills/differential-review/SKILL.md. A confirmed defect of kinds 1, 2 or 6 is at least P2.'
+report = 'Report: verdict APPROVE or REJECT first; findings with severity (P0 blocker / P1 major / P2 minor / P3 nit; P0-P2 block the merge, so grade carefully), file:line, evidence and a concrete fix. Separate what you ran from what you inferred. End by restating the PR number and the head SHA.'
+rebase = '''
+Rebase confirmation for FlowState PR #{pr}. READ-ONLY. TIME BUDGET: 5 minutes. Foreground commands only, each under `timeout 600`; no background jobs or sleep loops. Create your own scratch directory with `export TMPDIR=$(mktemp -d ~/.cache/flowstate-scratch/review.XXXXXX)` and use ONLY $TMPDIR; never pick a scratch directory by glob or listing, and remove only $TMPDIR. No real API keys; never read ~/.config/flowstate; never run `claude`.
+
+You approved head {old_head} on base {old_base}. origin/next has moved (see `git log --oneline {old_base}..{base}`). The branch was rebased with no other change. New head SHA: {head} on base {base}. Worktree: {worktree}.
+
+Confirm: (1) `git diff {old_base} {old_head} | git patch-id --stable` equals `git diff {base} {head} | git patch-id --stable` (computed: {old_patch_id} and {new_patch_id}); (2) the new head's parent is {base} and that is origin/next; (3) in a git archive copy of the new head under $TMPDIR this passes: {test_command} ; (4) nothing merged in between touches the files this PR changes.
+
+Report APPROVE or REJECT as the first word. End by restating PR number {pr} and the head SHA {head}.
+'''
+
+[source]
+modules = ["scripts/reconcile_records.py", "scripts/review_signature.py"]  # the project modules the signer imports
+worktree = "/home/baphled/Projects/FlowState.git/wt-recon-gate"  # the default checkout they are imported from
+
+[docs]
+columns = 120                         # the longest documentation line
+citation = '`((?:[\w./-]+/)?[\w-]+\.go):(\d+)(?:-(\d+))?`'  # a backticked file:line(-end) citation; the file is group 1
+pr_number = '(?:Merged in|built in|Built \(|in) #(\d+)'  # how pull requests are numbered in prose
+base_name = "origin/next"             # how the base is named in messages
+
+[app]
+name = "FlowState Merge Admission"    # the GitHub App that signs statuses
+url = "https://github.com/baphled/FlowState"
+record_type = "flowstate-trusted-issuer-app-v1"
+install_text = 'install the App on baphled/FlowState</a> — choose “Only select repositories”, pick <b>FlowState</b>, click Install.'  # the callback page's next step, markup included
+
+# The gates, as ship.sh (pre-commit, then pre-push) and precheck.sh (precheck) run them. A gate that needs a value
+# the worktree computes names bash -c with a fixed script; $0, $1... are its arguments, as precheck.sh passes them.
+# {exit} is the exit status.
+[[gates]]
+name = "test-contract"
+argv = ["python3", "-B", "scripts/check_test_contract.py", "--base", "$FACTORY_BASE_SHA", "--worktree"]
+phase = "pre-commit"
+blocking = true
+output = "tail:1"
+
+[[gates]]
+name = "code-contract"
+argv = ["make", "check-code-contract", "BASE_SHA=$FACTORY_BASE_SHA"]
+phase = "pre-push"
+blocking = true
+output = "tail:9"
+
+[[gates]]
+name = "dependencies"                  # the documentation gate needs node_modules
+argv = ["bash", "-c", "[[ -d node_modules ]] || npm ci --no-audit --no-fund"]
+phase = "pre-push"
+blocking = true
+output = "quiet"
+
+[[gates]]
+name = "docs-report"                   # the documentation gate's summary lines, reported only
+argv = ["make", "check-documentation", "BASE_SHA=$FACTORY_BASE_SHA"]
+phase = "pre-push"
+blocking = false
+filter = "MD[0-9]+|Error|PASS"
+output = "tail:6"
+
+[[gates]]
+name = "docs"                          # the documentation gate itself, on the committed tree
+argv = ["make", "check-documentation", "BASE_SHA=$FACTORY_BASE_SHA"]
+phase = "pre-push"
+blocking = true
+output = "quiet"
+
+[[gates]]
+name = "lint"                          # the CI-pinned linter on the repository's Go toolchain
+argv = ["bash", "-c", '''GOTOOLCHAIN=go$(sed -n 's/^go //p' go.mod) "$0" run --new-from-rev="$1" ./...''',
+       "$FACTORY_TOOLS/bin/golangci-lint", "$FACTORY_BASE_SHA"]
+phase = "pre-push"
+blocking = true
+strip_colour = true
+filter = '^[a-z].*\.go:[0-9]+|issues'
+output = "head:12"
+
+[[gates]]
+name = "security"                      # gosec: reported, not required (owner rule 2026-12-02)
+argv = ["python3", "-B", "scripts/security_gate.py", "--base", "$FACTORY_BASE_SHA", "--output", "$FACTORY_REPORT"]
+phase = "pre-push"
+blocking = false
+timeout = 480
+log = "$FACTORY_SLUG-gosec.txt"
+filter = '^New findings|^NEW '
+output = "head:5"
+on_timeout = "gosec scan timed out after 8 minutes (advisory; reported, CI still scans)"
+on_error = "gosec scan error (exit {exit}; advisory, reported below)"
+
+[[gates]]
+name = "govulncheck"                   # only when the module files changed; CI enforces it
+argv = ["bash", "-c", '''vuln=$(sed -n "s/^ *GOVULNCHECK_VERSION: *//p" "$0" | head -1 | tr -d "\"'"); go run "golang.org/x/vuln/cmd/govulncheck@${vuln:-latest}" ./...''',
+       ".github/workflows/ci-next.yml"]
+phase = "pre-push"
+blocking = false
+when_paths = ["go.mod", "go.sum"]
+on_error = "govulncheck failed (reported; CI enforces it)"
+
+[[gates]]
+name = "security"                      # precheck.sh: the same scan on the uncommitted tree
+argv = ["python3", "-B", "scripts/security_gate.py", "--base", "$FACTORY_BASE_SHA", "--output", "$FACTORY_REPORT"]
+phase = "precheck"
+blocking = false
+timeout = 480
+filter = '^New findings|^NEW '
+output = "head:5"
+on_timeout = "== security: scan timed out after 8 minutes (advisory)"
+on_error = "== security: scan error exit {exit} (advisory)"
+
+[[gates]]
+name = "code-contract"
+argv = ["make", "-s", "check-code-contract", "BASE_SHA=$FACTORY_BASE_SHA"]
+phase = "precheck"
+blocking = true
+output = "tail:4"
+
+[[gates]]
+name = "test-contract"
+argv = ["make", "-s", "check-test-contract", "BASE_SHA=$FACTORY_BASE_SHA"]
+phase = "precheck"
+blocking = true
+output = "tail:4"
+
+[[gates]]
+name = "lint"                          # the whole tree, as make preflight does
+argv = ["bash", "-c", '''GOTOOLCHAIN=go$(sed -n 's/^go //p' go.mod) "$0" run ./...''', "$FACTORY_TOOLS/bin/golangci-lint"]
+phase = "precheck"
+blocking = true
+output = "tail:4"
+
+[[gates]]
+name = "lint-contract"                 # the contract config on the changed files
+argv = ["bash", "-c", '''c=$(mktemp -d) && python3 -B scripts/base_checkers.py config --base "$0" --dest "$c/g.yml" && GOTOOLCHAIN=go$(sed -n "s/^go //p" go.mod) "$1" run --config "$c/g.yml" --new-from-rev="$0" --whole-files; r=$?; rm -rf "$c"; exit $r''',
+       "$FACTORY_BASE_SHA", "$FACTORY_TOOLS/bin/golangci-lint"]
+phase = "precheck"
+blocking = true
+output = "tail:4"
