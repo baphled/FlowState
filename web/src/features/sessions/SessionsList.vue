@@ -28,6 +28,13 @@ import BaseButton from '../../components/BaseButton.vue';
 import StateView from '../../components/StateView.vue';
 import { useSessionsStore } from '../../stores/session/sessions';
 
+/** The props of SessionsList. */
+interface Props {
+  /** The bearer token passed to `loadList` (and so to every `loadMore` page); nothing is sent while it is unset. */
+  token?: string;
+}
+
+const props = defineProps<Props>();
 const store = useSessionsStore();
 
 /** The list container, where focus goes when the "Load more" button that held it is removed. */
@@ -40,12 +47,12 @@ const more = useTemplateRef<InstanceType<typeof BaseButton>>('more');
 const loadingMore = ref(false);
 
 onMounted(() => {
-  void store.loadList();
+  void store.loadList({ token: props.token });
 });
 
 /** Replaces a failed first page with a fresh one. */
 function retry(): void {
-  void store.loadList();
+  void store.loadList({ token: props.token });
 }
 
 /**

@@ -151,8 +151,9 @@ describe('SessionsList', () => {
    * Mounts the page on document.body (axe rejects a detached subtree) with the spec's router
    * installed, so the row links resolve.
    */
-  function attach(): VueWrapper {
+  function attach(token?: string): VueWrapper {
     wrapper = mount(SessionsList, {
+      props: { token },
       attachTo: document.body,
       global: { plugins: [router] },
     });
@@ -214,6 +215,38 @@ describe('SessionsList', () => {
     it('calls loadList exactly once on mount', () => {
       attach();
       expect(store.loadList).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  // W1g.1: the optional token prop reaches the store's loader.
+  describe('Given a token prop', () => {
+    it('passes it to loadList on mount', () => {
+      attach('tok');
+      expect(store.loadList).toHaveBeenCalledWith({ token: 'tok' });
+    });
+
+    it('passes it to loadList again on retry', () => {
+      store.status = 'error';
+      store.error = new SessionsHttpError(503, 'internal', SERVER_TEXT);
+      const view = attach('tok');
+      activate(view.find('[data-region="error"] button').element);
+      expect(store.loadList).toHaveBeenLastCalledWith({ token: 'tok' });
+    });
+
+    it('keeps the token off the DOM', () => {
+      ready(true);
+      attach('tok');
+      const values = Array.from(document.body.querySelectorAll('*')).flatMap(
+        (el) => Array.from(el.attributes, (a) => a.value),
+      );
+      expect(values).not.toContain('tok');
+    });
+  });
+
+  describe('Given no token prop', () => {
+    it('passes an undefined token to loadList', () => {
+      attach();
+      expect(store.loadList).toHaveBeenCalledWith({ token: undefined });
     });
   });
 

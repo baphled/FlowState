@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest';
+import SignInView from '../features/auth/SignInView.vue';
 import NewSessionView from '../features/sessions/NewSessionView.vue';
 import SessionsList from '../features/sessions/SessionsList.vue';
 import SessionPage from '../features/sessions/SessionPage.vue';
@@ -77,6 +78,36 @@ describe('router', () => {
       expect(at('/sessions/new')).toBeLessThan(at('/sessions/:id'));
     });
   });
+
+  // W1g.1: the sign-in route and the token marker the shell reads.
+  describe('Given the sign-in route', () => {
+    it('resolves /sign-in to the SignInView record alone', () => {
+      expect(components('/sign-in')).toEqual([SignInView]);
+    });
+
+    it('names the sign-in route', () => {
+      expect(router.resolve('/sign-in').name).toBe('sign-in');
+    });
+
+    it('stands in the table before the catch-all', () => {
+      const at = (path: string): number =>
+        routes.findIndex((record) => record.path === path);
+      expect(at('/sign-in')).toBeLessThan(at('/:pathMatch(.*)*'));
+    });
+
+    it('carries no token marker', () => {
+      expect(router.resolve('/sign-in').meta.token).toBeUndefined();
+    });
+  });
+
+  describe.each(['/sessions', '/sessions/new', '/sessions/abc'])(
+    'Given the token route %s',
+    (path) => {
+      it('carries meta.token === true', () => {
+        expect(router.resolve(path).meta.token).toBe(true);
+      });
+    },
+  );
 
   describe('Given a path with no route of its own', () => {
     it('resolves /nope to the catch-all HomeView record alone', () => {

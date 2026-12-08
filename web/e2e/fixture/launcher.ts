@@ -32,10 +32,16 @@ export interface LaunchOptions {
   mode: Mode;
   /** Defaults to FLOWSTATE_E2E_BIN or the make-built binary. A missing file fails the launch. */
   binary?: string;
+  /** Sets FLOWSTATE_SERVE_TOKEN for the binary, so every API route but GET /ui/ wants `Authorization: Bearer <token>`. Unset leaves the API open. */
+  serveToken?: string;
 }
 
 /** The ambient environment minus provider/FlowState/Anthropic settings (as e2eEnv in cmd/flowstate/cli_test.go). */
-function isolatedEnv(baseURL: string, home: string): NodeJS.ProcessEnv {
+function isolatedEnv(
+  baseURL: string,
+  home: string,
+  serveToken?: string,
+): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {};
   for (const [k, v] of Object.entries(process.env)) {
     if (
@@ -51,6 +57,8 @@ function isolatedEnv(baseURL: string, home: string): NodeJS.ProcessEnv {
     ZAI_BASE_URL: baseURL,
     ZAI_PLAN: 'coding',
     ZAI_CODING_ROUTE: 'openai',
+    // Set after the FLOWSTATE_ strip above, so only an explicit option reaches the child.
+    ...(serveToken === undefined ? {} : { FLOWSTATE_SERVE_TOKEN: serveToken }),
   };
 }
 
@@ -113,7 +121,7 @@ export async function launch(opts: LaunchOptions): Promise<Stack> {
   try {
     child = spawn(binary, ['serve', '--addr', '127.0.0.1:0', '--db', dbPath], {
       cwd: dir,
-      env: isolatedEnv(provider.baseURL, dir),
+      env: isolatedEnv(provider.baseURL, dir, opts.serveToken),
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     const addr = await listening(child, 20_000);
@@ -126,12 +134,13 @@ export async function launch(opts: LaunchOptions): Promise<Stack> {
   }
 }
 
-/** Runs body against a fresh stack of the given mode and always stops it, pass or fail. */
+/** Runs body against a fresh stack of the given mode (and optional serve token) and always stops it, pass or fail. */
 export async function withStack<T>(
   mode: Mode,
   body: (stack: Stack) => Promise<T>,
+  options: Omit<LaunchOptions, 'mode'> = {},
 ): Promise<T> {
-  const stack = await launch({ mode });
+  const stack = await launch({ ...options, mode });
   try {
     return await body(stack);
   } finally {
