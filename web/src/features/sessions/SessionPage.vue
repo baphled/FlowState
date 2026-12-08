@@ -9,10 +9,12 @@
  * The page does NOT load the detail. `SessionDetail` owns the W4a.3 store's load (mount, prop
  * change and clear), so there is exactly one load per id; the page only READS the same singleton
  * store for the `status` it binds to the controls' `sessionStatus`, so a terminal session's close
- * is disabled, and reloads it when the controls report a `closed`: one `loadDetail` for the same
- * id and token, after which the fields and the status refresh and close disables. `diagnosed` has
- * no listener here: the doctor changes nothing the page holds, and the controls show their own
- * outcome. The router mounts one route at a time, so the children's clear-on-unmount is safe.
+ * and run are disabled, and reloads it when the controls report a `closed` or a `jobEnded`: one
+ * `loadDetail` for the same id and token, after which the fields and the status refresh and close
+ * disables. `diagnosed` has no listener here: the doctor changes nothing the page holds, and the
+ * controls show their own outcome. `RunControls` (W4b.1) mounts beneath the actions with the same
+ * id, status and token and owns its own store's lifetime. The router mounts one route at a time,
+ * so the children's clear-on-unmount is safe.
  *
  * The page root is a plain element, not a `main`: `SessionDetail` carries the page's landmark and
  * heading, and the timeline and the controls keep the same landmark context they were audited in.
@@ -21,12 +23,13 @@ import { computed } from 'vue';
 import { useRoute } from 'vue-router';
 import { useSessionDetailStore } from '../../stores/session/detail';
 import SessionActions from './SessionActions.vue';
+import RunControls from './RunControls.vue';
 import SessionDetail from './SessionDetail.vue';
 import SessionTimeline from './SessionTimeline.vue';
 
 /** The props of SessionPage. */
 interface Props {
-  /** The bearer token handed to the timeline and the actions and sent on the reload after a close; nothing is sent while it is unset. */
+  /** The bearer token handed to the timeline, the actions and the run controls and sent on the reload after a close or a job ending; nothing is sent while it is unset. */
   token?: string;
 }
 
@@ -40,7 +43,7 @@ const id = computed(() => String(route.params.id ?? ''));
 /** The detail store's current status for the controls' close rule: empty until the detail is held, so close stays enabled. */
 const sessionStatus = computed(() => detail.detail?.status ?? '');
 
-/** Reloads the route's session once the controls closed it, so the status refreshes and close disables. */
+/** Reloads the route's session once the controls closed it or its active job ended, so the status refreshes and close and run disable. */
 function reload(): void {
   void detail.loadDetail(id.value, { token: props.token });
 }
@@ -55,6 +58,12 @@ function reload(): void {
       :session-status="sessionStatus"
       :token="token"
       @closed="reload"
+    />
+    <RunControls
+      :session-id="id"
+      :session-status="sessionStatus"
+      :token="token"
+      @job-ended="reload"
     />
   </div>
 </template>
