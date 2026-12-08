@@ -5,6 +5,7 @@ import subprocess
 import tempfile
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from urllib.error import HTTPError
 from urllib.parse import quote
 from urllib.request import Request
 from scripts.admission_transport import open_no_redirect, response_json
@@ -57,10 +58,14 @@ class LiveTransport:
         request = Request(url, method="GET", headers={
             "Authorization": "Bearer " + token, "Accept": "application/vnd.github+json",
             "X-GitHub-Api-Version": "2022-11-28"})
-        with open_no_redirect(request) as response:
-            if response.status != 200:
-                raise ReconcileError("unexpected GitHub response status")
-            return response_json(response)
+        try:
+            with open_no_redirect(request) as response:
+                if response.status != 200:
+                    raise ReconcileError("unexpected GitHub response status")
+                return response_json(response)
+        except HTTPError as refused:  # a refused redirect or an error status; release its socket
+            refused.close()
+            raise
 
 
 def _one_source(config, source, ref, branch, transport):
