@@ -3,7 +3,7 @@
 -include .env
 export FLOWSTATE_PR_MAX_LINES
 
-.PHONY: all build run test test-e2e fmt lint check clean help ai-commit check-ai-attribution list-ai-commits install-tools check-pr-size check-size-live install-hooks check-python-contract
+.PHONY: all build run test test-e2e fmt lint check clean help ai-commit check-ai-attribution list-ai-commits install-tools check-pr-size check-size-live install-hooks check-python-contract worktree-new worktree-remove
 .PHONY: web-install web-contract web-build web-typecheck web-lint web-lint-selftest web-test web-coverage web-test-contract web-test-contract-selftest web-size web-embed web-embed-check web-e2e
 .PHONY: check-admission-commits check-admission merge-pr preflight preflight-guard
 .PHONY: reconcile check-reconciliation session-gate
@@ -390,17 +390,13 @@ install-tools: ## Install development tools
 worktree-list: ## List all worktrees
 	@git worktree list
 
-worktree-new: ## Create new feature worktree (NAME=feature-name)
-	@echo "Creating worktree for feature/$(NAME)..."
-	@cd .. && git worktree add -b feature/$(NAME) $(NAME) next
-	@echo "Worktree created at ../$(NAME)"
-	@echo "Run: cd ../$(NAME)"
+# Both targets take NAME=<type>/<slug>[-YYYYMMDD] and refuse anything else before git runs. The module reads NAME
+# from the environment and never from a recipe, so a name is data, never shell text.
+worktree-new: ## Create a worktree and branch NAME=<type>/<slug>[-YYYYMMDD] from the fetched origin/next
+	@python3 -B -m scripts.worktree_targets new
 
-worktree-remove: ## Remove feature worktree (NAME=feature-name)
-	@echo "Removing worktree $(NAME)..."
-	@cd .. && git worktree remove $(NAME) 2>/dev/null || true
-	@cd .. && git branch -d feature/$(NAME) 2>/dev/null || true
-	@echo "Worktree removed"
+worktree-remove: ## Remove the worktree and branch NAME=<type>/<slug>[-YYYYMMDD] (safe delete only)
+	@python3 -B -m scripts.worktree_targets remove
 
 #
 # Development

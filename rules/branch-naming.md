@@ -64,9 +64,11 @@ accepted dependency.
 
 - Traceability: the type prefix mirrors the conventional-commit type used in
   `make ai-commit`, so PR titles, commit messages and branch names line up.
-- Worktree automation: `make worktree-new`/`worktree-remove` and the cleanup
-  after an approved exact PR head key off branch identity; unstable or
-  duplicated names make cleanup unsafe.
+- Worktree automation: `make worktree-new NAME=<type>/<slug>[-YYYYMMDD]` refuses a name that
+  fails the pattern below, then branches from the fetched `origin/next`;
+  `make worktree-remove` with the same `NAME` checks the name the same way and deletes the
+  branch only when it is merged. The cleanup after an approved exact PR head keys off branch
+  identity; unstable or duplicated names make cleanup unsafe.
 - Review triage: a reviewer sees `fix/...` and knows failure coverage matters;
   `docs/...` signals no behavioural risk.
 - The optional date suffix keeps repeat policy attempts (as used by the
