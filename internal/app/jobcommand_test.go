@@ -92,6 +92,10 @@ var _ = Describe("JobCommand", func() {
 			sum := sha256.Sum256([]byte(jobDigestDomain + "budget=5\nmessage:hi"))
 			Expect(digestOf(jobRequest)).To(Equal(hex.EncodeToString(sum[:])))
 		})
+		It("is the hex SHA-256 of the canonical text with every limit set, in their recorded order", func() {
+			sum := sha256.Sum256([]byte(jobDigestDomain + "budget=5\nmax_tokens=7\nmax_turns=3\nmessage:hi"))
+			Expect(digestOf(`{"command_id":"c1","message":"hi","budget":5,"max_tokens":7,"max_turns":3}`)).To(Equal(hex.EncodeToString(sum[:])))
+		})
 		DescribeTable("is equal for requests that differ only on the wire",
 			func(a, b string) { Expect(digestOf(a)).To(Equal(digestOf(b))) },
 			Entry("in field order", jobRequest, `{"message":"hi","budget":5,"command_id":"c1"}`),
@@ -113,10 +117,15 @@ var _ = Describe("JobCommand", func() {
 	})
 
 	Describe("ResolveJobCommand", func() {
-		It("answers the prior job, flagged as a repeat, for the same command_id and digest", func() {
-			got, repeat, err := ResolveJobCommand(context.Background(), "s1", jobCommand(), jobLogs())
+		It("answers the prior job for the same command_id and digest", func() {
+			got, _, err := ResolveJobCommand(context.Background(), "s1", jobCommand(), jobLogs())
 			Expect(err).NotTo(HaveOccurred())
-			Expect(got == jobLogs().jobs["s1"][0] && repeat).To(BeTrue())
+			Expect(got).To(Equal(jobLogs().jobs["s1"][0]))
+		})
+		It("flags such a repeat as one", func() {
+			_, repeat, err := ResolveJobCommand(context.Background(), "s1", jobCommand(), jobLogs())
+			Expect(err).NotTo(HaveOccurred())
+			Expect(repeat).To(BeTrue())
 		})
 		It("refuses the same command_id with a different digest as command_conflict", func() {
 			_, _, err := ResolveJobCommand(context.Background(), "s1", JobCommand{CommandID: "c1", Message: "changed"}, jobLogs())

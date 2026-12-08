@@ -39,21 +39,13 @@ func RunSessionExecLoop(ctx context.Context, st *store.Store, dbPath string, ses
 	if err := checkSessionLease(sess, req.Lease); err != nil {
 		return nil, err
 	}
-	allowlist, err := loadToolAllowlist(ToolRequest{Allow: req.Allow, AllowFile: req.AllowFile})
+	allowlist, profiles, skills, err := checkExecLoopRequest(req)
 	if err != nil {
 		return nil, err
 	}
 	workdir := req.Workdir
 	if workdir == "" {
 		workdir = sessionWorkdir(dbPath, sess.ID)
-	}
-	profiles, skills, err := runProfilesAndSkills(req, allowlist)
-	if err != nil {
-		return nil, err
-	}
-	if req.RequireAllowlist && len(allowlist) == 0 {
-		return nil, fmt.Errorf("%w: the run has no tool allowlist; provide one with --allow, --allow-file or "+
-			"tool_allowlist in the config", session.ErrUsage)
 	}
 	if err := ensureDefaultWorkdir(req, workdir); err != nil {
 		return nil, err
@@ -100,6 +92,26 @@ func RunSessionExecLoop(ctx context.Context, st *store.Store, dbPath string, ses
 		return res, err
 	}
 	return res, nil
+}
+
+// checkExecLoopRequest is what a loop run checks of its request before it reads the session's log or writes
+// anything: the allowlist loads, the agent scope loads its profiles and skills, and an allowlist is present
+// when one is required. It returns what it loaded, so the run reads nothing twice. The job registry refuses a
+// command with the same typed error (JobRegistry.Accept): a job is never accepted only to stop here.
+func checkExecLoopRequest(req SessionExecLoopRequest) ([]string, []agent.Profile, skillSet, error) {
+	allowlist, err := loadToolAllowlist(ToolRequest{Allow: req.Allow, AllowFile: req.AllowFile})
+	if err != nil {
+		return nil, nil, skillSet{}, err
+	}
+	profiles, skills, err := runProfilesAndSkills(req, allowlist)
+	if err != nil {
+		return nil, nil, skillSet{}, err
+	}
+	if req.RequireAllowlist && len(allowlist) == 0 {
+		return nil, nil, skillSet{}, fmt.Errorf("%w: the run has no tool allowlist; provide one with --allow, --allow-file or "+
+			"tool_allowlist in the config", session.ErrUsage)
+	}
+	return allowlist, profiles, skills, nil
 }
 
 // runProfilesAndSkills is what a run starts from besides its allowlist: its loaded profiles (runProfiles) and the

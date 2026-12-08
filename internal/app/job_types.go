@@ -15,6 +15,13 @@ const (
 // TypeJobAccepted is the event the run lease holder appends to accept a job command, before any response.
 const TypeJobAccepted = "job.accepted"
 
+// TypeSessionInterrupted is the event that ends a run no turn.end closed: a crash recovery's, a job a lost
+// process left accepted, or a job the registry's shutdown cut short. It leaves the session active.
+const TypeSessionInterrupted = "session.interrupted"
+
+// ReasonProcessLost is the session.interrupted reason of a job whose run was lost before it recorded an end.
+const ReasonProcessLost = "process_lost"
+
 // JobCommand is one typed durable run request: the body of POST /sessions/{id}/jobs as the transport strictly
 // decodes it. A missing optional member is the zero value, so absent and zero are one value to Validate and
 // Digest. command_id and message are stored in the session's event log and must render as text, never markup.
@@ -67,6 +74,10 @@ type Job struct {
 
 // JobLogReader is the only job lookup (PLAN-RUN-001 D7): it reads the jobs recorded in one session's event
 // log, and every read names the session, so no job of another session can be found.
+//
+// Pass an untyped nil for no reader. A typed nil, a nil pointer stored in this interface, is not nil to ==, so
+// ResolveJobCommand and LookupJob call its Jobs instead of refusing it; an implementation must answer a nil
+// receiver as no reader does, with an error and never a job (SessionJobLog's does).
 type JobLogReader interface {
 	// Jobs returns the jobs recorded in sessionID's log, oldest first, or the error the read failed with.
 	Jobs(ctx context.Context, sessionID string) ([]Job, error)
