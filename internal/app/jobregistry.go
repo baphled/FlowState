@@ -332,8 +332,8 @@ func (r *JobRegistry) retire(sessionID string, live *liveJob) {
 func (r *JobRegistry) InUse() int { r.mu.Lock(); defer r.mu.Unlock(); return r.inUse }
 
 // Cancel ends the live job jobID of sessionID. The signal is the job's own context, cancelled with the reason
-// `cancelled`, so the run's writer, the one the session has, records session.cancelled and no second event
-// writer is opened. It returns once the job's end is recorded and its lease and slot are given back, or when ctx
+// `cancelled`: the run's own path writes session.cancelled through a fresh writer once the loop's has closed,
+// never two at once. It returns once the job's end is recorded and its lease and slot are given back, or when ctx
 // is done, with ctx.Err(); the job still ends. Any other job ID is a no-op answered ErrJobNotFound, and nothing
 // is touched: a job of another session, an unknown ID and a job of this session that is not running are alike.
 // While the registry is shutting down a live job is left to that and answered ErrJobRegistryClosed.

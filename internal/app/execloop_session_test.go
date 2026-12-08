@@ -822,3 +822,52 @@ var _ = Describe("A loop run cut short by its context's cause", func() {
 		Entry("a plain cancellation", nil),
 	)
 })
+
+var _ = Describe("A loop run whose lease is taken over before its end is recorded", func() {
+	var (
+		st     *store.Store
+		sess   *store.Session
+		handle *store.RunLease
+		dbPath string
+		before int
+	)
+	// cut releases the run's lease to a thief as its first stream begins, as a second process taking over a
+	// dead row would, then ends the run with cause before the run has recorded its end.
+	cut := func(cause error) error {
+		cctx, cancel := context.WithCancelCause(context.Background())
+		defer cancel(nil)
+		stream := &cancelOnStream{n: 1, cancel: func() {
+			check(handle.Release(context.Background()))
+			acquireTestLease(st, "exec:"+sess.ID, "thief")
+			cancel(cause)
+		}}
+		_, err := RunSessionExecLoop(cctx, st, dbPath, sess, stream, SessionExecLoopRequest{Lease: handle})
+		return err
+	}
+	BeforeEach(func() {
+		st, sess = execLoopSeed()
+		DeferCleanup(func() { _ = st.Close() })
+		handle = must(st.AcquireRunLease(context.Background(), "exec:"+sess.ID, "cli"))
+		DeferCleanup(func() { _ = handle.Release(context.Background()) })
+		dbPath = filepath.Join(GinkgoT().TempDir(), "stolen.db")
+		before = len(must(st.Replay(context.Background(), sess.ID)))
+	})
+	Context("by the job registry's shutdown", func() {
+		var runErr error
+		BeforeEach(func() { runErr = cut(ErrJobShutdown) })
+		It("appends nothing", func() {
+			Expect(must(st.Replay(context.Background(), sess.ID))).To(HaveLen(before))
+		})
+		It("records no session.interrupted", func() {
+			Expect(eventsOfType(st, sess.ID, TypeSessionInterrupted)).To(BeEmpty())
+		})
+		It("answers ErrJobShutdown", func() { Expect(runErr).To(MatchError(ErrJobShutdown)) })
+		It("names the fence failure beside it", func() { Expect(runErr).To(MatchError(store.ErrLeaseFenced)) })
+		It("leaves the session active", func() { Expect(statusOf(st, sess.ID)).To(Equal("active")) })
+		It("leaves the thief's lease held", func() { Expect(leaseFree(st, sess.ID)).To(MatchError(store.ErrSessionBusy)) })
+	})
+	It("still records session.cancelled for a client's cancel, which is not fenced", func() {
+		_ = cut(&CancelCause{Reason: ReasonCancelled})
+		Expect(eventsOfType(st, sess.ID, session.TypeSessionCancelled)).To(HaveLen(1))
+	})
+})
