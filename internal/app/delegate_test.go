@@ -162,6 +162,100 @@ func (b *blockingStreamer) Stream(ctx context.Context, _ *provider.ChatRequest) 
 	return out
 }
 
+// cutStreamer answers a child's first request with text and one tool call, then holds its second
+// until ctx ends: a run cut mid-turn, whose log already shows the run's activity, as a crash
+// recovery reads it. started closes when the second request is reached.
+type cutStreamer struct {
+	execLoopStreamer
+	started chan struct{}
+	once    sync.Once
+}
+
+func newCutStreamer() *cutStreamer {
+	return &cutStreamer{execLoopStreamer: execLoopStreamer{turns: [][]provider.StreamEvent{
+		{provText("partial"), provCall(echoCall("c1")), provFinish()},
+	}}, started: make(chan struct{})}
+}
+
+func (c *cutStreamer) Stream(ctx context.Context, req *provider.ChatRequest) <-chan provider.StreamEvent {
+	if len(c.reqs) == 0 {
+		return c.execLoopStreamer.Stream(ctx, req)
+	}
+	c.once.Do(func() { close(c.started) })
+	out := make(chan provider.StreamEvent)
+	go func() {
+		<-ctx.Done()
+		close(out)
+	}()
+	return out
+}
+
+// cutRequest is the fixture's request under a cut streamer, with a profile whose tool call carries
+// the child to the request the cut waits for.
+func (f *delegateFixture) cutRequest() (DelegateRequest, *cutStreamer) {
+	cut := newCutStreamer()
+	req := f.request()
+	req.Profile.Tools, req.Streamer = []string{"echo"}, cut
+	return req, cut
+}
+
+// cutDelegatedChild runs a child under req until reached closes, cancels the run with cause and
+// returns how RunDelegatedChild settled the child: the child a job's shutdown or a client's cancel
+// cuts mid-run. A child that never reaches the request, or never returns once cut, is a setup failure.
+func cutDelegatedChild(req DelegateRequest, reached <-chan struct{}, cause error) (DelegateResult, error) {
+	cctx, cancel := context.WithCancelCause(context.Background())
+	defer cancel(nil)
+	type outcome struct {
+		res DelegateResult
+		err error
+	}
+	done := make(chan outcome, 1)
+	go func() {
+		r, e := RunDelegatedChild(cctx, req)
+		done <- outcome{r, e}
+	}()
+	select {
+	case <-reached:
+	case <-time.After(10 * time.Second):
+		panic("the child never reached the provider")
+	}
+	cancel(cause)
+	select {
+	case o := <-done:
+		return o.res, o.err
+	case <-time.After(10 * time.Second):
+		panic("the child loop did not return after it was cut")
+	}
+}
+
+// interruptedReasons lists the reasons of id's session.interrupted events, in log order.
+func interruptedReasons(f *delegateFixture, id string) []string {
+	var out []string
+	for _, e := range f.events(id, TypeSessionInterrupted) {
+		out = append(out, payloadFieldText(e.PayloadJSON, "reason"))
+	}
+	return out
+}
+
+// withStoreFile runs a statement on the database at path through a connection of its own, as a later
+// process reaches the file.
+func withStoreFile(path, stmt string) {
+	db := must(sql.Open("sqlite", "file:"+path))
+	defer func() { _ = db.Close() }()
+	_, err := db.Exec(stmt)
+	check(err)
+}
+
+// refuseInterruptedAppend makes the database at path refuse every session.interrupted insert, through
+// any connection, as a store that cannot record the marker; allowInterruptedAppend lifts that for the
+// next run.
+func refuseInterruptedAppend(path string) {
+	withStoreFile(path, `CREATE TRIGGER refuse_interrupted BEFORE INSERT ON events WHEN NEW.type = '`+TypeSessionInterrupted+
+		`' BEGIN SELECT RAISE(ABORT, 'interrupted refused'); END`)
+}
+
+func allowInterruptedAppend(path string) { withStoreFile(path, `DROP TRIGGER refuse_interrupted`) }
+
 // lateDeadlineCtx expires with context.DeadlineExceeded only when expire is
 // called, so a spec can arm the deadline after the provider has been reached.
 type lateDeadlineCtx struct {
@@ -748,29 +842,7 @@ var _ = Describe("RunDelegatedChild", func() {
 			blocker := &blockingStreamer{started: make(chan struct{})}
 			req := f.request()
 			req.Streamer = blocker
-			cctx, cancel := context.WithCancelCause(ctx)
-			defer cancel(nil)
-			type outcome struct {
-				res DelegateResult
-				err error
-			}
-			done := make(chan outcome, 1)
-			go func() {
-				r, e := RunDelegatedChild(cctx, req)
-				done <- outcome{r, e}
-			}()
-			select {
-			case <-blocker.started:
-			case <-time.After(10 * time.Second):
-				panic("child never reached the provider")
-			}
-			cancel(&CancelCause{Reason: "sigterm"})
-			select {
-			case o := <-done:
-				res, err = o.res, o.err
-			case <-time.After(10 * time.Second):
-				panic("the child loop did not return after cancellation")
-			}
+			res, err = cutDelegatedChild(req, blocker.started, &CancelCause{Reason: "sigterm"})
 		})
 		It("returns no error", func() { Expect(err).To(Succeed()) })
 		It("reports the cancelled status", func() { Expect(res.Status).To(Equal(DelegateStatusCancelled)) })
@@ -787,6 +859,104 @@ var _ = Describe("RunDelegatedChild", func() {
 		})
 		It("records the cancellation in the receipt", func() {
 			Expect(f.receiptPayload()).To(HaveKeyWithValue("status", "cancelled"))
+		})
+	})
+
+	Describe("a parent cut mid-child by the job registry's shutdown", func() {
+		var f *delegateFixture
+		var res DelegateResult
+		var err error
+		BeforeEach(func() {
+			f = newDelegateFixture(finishText("resumed ok")) // the script of a resumed child
+			req, cut := f.cutRequest()
+			res, err = cutDelegatedChild(req, cut.started, ErrJobShutdown)
+		})
+		It("returns no error", func() { Expect(err).To(Succeed()) })
+		It("reports the cancelled status", func() { Expect(res.Status).To(Equal(DelegateStatusCancelled)) })
+		It("gives shutdown as the reason", func() { Expect(res.Reason).To(Equal(ReasonShutdown)) })
+		It("records session.interrupted on the child with the reason shutdown", func() {
+			Expect(interruptedReasons(f, res.ChildID)).To(Equal([]string{ReasonShutdown}))
+		})
+		It("leaves the child active, as a crash does", func() { Expect(f.status(res.ChildID)).To(Equal("active")) })
+		It("writes no session.cancelled on the child", func() {
+			Expect(f.events(res.ChildID, session.TypeSessionCancelled)).To(BeEmpty())
+		})
+		It("writes no delegation.completed receipt to the parent", func() {
+			Expect(f.events(f.parent.ID, TypeDelegationCompleted)).To(BeEmpty())
+		})
+		It("leaves the child's reservation reserved", func() {
+			Expect(f.reservation(res.ChildID).Status).To(Equal(store.ReservationStatusReserved))
+		})
+		It("charges the reservation nothing", func() { Expect(f.reservation(res.ChildID).Consumed).To(BeZero()) })
+		It("keeps the child's whole grant out of the parent pool", func() {
+			Expect(f.pool.Remaining()).To(Equal(delegateParentPool - int64(f.profile.MaxTurns)))
+		})
+		It("releases the child's lease", func() { Expect(leaseBusy(f.st, res.ChildID)).To(BeFalse()) })
+
+		Context("resumed afterwards", func() {
+			var resumed DelegateResult
+			var rerr error
+			BeforeEach(func() {
+				resumed, rerr = ResumeDelegatedChild(context.Background(), f.resumeRequest(res.ChildID, ""))
+			})
+			It("is accepted by ResumeDelegatedChild", func() { Expect(rerr).To(Succeed()) })
+			It("completes once resumed", func() { Expect(resumed.Status).To(Equal(DelegateStatusCompleted)) })
+			It("appends no second session.interrupted", func() {
+				Expect(interruptedReasons(f, res.ChildID)).To(Equal([]string{ReasonShutdown}))
+			})
+			It("charges the turn the shutdown marker closed and the resumed one", func() {
+				Expect(f.reservation(res.ChildID).Consumed).To(Equal(int64(2)))
+			})
+			It("settles the reservation once it completes", func() {
+				Expect(f.reservation(res.ChildID).Status).To(Equal(store.ReservationStatusCharged))
+			})
+		})
+
+		Context("when the child's session.interrupted cannot be recorded", func() {
+			BeforeEach(func() {
+				f = newDelegateFileFixture(finishText("resumed ok"))
+				refuseInterruptedAppend(f.dbPath)
+				req, cut := f.cutRequest()
+				res, err = cutDelegatedChild(req, cut.started, ErrJobShutdown)
+			})
+			It("returns the append failure", func() {
+				Expect(err).To(MatchError(ContainSubstring("interrupted refused")))
+			})
+			It("writes no marker on the child", func() {
+				Expect(interruptedReasons(f, res.ChildID)).To(BeEmpty())
+			})
+			It("leaves the child active, as a crash does", func() { Expect(f.status(res.ChildID)).To(Equal("active")) })
+			It("writes no session.cancelled on the child", func() {
+				Expect(f.events(res.ChildID, session.TypeSessionCancelled)).To(BeEmpty())
+			})
+			It("leaves the reservation reserved", func() {
+				Expect(f.reservation(res.ChildID).Status).To(Equal(store.ReservationStatusReserved))
+			})
+			It("is recorded process_lost by the next crash recovery", func() {
+				allowInterruptedAppend(f.dbPath) // the refusal was the shutting process's; the next run writes
+				check(RecoverCrashedSession(context.Background(), f.st, res.ChildID))
+				Expect(interruptedReasons(f, res.ChildID)).To(Equal([]string{ReasonProcessLost}))
+			})
+		})
+	})
+
+	Describe("a parent cut mid-child by a client's cancel", func() {
+		var f *delegateFixture
+		var res DelegateResult
+		BeforeEach(func() {
+			f = newDelegateFixture()
+			req, cut := f.cutRequest()
+			res, _ = cutDelegatedChild(req, cut.started, &CancelCause{Reason: ReasonCancelled})
+		})
+		It("still ends the child cancelled", func() { Expect(f.status(res.ChildID)).To(Equal("cancelled")) })
+		It("records the client's reason, not shutdown, in the child's session.cancelled", func() {
+			Expect(f.events(res.ChildID, session.TypeSessionCancelled)[0].PayloadJSON).To(ContainSubstring(`"reason":"cancelled"`))
+		})
+		It("records no session.interrupted on the child", func() {
+			Expect(interruptedReasons(f, res.ChildID)).To(BeEmpty())
+		})
+		It("settles the reservation", func() {
+			Expect(f.reservation(res.ChildID).Status).To(Equal(store.ReservationStatusCharged))
 		})
 	})
 
