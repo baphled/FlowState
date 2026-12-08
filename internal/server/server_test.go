@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -33,11 +34,30 @@ var errFakeGate = errors.New("app: run swarm demo.swarm not accepted: failed gat
 var errFakeConfig = errors.New("config_invalid: failover chain holds a subscription route")
 var errFakeReceipt = errors.New(`receipt_invalid: "receipt.json": gate_outcome inconsistent with review verdict`)
 var errFakeCursor = errors.New("usage: after cursor: unknown session nope")
+
+// The job ports' failures. Each text carries what its code must never let a client read: the two job_not_found
+// texts differ (a foreign job and an unknown one), the conflict names both digests and the stored payload, and
+// the busy and cap texts name a host, a pid and the unlock command.
+var (
+	errFakeJobUnknown = errors.New("job_not_found: no job 03c1f000-0000-4000-8000-00000000000b in the log of session 01a1f000-0000-4000-8000-000000000001")
+	errFakeJobForeign = errors.New("job_not_found: job 02b1f000-0000-4000-8000-00000000000b belongs to session 02b1f000-0000-4000-8000-000000000001")
+	errFakeConflict   = errors.New(`command_conflict: command_id c1 was accepted with payload digest 9f2a7c31, not 5bd0ee11; stored payload {"message":"the first task"}`)
+	errFakeBusy       = errors.New("session busy: exec:01a1f000-0000-4000-8000-000000000001 is held by another process: owner agent, host workstation-42, pid 4242; if it is gone, run `flowstate session unlock 01a1f000-0000-4000-8000-000000000001`")
+	errFakeCap        = errors.New("job_cap_reached: 4 jobs are running on workstation-42, pids 11, 12, 13 and 14")
+)
 var fakeCodes = map[error]string{
 	errFakeUsage: "usage", errFakeCursor: "usage", errFakeMissing: "session_not_found", errFakeTerminal: "session_terminal",
 	errFakeScope: "usage", errFakeManifest: "usage", errFakeBudgetStop: "budget_exceeded",
 	errFakeGate: "receipt_invalid", errFakeReceipt: "receipt_invalid",
 	errFakeProvider: "provider_error", errFakeBudget: "budget_exceeded", errFakeConfig: "config_invalid",
+	errFakeJobUnknown: "job_not_found", errFakeJobForeign: "job_not_found", errFakeConflict: "command_conflict",
+	errFakeBusy: "session_busy", errFakeCap: "job_cap_reached",
+}
+
+// jobStart is what the start port was last asked for: the path session and the command.
+type jobStart struct {
+	id  string
+	cmd JobCommand
 }
 
 func must(err error) {
@@ -75,6 +95,12 @@ type fakePorts struct {
 	createErr       error
 	createdReq      CreateRequest
 	page            SessionPage // the last page the paging fake's SessionsPage was asked for
+	job             Job         // the start port's accepted job
+	jobs            []Job       // the list port's jobs, oldest first
+	jobCancel       Session     // the row the job cancel port returns
+	jobErr          error       // the failure of every job port
+	started         jobStart    // what the start port was last asked for
+	portCalls       []string    // every session-cancel and job port call in order
 }
 
 func (f *fakePorts) ports() Ports {
@@ -103,7 +129,10 @@ func (f *fakePorts) ports() Ports {
 			}
 			return f.closed, nil
 		},
-		CancelSession: func(_ context.Context, _ string) (Session, error) {
+		CancelSession: func(_ context.Context, id string) (Session, error) {
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			f.portCalls = append(f.portCalls, "cancel session "+id)
 			if f.writeErr != nil {
 				return Session{}, f.writeErr
 			}
@@ -196,6 +225,34 @@ func (f *fakePorts) ports() Ports {
 			return f.created, f.createErr
 		},
 		ErrCode: func(err error) string { return fakeCodes[err] },
+		StartJob: func(_ context.Context, id string, cmd JobCommand) (Job, error) {
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			f.started = jobStart{id: id, cmd: cmd}
+			f.portCalls = append(f.portCalls, "start job "+id)
+			if f.jobErr != nil {
+				return Job{}, f.jobErr
+			}
+			return f.job, nil
+		},
+		SessionJobs: func(_ context.Context, id string) ([]Job, error) {
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			f.portCalls = append(f.portCalls, "list jobs "+id)
+			if f.jobErr != nil {
+				return nil, f.jobErr
+			}
+			return f.jobs, nil
+		},
+		CancelJob: func(_ context.Context, id, jobID string) (Session, error) {
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			f.portCalls = append(f.portCalls, "cancel job "+id+" "+jobID)
+			if f.jobErr != nil {
+				return Session{}, f.jobErr
+			}
+			return f.jobCancel, nil
+		},
 	}
 }
 func sampleServer() (*Server, *fakePorts) {
@@ -209,6 +266,11 @@ func sampleServer() (*Server, *fakePorts) {
 	closed := f.sessions[0]
 	closed.Status = "cancelled"
 	f.closed = closed
+	f.job = Job{JobID: "01a1f000-0000-4000-8000-00000000000b", SessionID: closed.ID, CommandID: "c1",
+		State: "accepted", Cursor: 2}
+	settled := closed // the row the cancel port answers once the job's end is recorded: updated a second later
+	settled.UpdatedAt = stamp.Add(time.Second)
+	f.jobs, f.jobCancel = []Job{f.job}, settled
 	pool, available := int64(120000), int64(90000)
 	f.diagnosis = Diagnosis{SessionID: closed.ID, Status: "active", Crashed: true, RunActivity: true,
 		PendingMessages: 2, Reserved: 10000, Pool: &pool, Available: &available,
@@ -959,6 +1021,19 @@ var _ = Describe("Serve S1 transport", func() {
 		f.err = context.Canceled
 		Expect(doRequest(s, http.MethodGet, "/sessions", "").Code).To(Equal(http.StatusInternalServerError))
 	})
+
+	// ErrServeClosing is what a job port returns once its registry is shutting down (R1c.2's adapter); any
+	// route renders it as 503 unavailable, with the sentinel's text and never the wrapper's.
+	DescribeTable("answers 503 unavailable to a port closing with the serve sentinel",
+		func(portErr error) {
+			s, f := sampleServer()
+			f.writeErr = portErr
+			rec := doRequest(s, http.MethodPost, "/sessions/01a1f000-0000-4000-8000-000000000001/close", "")
+			Expect(reply{rec.Code, rec.Body.String()}).To(Equal(reply{http.StatusServiceUnavailable, unavailableBody}))
+		},
+		Entry("the sentinel itself", ErrServeClosing),
+		Entry("the sentinel wrapped with the port's detail", fmt.Errorf("%w: job registry is closed", ErrServeClosing)),
+	)
 
 	It("answers 503 unavailable to a read cancelled by shutdown", func() {
 		l, err := net.Listen("tcp", "127.0.0.1:0")

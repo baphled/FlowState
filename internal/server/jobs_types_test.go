@@ -8,9 +8,9 @@ import (
 	. "github.com/onsi/gomega"
 )
 
-// The planned job routes of PLAN-RUN-001 R1a: schemas/http.json freezes their shapes (marked x-planned, which
-// the route table already requires of a key with no row) and the three codes they add, until R1c serves them.
-var _ = Describe("The planned job routes against schemas/http.json", func() {
+// The job shapes of schemas/http.json, frozen by PLAN-RUN-001 R1a and served since R1c.1 (jobs_test.go drives
+// the routes), and the three codes they add.
+var _ = Describe("The job shapes against schemas/http.json", func() {
 	var (
 		doc      map[string]any
 		validate func(key string, v any) error
@@ -49,16 +49,7 @@ var _ = Describe("The planned job routes against schemas/http.json", func() {
 		Entry("a null job_id", "session-cancel-request", `{"job_id":null}`),
 	)
 
-	Describe("the request bodies", func() {
-		It("rejects a client-chosen job_id as an unknown field", func() {
-			err := decodeStrict(strings.NewReader(`{"command_id":"c1","job_id":"j1"}`), &jobRequestBody{})
-			Expect(err).To(MatchError(ContainSubstring(`"job_id"`)))
-		})
-		It("decodes the wire names into the typed command", func() {
-			var req jobRequestBody
-			must(decodeStrict(strings.NewReader(`{"command_id":"c1","message":"hi","budget":5,"max_tokens":9,"max_turns":3}`), &req))
-			Expect(req).To(Equal(jobRequestBody{CommandID: "c1", Message: "hi", Budget: 5, MaxTokens: 9, MaxTurns: 3}))
-		})
+	Describe("the cancel request body", func() {
 		DescribeTable("keeps a present job_id apart from an absent one",
 			func(body string) {
 				var req cancelRequestBody

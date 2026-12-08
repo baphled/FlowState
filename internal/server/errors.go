@@ -13,6 +13,12 @@ import (
 // reservation_unsettled and names the cancelled status in a structured field.
 var ErrReservationUnsettled = errors.New("reservation_unsettled")
 
+// ErrServeClosing is returned, wrapped or bare, by a job port whose job registry is shutting down or was shut
+// down (PLAN-RUN-001 R1c.2's adapter answers it for the registry's own closed error). Every route renders it as
+// 503 unavailable with this text, never a wrapper's: a client learns to retry later, and no detail of the
+// registry rides the answer.
+var ErrServeClosing = errors.New("server is shutting down")
+
 // statusByCode maps the error-code set onto HTTP statuses (ADR-011 D11 added session_busy and
 // ADR-012 D7 hook_refused and hook_stop to the set in specs/CLI-AND-API-CONTRACT.md §2, which is
 // outside the repository, as ADR-013 D10 adds skill_required, a failed-terminal limit code like
@@ -45,11 +51,38 @@ func (s *Server) writeErrorStatus(w http.ResponseWriter, status int, code, messa
 
 // writeError renders err as the contract {code,message} body; a read
 // cancelled by a client disconnect writes nothing and one cancelled by
-// shutdown is 503 "unavailable" (see cancelAware). The
-// injected ErrCode governs the code; an empty or unknown code for a
-// non-nil error is remapped onto internal (→ 500) explicitly instead
-// of leaning on statusFor's fallback arm.
+// shutdown, or a port that is closing (ErrServeClosing), is 503
+// "unavailable" (see cancelAware). The injected ErrCode governs the
+// code; an empty or unknown code for a non-nil error is remapped onto
+// internal (→ 500) explicitly instead of leaning on statusFor's
+// fallback arm.
 func (s *Server) writeError(w http.ResponseWriter, err error) {
+	s.writeErrorBy(w, err, s.errorBody)
+}
+
+// writeJobError is writeError for the job routes, whose durable job codes
+// never carry a port error's own text (see jobErrorBody).
+func (s *Server) writeJobError(w http.ResponseWriter, err error) {
+	s.writeErrorBy(w, err, s.jobErrorBody)
+}
+
+// errorBody is the contract body writeError answers for a port's error:
+// the code the injected ErrCode names, internal for an empty or unknown
+// one, and the error's own text.
+func (s *Server) errorBody(err error) apiError {
+	code := s.ports.ErrCode(err)
+	if _, known := statusByCode[code]; !known {
+		code = "internal"
+	}
+	return apiError{Code: code, Message: err.Error()}
+}
+
+// writeErrorBy is the renderer behind writeError and writeJobError: the
+// body resolve gives err, answered with the status of its code. A read
+// cancelled by a client disconnect writes nothing, and one cancelled by
+// shutdown, or a port that is closing, is 503 "unavailable" with the
+// cause's own text, whatever resolve would say.
+func (s *Server) writeErrorBy(w http.ResponseWriter, err error, resolve func(error) apiError) {
 	if errors.Is(err, errClientGone) { // nobody is left to read an answer
 		return
 	}
@@ -57,11 +90,12 @@ func (s *Server) writeError(w http.ResponseWriter, err error) {
 		s.writeErrorStatus(w, http.StatusServiceUnavailable, "unavailable", err.Error())
 		return
 	}
-	code := s.ports.ErrCode(err)
-	if _, known := statusByCode[code]; !known {
-		code = "internal"
+	if errors.Is(err, ErrServeClosing) {
+		s.writeErrorStatus(w, http.StatusServiceUnavailable, "unavailable", ErrServeClosing.Error())
+		return
 	}
-	s.writeErrorStatus(w, statusFor(code), code, err.Error())
+	body := resolve(err)
+	s.writeErrorStatus(w, statusFor(body.Code), body.Code, body.Message)
 }
 
 // errClientGone and errShuttingDown classify a read that was cut short
@@ -123,6 +157,8 @@ func cancelAware(p Ports) Ports {
 	if p.EventsPage != nil { // nil stays nil: the snapshot route's EventsAfter fallback, not a gap to wrap
 		p.EventsPage = guardFour(p.EventsPage)
 	}
+	// The job ports are not wrapped either: they run on a detached context (writeContext), and a nil
+	// one stays nil for the job routes' unwired-port 500 instead of becoming a closure that panics.
 	return p
 }
 

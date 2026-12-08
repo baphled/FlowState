@@ -42,8 +42,10 @@ const probeTimeout = 5 * time.Second
 var probeBodies = map[string]string{
 	"POST /sessions":              `{"provider":"z.ai","model":"glm-5.3","task":"probe"}`,
 	"POST /sessions/{id}/run":     `{"max_turns":3}`,
+	"POST /sessions/{id}/cancel":  `{"job_id":"probe-job"}`,
 	"POST /sessions/{id}/budget":  `{"pool":100}`,
 	"POST /sessions/{id}/message": `{"from":"probe","body":"hello"}`,
+	"POST /sessions/{id}/jobs":    `{"command_id":"probe.1"}`,
 	"POST /swarm/validate":        `{"path":"demo.swarm"}`,
 	"POST /swarm/run":             `{"parent":"` + probeID + `","path":"demo.swarm","budget":100}`,
 	"POST /receipt/validate":      `{"path":"receipt.json"}`,
@@ -112,7 +114,8 @@ func rowKey(row Route) string { return row.Method + " " + row.Pattern }
 
 // probeRequest builds the request that drives row through Handler(): the
 // pattern with {id} replaced by probeID and the row's probe body, which must
-// validate against the row's request key, when the row reads one.
+// validate against the row's request key, when the row reads one, sent as
+// application/json the way a client sends a JSON body.
 func probeRequest(row Route, validate func(key string, v any) error) (*http.Request, error) {
 	body := ""
 	if row.Request != "" {
@@ -127,7 +130,11 @@ func probeRequest(row Route, validate func(key string, v any) error) (*http.Requ
 	target := strings.ReplaceAll(row.Pattern, "{id}", probeID)
 	ctx, cancel := context.WithTimeout(context.Background(), probeTimeout)
 	DeferCleanup(cancel)
-	return httptest.NewRequest(row.Method, target, strings.NewReader(body)).WithContext(ctx), nil
+	req := httptest.NewRequest(row.Method, target, strings.NewReader(body)).WithContext(ctx)
+	if row.Request != "" {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	return req, nil
 }
 
 // consolePattern is the /ui/ row's pattern: the one document route, which
