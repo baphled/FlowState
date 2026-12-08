@@ -39,6 +39,11 @@ var (
 	// session is not currently paused.
 	ErrNotPaused = errors.New("store: session is not paused")
 
+	// ErrNotCompleted is returned when ReopenWith is called on a writer
+	// whose session is not currently stored as completed; nothing was
+	// appended or changed.
+	ErrNotCompleted = errors.New("store: session is not completed")
+
 	// ErrDrainSessionMismatch rejects a steering drain that names a
 	// session other than the one the event writer owns.
 	ErrDrainSessionMismatch = errors.New("store: drain session is not the writer's session")

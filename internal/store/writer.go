@@ -320,6 +320,68 @@ func (w *EventWriter) Resume(ctx context.Context) error {
 	return nil
 }
 
+// ReopenWith appends a caller-supplied event and moves a session stored
+// as completed to active in one transaction, returning the committed
+// seq. It is the atomic reopen of a follow-up message: the caller holds
+// the run lease (ADR-011) and uses this writer, so the method takes no
+// lease and never opens a second writer.
+//
+// Only the stored status decides. A session not stored as completed
+// returns ErrNotCompleted; the guarded status move and the append share
+// one transaction, so neither persists without the other. Actor and type
+// are validated as Append validates them, before any read or write, and
+// a closed writer returns ErrClosed. Cancellation behaves as in Append:
+// a context that is already done refuses before anything is written and
+// once the transaction has started it is not interrupted, so the next
+// seq advances only after the commit. A success clears the writer's
+// paused flag; a refusal leaves it untouched.
+func (w *EventWriter) ReopenWith(ctx context.Context, actor, typ string, payload any) (int64, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.closed || w.store == nil || w.store.db == nil {
+		return -1, ErrClosed
+	}
+	if actor == "" {
+		return -1, ErrEmptyActor
+	}
+	if typ == "" {
+		return -1, ErrEmptyType
+	}
+	seq := w.next
+	if err := ctx.Err(); err != nil {
+		return -1, fmt.Errorf("reopen event seq %d: %w", seq, err)
+	}
+	txCtx := context.WithoutCancel(ctx)
+	txErr := w.store.gdb.WithContext(txCtx).Transaction(func(tx *gorm.DB) error {
+		if err := w.insertEvent(txCtx, tx, seq, actor, typ, payload); err != nil {
+			return err
+		}
+		return w.activateIfCompleted(txCtx, tx)
+	})
+	if txErr != nil {
+		return -1, txErr
+	}
+	w.next++
+	w.paused = false
+	return seq, nil
+}
+
+// activateIfCompleted moves the session from stored status completed to
+// active inside tx; a session not stored as completed yields
+// ErrNotCompleted so the caller's transaction rolls back.
+func (w *EventWriter) activateIfCompleted(ctx context.Context, tx *gorm.DB) error {
+	q := tx.WithContext(ctx).Model(&sessionRow{}).
+		Where(map[string]any{"id": w.session, "status": "completed"}).
+		Updates(map[string]any{"status": "active", "updated_at_utc": iso(time.Now().UTC())})
+	if q.Error != nil {
+		return fmt.Errorf("set status active: %w", q.Error)
+	}
+	if q.RowsAffected == 0 {
+		return fmt.Errorf("%w: session %s", ErrNotCompleted, w.session)
+	}
+	return nil
+}
+
 // NextSeq reports the next seq this writer will assign.
 func (w *EventWriter) NextSeq() int64 { return w.next }
 
