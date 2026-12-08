@@ -49,10 +49,11 @@ type JobRegistryConfig struct {
 // session's log and run by the harness on a context of this registry, never a caller's, until it ends. The
 // registry lends it the ADR-011 run lease and one cap slot and takes both back when its runner returns. It is
 // not a daemon: it holds no session between jobs, recovers nothing until a command arrives, and ends with the
-// process, ending every job when it is stopped.
+// process, interrupting every job at Shutdown.
 //
-// Every job's context is a child of one root context, which stop cancels through cancel; spawn derives the
-// children and holds the root, so that no field carries a context.
+// Every job's context is a child of one root context, which Shutdown cancels through cancel; spawn derives the
+// children and holds the root, so that no field carries a context. Each live job is held in live, by its
+// session, from its launch until its runner has returned: a Cancel finds it there and waits on its done.
 //
 // The zero value is not a registry: build one with NewJobRegistry. Every method is safe for concurrent use.
 type JobRegistry struct {
@@ -65,11 +66,20 @@ type JobRegistry struct {
 	limit    int
 	cancel   context.CancelCauseFunc
 	spawn    func() (context.Context, context.CancelCauseFunc)
-	wg       sync.WaitGroup
 	gate     chan struct{}
 	mu       sync.Mutex
 	closing  bool
 	inUse    int
+	live     map[string]*liveJob
+}
+
+// liveJob is a session's running job as the registry holds it: the job it runs, the function that ends its
+// context and the channel its runner closes once the job's end is recorded and its lease and slot given back.
+// The runner is the only closer of done.
+type liveJob struct {
+	job    Job
+	cancel context.CancelCauseFunc
+	done   chan struct{}
 }
 
 // storeJobLog is the JobLogReader over the store: a session's jobs are derived from its event log, nowhere else.

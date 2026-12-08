@@ -774,3 +774,51 @@ var _ = Describe("The protected hook trees of a session run (ADR-012 D20)", func
 		})
 	})
 })
+
+var _ = Describe("A loop run cut short by its context's cause", func() {
+	var (
+		st     *store.Store
+		sess   *store.Session
+		dbPath string
+	)
+	// cut runs the loop and cancels it with cause as its first stream begins.
+	cut := func(cause error) error {
+		cctx, cancel := context.WithCancelCause(context.Background())
+		defer cancel(nil)
+		_, err := RunSessionExecLoop(cctx, st, dbPath, sess, &cancelOnStream{n: 1, cancel: func() { cancel(cause) }},
+			SessionExecLoopRequest{Lease: heldSessionLease(st, sess)})
+		return err
+	}
+	BeforeEach(func() {
+		st, sess = execLoopSeed()
+		DeferCleanup(func() { _ = st.Close() })
+		dbPath = filepath.Join(GinkgoT().TempDir(), "cut.db")
+	})
+	It("answers ErrJobShutdown, not ErrSessionCancelled, when the job registry's shutdown is the cause", func() {
+		Expect(cut(ErrJobShutdown)).To(MatchError(ErrJobShutdown))
+	})
+	It("records session.interrupted with the reason shutdown for that cause", func() {
+		_ = cut(ErrJobShutdown)
+		Expect(payloadFieldText(eventsOfType(st, sess.ID, TypeSessionInterrupted)[0].PayloadJSON, "reason")).To(Equal(ReasonShutdown))
+	})
+	It("leaves the session active for that cause", func() {
+		_ = cut(ErrJobShutdown)
+		Expect(statusOf(st, sess.ID)).To(Equal("active"))
+	})
+	It("writes no session.cancelled for that cause", func() {
+		_ = cut(ErrJobShutdown)
+		Expect(eventsOfType(st, sess.ID, session.TypeSessionCancelled)).To(BeEmpty())
+	})
+	It("keeps answering ErrSessionCancelled for a synchronous run cancelled with the reason shutdown", func() {
+		Expect(cut(&CancelCause{Reason: ReasonShutdown})).To(MatchError(ErrSessionCancelled))
+	})
+	DescribeTable("keeps cancelling the session for every other cause",
+		func(cause error) {
+			_ = cut(cause)
+			Expect(statusOf(st, sess.ID)).To(Equal("cancelled"))
+		},
+		Entry("the `shutdown` reason of a synchronous run", &CancelCause{Reason: ReasonShutdown}),
+		Entry("a signal", &CancelCause{Reason: "sigterm"}),
+		Entry("a plain cancellation", nil),
+	)
+})
