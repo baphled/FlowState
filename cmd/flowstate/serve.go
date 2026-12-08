@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/baphled/flowstate/internal/app"
 	"github.com/baphled/flowstate/internal/server"
@@ -15,6 +16,14 @@ import (
 
 // defaultServeAddr is the loopback-only default listen address.
 const defaultServeAddr = "127.0.0.1:7600"
+
+// jobShutdownWait bounds the end of `flowstate serve`: once its listener has drained (5 s), serve waits this long
+// for its live jobs to record session.interrupted and give back their leases (PLAN-RUN-001 R1c.2, D6 b2). A
+// stopped job needs only a cancelled provider call, or a killed hook (a 3 s grace), and one store write, so 5 s
+// leaves slack and keeps the whole stop inside 10 s, the common supervisor budget. A job still running when the
+// wait ends is left accepted: serve exits 1 (see serveExit) and the next command on its session records it
+// process_lost, as after a crash.
+const jobShutdownWait = 5 * time.Second
 
 func routeServe(ctx context.Context, args []string, stdout, stderr *os.File) int {
 	addr, fl := defaultServeAddr, &flags{db: defaultDBPath}
@@ -73,10 +82,11 @@ func checkServeExposure(addr, token string) error {
 		"bind a loopback address such as %s, or set %s", app.ErrUsage, addr, defaultServeAddr, server.TokenEnv)
 }
 
-// cmdServe implements `flowstate serve`: one shared store, one listener,
-// graceful shutdown on ctx cancellation. The store opens before any listener,
+// cmdServe implements `flowstate serve`: one shared store, one job registry and one
+// listener, graceful shutdown on ctx cancellation. The store opens before any listener,
 // so a database failure exits 4 config_invalid without serving; the address
-// is emitted as one JSON line.
+// is emitted as one JSON line. After the listener has drained, every live job is
+// stopped and waited for before the deferred store close (serveExit).
 func cmdServe(ctx context.Context, fl *flags, addr string, stdout, stderr *os.File) int {
 	if xerr := checkServeExposure(addr, os.Getenv(server.TokenEnv)); xerr != nil {
 		writeError(stderr, xerr)
@@ -97,11 +107,29 @@ func cmdServe(ctx context.Context, fl *flags, addr string, stdout, stderr *os.Fi
 		writeError(stderr, werr)
 		return exitCodeFor(werr)
 	}
-	if serr := server.New(servePorts(st, fl)).Serve(ctx, ln); serr != nil {
+	ports, jobs := withJobPorts(servePorts(st, fl), st, fl)
+	return serveExit(server.New(ports).Serve(ctx, ln), jobs, stderr)
+}
+
+// serveExit ends one serve once Serve has returned serr. The HTTP result is reported first; then every live job is
+// stopped and waited for, on a fresh context bounded by jobShutdownWait, before the caller's deferred store close:
+// a job records its end through a store that is still open (the R1b dispatch, decision 4). A job that has not
+// stopped by the end of the wait is reported and makes serve exit 1 (internal, as exitCodeFor classifies the
+// deadline): it stays accepted, and the next command on its session records it process_lost.
+func serveExit(serr error, jobs *app.JobRegistry, stderr *os.File) int {
+	code := exitOK
+	if serr != nil {
 		writeError(stderr, serr)
-		return exitCodeFor(serr)
+		code = exitCodeFor(serr)
 	}
-	return exitOK
+	ctx, cancel := context.WithTimeout(context.Background(), jobShutdownWait)
+	defer cancel()
+	if jerr := jobs.Shutdown(ctx); jerr != nil {
+		writeError(stderr, fmt.Errorf("job shutdown: %w: %d job(s) did not stop; "+
+			"the next command on their sessions records them process_lost", jerr, jobs.InUse()))
+		code = exitCodeFor(jerr)
+	}
+	return code
 }
 
 // servePorts maps the app session surface onto the server DTO ports;
