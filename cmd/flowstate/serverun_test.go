@@ -15,6 +15,7 @@ import (
 	"runtime"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -290,6 +291,351 @@ var _ = Describe("Serve run wiring", func() {
 	})
 })
 
+// serveJSONReq is serveReq for the job routes, which accept a body only as application/json.
+func serveJSONReq(method, url, body string) *http.Response {
+	req, err := http.NewRequest(method, url, strings.NewReader(body))
+	must(err)
+	req.Header.Set("Content-Type", "application/json")
+	res, err := http.DefaultClient.Do(req)
+	must(err)
+	DeferCleanup(func() { _ = res.Body.Close() })
+	return res
+}
+
+// jobState reads the state of the session's job, the only one it has, through its jobs route.
+func jobState(base, id string) string {
+	var jobs []struct {
+		State string `json:"state"`
+	}
+	res := serveReq(http.MethodGet, base+"/sessions/"+id+"/jobs", "")
+	defer func() { _ = res.Body.Close() }()
+	serveJSON(res, &jobs)
+	return jobs[0].State
+}
+
+// stallJob posts a job to the session at base and returns its id once the job is stalled in the fake
+// provider's stream, the point where it is live.
+func stallJob(base, id string, arrived <-chan struct{}) string {
+	var job struct {
+		JobID string `json:"job_id"`
+	}
+	started := serveJSONReq(http.MethodPost, base+"/sessions/"+id+"/jobs", `{"command_id":"stalled"}`)
+	defer func() { _ = started.Body.Close() }()
+	serveJSON(started, &job)
+	select {
+	case <-arrived:
+	case <-time.After(10 * time.Second):
+		panic("provider request not observed")
+	}
+	return job.JobID
+}
+
+var _ = Describe("Serve job wiring", func() {
+	var base, id string
+	BeforeEach(func() {
+		var halt func() int
+		base, id, halt = bootSeededSession()
+		DeferCleanup(func() { mustExit(halt()) })
+	})
+
+	It("answers an unknown session with 404", func() {
+		res := serveJSONReq(http.MethodPost, base+"/sessions/01a1f000-0000-4000-8000-00000000dead/jobs", `{"command_id":"nowhere"}`)
+		Expect(res.StatusCode).To(Equal(http.StatusNotFound))
+	})
+
+	Context("a job started on a seeded session", func() {
+		var status int
+		var sessionID, commandID string
+		BeforeEach(func() {
+			withFakeZai(fakeZaiServer(stopChunk))
+			var job struct {
+				SessionID string `json:"session_id"`
+				CommandID string `json:"command_id"`
+			}
+			res := serveJSONReq(http.MethodPost, base+"/sessions/"+id+"/jobs", `{"command_id":"greet-1"}`)
+			status = res.StatusCode
+			serveJSON(res, &job)
+			sessionID, commandID = job.SessionID, job.CommandID
+		})
+		It("answers 202 with the job it accepted", func() { Expect(status).To(Equal(http.StatusAccepted)) })
+		It("answers with a job of the path session", func() { Expect(sessionID).To(Equal(id)) })
+		It("answers with the command it was given", func() { Expect(commandID).To(Equal("greet-1")) })
+		It("completes the job against the fake provider", func() {
+			Eventually(func() string { return jobState(base, id) }).
+				WithTimeout(10 * time.Second).WithPolling(50 * time.Millisecond).Should(Equal("completed"))
+		})
+	})
+
+	Context("a job cancelled while its provider stalls", func() {
+		var status int
+		var row struct {
+			Status string `json:"status"`
+		}
+		BeforeEach(func() {
+			srv, arrived := e2eStallProvider()
+			withFakeZai(srv)
+			jobID := stallJob(base, id, arrived)
+			res := serveJSONReq(http.MethodPost, base+"/sessions/"+id+"/cancel", `{"job_id":"`+jobID+`"}`)
+			status = res.StatusCode
+			serveJSON(res, &row)
+		})
+		It("answers 200, not 500", func() { Expect(status).To(Equal(http.StatusOK)) })
+		It("answers with the session row read after the job's end is recorded", func() {
+			Expect(row.Status).To(Equal("cancelled"))
+		})
+		It("records the job cancelled", func() { Expect(jobState(base, id)).To(Equal("cancelled")) })
+	})
+
+	Context("a job stalled when serve stops", func() {
+		var code int
+		var db, id string
+		// stopDuringStalledJob boots serve on a fresh database, stalls a job on its session and stops serve; the
+		// stop runs even when the setup below it fails, so no serve is left running.
+		stopDuringStalledJob := func() (code int, db, id string) {
+			srv, arrived := e2eStallProvider()
+			withFakeZai(srv)
+			var base string
+			var stop func() int
+			base, id, db, stop = bootSeededProviderSession("z.ai")
+			defer func() { code = stop() }()
+			stallJob(base, id, arrived)
+			return code, db, id
+		}
+		BeforeEach(func() { code, db, id = stopDuringStalledJob() })
+		It("exits 0", func() { Expect(code).To(Equal(0)) })
+		It("records session.interrupted with the reason shutdown", func() {
+			Expect(eventReason(db, id, "session.interrupted")).To(Equal("shutdown"))
+		})
+		It("leaves the session active", func() { Expect(compactStatus(db, id)).To(Equal("active")) })
+	})
+})
+
+// serveProcess starts the built binary's serve on db against the fake provider at providerURL and returns its
+// base URL once it has reported its listen address. done yields the process's exit code once and sig sends it
+// SIGTERM; cleanup kills a process a spec leaves running.
+func serveProcess(providerURL, db string) (base string, done <-chan int, sig func()) {
+	cmd := e2eExecCommand(e2eBin, "serve", "--addr", "127.0.0.1:0", "--db", db)
+	cmd.Env = e2eEnv(providerURL)
+	outR, outW, err := os.Pipe()
+	must(err)
+	cmd.Stdout, cmd.Stderr = outW, outW
+	must(cmd.Start())
+	DeferCleanup(func() { _ = cmd.Process.Kill(); _ = outR.Close() })
+	exit := make(chan int, 1)
+	go func() { _ = outW.Close(); exit <- e2eExitCode(cmd.Wait()) }()
+	line, err := bufio.NewReader(outR).ReadString('\n')
+	must(err)
+	var listen struct {
+		Listen string `json:"listen"`
+	}
+	must(json.Unmarshal([]byte(line), &listen))
+	return "http://" + listen.Listen, exit, func() { must(cmd.Process.Signal(syscall.SIGTERM)) }
+}
+
+// holdStoreWrites takes the write lock of the database at db from a second connection and returns the func that
+// gives it back: until then a serve on that database cannot record an event.
+func holdStoreWrites(db string) (release func()) {
+	conn, err := sql.Open("sqlite", db)
+	must(err)
+	DeferCleanup(func() { _ = conn.Close() }) // also gives the lock back if a spec never did
+	tx, err := conn.BeginTx(context.Background(), nil)
+	must(err)
+	_, err = tx.Exec(`UPDATE sessions SET status = status WHERE id IN (SELECT id FROM sessions LIMIT 1)`)
+	must(err)
+	return func() { must(tx.Rollback()) }
+}
+
+var _ = Describe("Serve job shutdown on SIGTERM", func() {
+	if runtime.GOOS == "windows" {
+		// A Windows process cannot be sent SIGTERM (os.Process.Signal answers os.Kill only there), so these
+		// specs exist only where the signal does; the stop itself is serve's context cancellation, which the
+		// in-process "a job stalled when serve stops" specs cover on every platform.
+		return
+	}
+	// stalledServe runs the built binary on a fresh database with one session whose job is stalled in the
+	// provider's stream, so a job is live when the signal arrives.
+	stalledServe := func() (id, db string, done <-chan int, sig func()) {
+		srv, arrived := e2eStallProvider()
+		db = filepath.Join(GinkgoT().TempDir(), "serve.db")
+		id = e2eNewSession(srv.URL, db)
+		var base string
+		base, done, sig = serveProcess(srv.URL, db)
+		stallJob(base, id, arrived)
+		return id, db, done, sig
+	}
+	// awaitExit reads the process's exit code and fails the setup if it has not exited within limit.
+	awaitExit := func(done <-chan int, limit time.Duration) int {
+		select {
+		case code := <-done:
+			return code
+		case <-time.After(limit):
+		}
+		panic("serve did not exit")
+	}
+
+	Context("a job is stalled when SIGTERM arrives", func() {
+		var code int
+		var took time.Duration
+		var db, id string
+		BeforeEach(func() {
+			var done <-chan int
+			var sig func()
+			id, db, done, sig = stalledServe()
+			sent := time.Now()
+			sig()
+			code = awaitExit(done, jobShutdownWait+10*time.Second)
+			took = time.Since(sent)
+		})
+		It("exits 0", func() { Expect(code).To(Equal(0)) })
+		It("exits inside the job shutdown wait", func() {
+			Expect(took).To(BeNumerically("<", jobShutdownWait))
+		})
+		It("records session.interrupted with the reason shutdown", func() {
+			Expect(eventReason(db, id, "session.interrupted")).To(Equal("shutdown"))
+		})
+		It("leaves the session active", func() { Expect(compactStatus(db, id)).To(Equal("active")) })
+	})
+
+	Context("the wait ends while a job cannot record its end", func() {
+		var code, next int
+		var db, id string
+		BeforeEach(func() {
+			var done <-chan int
+			var sig func()
+			id, db, done, sig = stalledServe()
+			release := holdStoreWrites(db)
+			sig()
+			code = awaitExit(done, 30*time.Second)
+			release()
+			// The next start on the same database: a command on the session that lost its job.
+			base, stop := serveBootAt(db, nil)
+			DeferCleanup(func() { mustExit(stop()) })
+			withFakeZai(fakeZaiServer(stopChunk))
+			next = serveJSONReq(http.MethodPost, base+"/sessions/"+id+"/jobs", `{"command_id":"after-restart"}`).StatusCode
+		})
+		It("exits 1", func() { Expect(code).To(Equal(1)) })
+		It("records the lost job process_lost at the next start", func() {
+			Expect(eventReason(db, id, "session.interrupted")).To(Equal("process_lost"))
+		})
+		It("accepts the next command on the session", func() { Expect(next).To(Equal(http.StatusAccepted)) })
+	})
+})
+
+var _ = Describe("Serve job ports of a registry that is shutting down", func() {
+	var ts *httptest.Server
+	var st *app.Store
+	var jobs *app.JobRegistry
+	var db, id string
+	BeforeEach(func() {
+		db = filepath.Join(GinkgoT().TempDir(), "serve.db")
+		var err error
+		st, err = app.OpenStore(db)
+		must(err)
+		DeferCleanup(func() { must(st.Close()) })
+		// A provider that resolves: the registry refuses a closing registry only once a start has resolved its
+		// session's streamer and taken the run lease, so a start must get that far to meet the refusal.
+		withFakeZai(fakeZaiServer(stopChunk))
+		sess, err := app.CreateSession(context.Background(), st, "z.ai", "glm-5.3", app.DefaultHarness, "3f7a", "greet")
+		must(err)
+		id = sess.ID
+		var ports server.Ports
+		ports, jobs = withJobPorts(server.Ports{ErrCode: app.ErrorCode}, st, &flags{db: db})
+		ts = httptest.NewServer(server.New(ports).Handler())
+		DeferCleanup(ts.Close)
+	})
+
+	Context("after Shutdown has returned", func() {
+		var status int
+		var body struct {
+			Code string `json:"code"`
+		}
+		BeforeEach(func() {
+			must(jobs.Shutdown(context.Background()))
+			res := serveJSONReq(http.MethodPost, ts.URL+"/sessions/"+id+"/jobs", `{"command_id":"late"}`)
+			status = res.StatusCode
+			serveJSON(res, &body)
+		})
+		It("answers a start 503 unavailable, not 500", func() {
+			Expect(status).To(Equal(http.StatusServiceUnavailable))
+		})
+		It("names the code unavailable", func() { Expect(body.Code).To(Equal("unavailable")) })
+	})
+
+	Context("while a job is still recording its end", func() {
+		var status int
+		BeforeEach(func() {
+			srv, arrived := e2eStallProvider()
+			withFakeZai(srv)
+			jobID := stallJob(ts.URL, id, arrived)
+			release := holdStoreWrites(db)
+			ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+			defer cancel()
+			if err := jobs.Shutdown(ctx); err == nil { // the job must still be live for the cancel to meet it
+				panic("the stalled job stopped although the store was locked")
+			}
+			status = serveJSONReq(http.MethodPost, ts.URL+"/sessions/"+id+"/cancel", `{"job_id":"`+jobID+`"}`).StatusCode
+			release()
+			must(jobs.Shutdown(context.Background())) // lets the job finish recording before the store closes
+		})
+		It("answers a cancel 503 unavailable, not 500", func() {
+			Expect(status).To(Equal(http.StatusServiceUnavailable))
+		})
+	})
+})
+
+// httpSchemaEnum reads the enum at path (member by member) inside the named schema of schemas/http.json.
+func httpSchemaEnum(key string, path ...string) []string {
+	raw, err := os.ReadFile(filepath.Join("..", "..", "schemas", "http.json"))
+	must(err)
+	var schemas map[string]map[string]any
+	must(json.Unmarshal(raw, &schemas))
+	var node any = schemas[key]
+	for _, member := range path {
+		object, _ := node.(map[string]any)
+		node = object[member]
+	}
+	enums, _ := node.([]any)
+	out := make([]string, len(enums))
+	for i, value := range enums {
+		out[i], _ = value.(string)
+	}
+	return out
+}
+
+var _ = Describe("Serve job contract drift", func() {
+	// appJobStates are the app's job states, in the order the schema lists them.
+	appJobStates := func() []string {
+		return []string{string(app.JobAccepted), string(app.JobPaused), string(app.JobCompleted),
+			string(app.JobFailed), string(app.JobCancelled), string(app.JobInterrupted)}
+	}
+
+	DescribeTable("pins the http.json job state enum to app.JobState",
+		func(key string, path ...string) { Expect(httpSchemaEnum(key, path...)).To(Equal(appJobStates())) },
+		Entry("of session-job", "session-job", "properties", "state", "enum"),
+		Entry("of each session-jobs item", "session-jobs", "items", "properties", "state", "enum"))
+
+	DescribeTable("answers the app's fixed job error as the server's constant message",
+		func(err error) {
+			ports := server.Ports{
+				StartJob: func(context.Context, string, server.JobCommand) (server.Job, error) {
+					return server.Job{}, err
+				},
+				ErrCode: app.ErrorCode}
+			ts := httptest.NewServer(server.New(ports).Handler())
+			DeferCleanup(ts.Close)
+			var body struct {
+				Message string `json:"message"`
+			}
+			serveJSON(serveJSONReq(http.MethodPost, ts.URL+"/sessions/01a1f000-0000-4000-8000-00000000dead/jobs",
+				`{"command_id":"c"}`), &body)
+			Expect(body.Message).To(Equal(err.Error()))
+		},
+		Entry("job_not_found", app.ErrJobNotFound),
+		Entry("command_conflict", app.ErrCommandConflict),
+		Entry("session_busy", &app.SessionJobBusy{}),
+		Entry("job_cap_reached", app.ErrJobCapReached))
+})
+
 var _ = Describe("Serve creation wiring", func() {
 	It("creates a session answering the session-new shape", func() {
 		base, stop := serveBoot(nil)
@@ -477,13 +823,19 @@ var _ = Describe("Serve run failure classification", func() {
 // cancelledReason replays one session's log from the database and returns
 // the reason on its session.cancelled event ("" when there is none).
 func cancelledReason(db, id string) string {
+	return eventReason(db, id, "session.cancelled")
+}
+
+// eventReason is cancelledReason for any event type that carries a reason: the reason on the session's first
+// event of that type ("" when there is none).
+func eventReason(db, id, eventType string) string {
 	st, err := app.OpenStore(db)
 	must(err)
 	defer func() { must(st.Close()) }()
 	events, err := st.Replay(context.Background(), id)
 	must(err)
 	for _, e := range events {
-		if e.Type != "session.cancelled" {
+		if e.Type != eventType {
 			continue
 		}
 		var payload struct {

@@ -118,9 +118,16 @@ The durable job routes of PLAN-RUN-001 are served through `handleSessions` behin
 `server.Ports`: `POST /sessions/{id}/jobs` takes a `session-job-request` and answers 202 `session-job`, and
 `GET /sessions/{id}/jobs` answers the `session-jobs` array, oldest first. `POST /sessions/{id}/cancel` with a
 JSON body naming a `job_id` cancels that job and answers the session row; with no body it still cancels the
-whole session. The binary binds no job port until the serve wiring packet (R1c.2) lands, so until then both
-`/jobs` routes and a cancel naming a job answer 500 `internal` "job port not wired", and only a body-less
-cancel works.
+whole session. `flowstate serve` binds all three to one job registry it builds from its store and configuration
+(PLAN-RUN-001 R1c.2): a job runs on its session's provider under the allowlist, workdir, agent, hook, skill and
+compaction settings of that serve, within the limits of its command. On SIGTERM the listener drains first; serve
+then stops every live job and waits up to 5 s for all of them to record `session.interrupted` (reason `shutdown`,
+the session left `active`) before the store closes. A job that has not recorded its end by then is left accepted:
+serve exits 1, and the next command on its session records it `process_lost`, as after a crash. While the
+registry is shutting down, a start that would otherwise be accepted and a cancel of a job still recording its end
+answer 503 `unavailable`; a start refused for its own reason, an unknown session for instance, keeps that answer,
+and so does a cancel naming no live job. A composition root that binds no registry still answers 500 `internal`
+"job port not wired" on all three.
 A job body must be one JSON object sent as `Content-Type: application/json`, with each member spelled exactly
 as in `schemas/http.json`, given once and never null; anything else is 400 `usage` and starts or cancels
 nothing, where a cancel body used to be ignored. While `FLOWSTATE_SERVE_TOKEN` is unset, the two POST bodies
