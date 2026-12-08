@@ -217,12 +217,15 @@ class ApiTest(unittest.TestCase):
             self.call(self.good(**{"": FakeResponse(b"{}", status=204)}))
 
     def test_failures_neither_leak_the_token_nor_chain_the_cause(self):
-        for failure in (HTTPError(self.ROOT, 401, "denied", {}, None), RuntimeError(self.TOKEN)):
+        denied = HTTPError(self.ROOT, 401, "denied", {}, None)
+        self.addCleanup(denied.close)
+        for failure in (denied, RuntimeError(self.TOKEN)):
             with self.subTest(failure=failure), self.assertRaises(ReconcileError) as caught:
                 self.call(self.good(**{"": failure}), resolver=True)
             error = caught.exception
             self.assertNotIn(self.TOKEN, str(error) + repr(error))
             self.assertEqual((error.__cause__, error.__suppress_context__), (None, True))
+        self.assertTrue(denied.closed)  # _get closed the 401 it caught
 
     def test_branch_override_is_used_and_validated(self):
         self.assertEqual(resolve(config(), "hook", FakeTransport(), branch="rel").ref, "refs/heads/rel")
@@ -247,8 +250,9 @@ class RedirectTest(unittest.TestCase):
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
         url = "http://127.0.0.1:%d/start" % server.server_port
-        with self.assertRaises(HTTPError):
+        with self.assertRaises(HTTPError) as refused:
             LiveTransport()._get(url, "tok")
+        self.assertTrue(refused.exception.closed)  # closed here, not left to the collector
         self.assertEqual(seen, [("/start", "Bearer tok")])
 
 

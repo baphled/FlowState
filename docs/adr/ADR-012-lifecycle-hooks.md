@@ -40,7 +40,7 @@ earlier base `9dfddbb6` only `internal/tool/exec.go` differs (#481); every other
 Pi's behaviour is quoted from its installed documentation (`docs/extensions.md`,
 `docs/compaction.md`). Claude Code's and OpenCode's hook behaviour is **recalled** from memory, with no documentation
 at hand, and is marked as such; nothing in the decisions depends on a recalled detail being exact. This ADR is the
-production design for the "System One" capability whose definition of record is the archived JEV dossier, which says
+production design for the "System One" capability whose definition of record is the JEV dossier, which says
 the production design is not accepted; the endpoint facts come from that dossier and are marked where I could not
 check them.
 
@@ -781,7 +781,7 @@ true`, which stores the redacted state in `hook.result`.
 operator wrote them. Routing, model choice and the compaction trigger are candidates for later and would be separate
 ADRs, because each would change engine behaviour without an operator's file; none is built or promised here.
 
-**Status of the facts.** The endpoint and schema above come from the archived dossier and guide. What I checked on
+**Status of the facts.** The endpoint and schema above come from the dossier and guide. What I checked on
 2026-11-25: `ollama` 0.40.4 is installed and answering on `localhost:11434`; a POST of `{}` to `/v1/systemone` returns
 HTTP 400 `{"error":"model is required"}`, so the path exists on this build; `ollama list` shows `clef-flash:latest`
 (the model the guide verified) and **no `kev` model**. I ran no inference and pulled nothing, so I have not
@@ -1010,5 +1010,5 @@ Decisions the owner delegated are made above. What I cannot decide from the evid
   for amending the closed error-code set.
 - Pi's documentation: `docs/extensions.md` (events, `tool_call`, `tool_result`, handler composition, `project_trust`)
   and `docs/compaction.md`, in the Pi coding-agent package.
-- Archived JEV dossier `jev-definition-dossier-meta-2acfa1f73b7f.md` and `JEV-USAGE-GUIDE.md` (the definition of record
-  and the endpoint contract), in the Dropbox archive `Dev-Archive-2026-10-27/reference/`.
+- JEV dossier `jev-definition-dossier-meta-2acfa1f73b7f.md` and `JEV-USAGE-GUIDE.md` (the definition of record and
+  the endpoint contract), in the Dropbox pack, `/FlowState/Dev/requirements/`.

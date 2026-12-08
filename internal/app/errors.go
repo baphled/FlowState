@@ -50,6 +50,12 @@ const (
 	// or unjudgeable holder (store.ErrSessionBusy, *CompactLeaseHeld, ErrLeaseLive).
 	// A lease taken from a running holder mid-run (ErrExecLoopFenced) is not this code.
 	CodeSessionBusy = "session_busy"
+	// CodeJobNotFound marks a job ID the path session's log does not record, a job of another session included; HTTP 404.
+	CodeJobNotFound = "job_not_found"
+	// CodeCommandConflict marks a command_id already accepted with a different payload digest; HTTP 409.
+	CodeCommandConflict = "command_conflict"
+	// CodeJobCapReached marks the serve-wide cap of concurrent jobs reached: a retryable refusal, HTTP 429.
+	CodeJobCapReached = "job_cap_reached"
 )
 
 // ErrConfigInvalid marks configuration or database-open failures
@@ -117,6 +123,8 @@ func ErrorCode(err error) string {
 		return CodeSessionBusy
 	case errors.Is(err, store.ErrUnknownSession):
 		return CodeSessionMissing
+	case refusalCode(err) != "":
+		return refusalCode(err)
 	case errors.Is(err, store.ErrHashMismatch), errors.Is(err, store.ErrSeqGap), errors.Is(err, ErrInvalidCompaction):
 		return CodeReplayMismatch
 	case errors.Is(err, ErrProvider):

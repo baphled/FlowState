@@ -33,27 +33,22 @@ const MaxTurnsLimit int64 = 1000
 // function has returned, that is after the post-loop writers below. On success it appends the
 // terminal turn.end event and marks the session completed; on budget
 // exhaustion it pauses the session; on interruption it cancels the
-// session and returns ErrSessionCancelled. Provider failures keep the
-// loop's own failed-status recording.
+// session and returns ErrSessionCancelled, unless the job registry's
+// shutdown is the cause (ErrJobShutdown), when it records
+// session.interrupted, leaves the session active and returns ErrJobShutdown, and only while
+// req.Lease is still held (see finishSessionExecLoop).
+// Provider failures keep the loop's own failed-status recording.
 func RunSessionExecLoop(ctx context.Context, st *store.Store, dbPath string, sess *store.Session, streamer provider.Streamer, req SessionExecLoopRequest) (*ExecLoopResult, error) {
 	if err := checkSessionLease(sess, req.Lease); err != nil {
 		return nil, err
 	}
-	allowlist, err := loadToolAllowlist(ToolRequest{Allow: req.Allow, AllowFile: req.AllowFile})
+	allowlist, profiles, skills, err := checkExecLoopRequest(req)
 	if err != nil {
 		return nil, err
 	}
 	workdir := req.Workdir
 	if workdir == "" {
 		workdir = sessionWorkdir(dbPath, sess.ID)
-	}
-	profiles, skills, err := runProfilesAndSkills(req, allowlist)
-	if err != nil {
-		return nil, err
-	}
-	if req.RequireAllowlist && len(allowlist) == 0 {
-		return nil, fmt.Errorf("%w: the run has no tool allowlist; provide one with --allow, --allow-file or "+
-			"tool_allowlist in the config", session.ErrUsage)
 	}
 	if err := ensureDefaultWorkdir(req, workdir); err != nil {
 		return nil, err
@@ -94,12 +89,32 @@ func RunSessionExecLoop(ctx context.Context, st *store.Store, dbPath string, ses
 	}
 	res, err := RunExecLoop(ctx, cfg)
 	if err != nil {
-		return res, finishExecLoopState(ctx, st, sess, err)
+		return res, finishSessionExecLoop(ctx, st, sess, req.Lease, err)
 	}
 	if err := completeExecLoopRun(ctx, st, sess.ID, res.FinishReason); err != nil {
 		return res, err
 	}
 	return res, nil
+}
+
+// checkExecLoopRequest is what a loop run checks of its request before it reads the session's log or writes
+// anything: the allowlist loads, the agent scope loads its profiles and skills, and an allowlist is present
+// when one is required. It returns what it loaded, so the run reads nothing twice. The job registry refuses a
+// command with the same typed error (JobRegistry.Accept): a job is never accepted only to stop here.
+func checkExecLoopRequest(req SessionExecLoopRequest) ([]string, []agent.Profile, skillSet, error) {
+	allowlist, err := loadToolAllowlist(ToolRequest{Allow: req.Allow, AllowFile: req.AllowFile})
+	if err != nil {
+		return nil, nil, skillSet{}, err
+	}
+	profiles, skills, err := runProfilesAndSkills(req, allowlist)
+	if err != nil {
+		return nil, nil, skillSet{}, err
+	}
+	if req.RequireAllowlist && len(allowlist) == 0 {
+		return nil, nil, skillSet{}, fmt.Errorf("%w: the run has no tool allowlist; provide one with --allow, --allow-file or "+
+			"tool_allowlist in the config", session.ErrUsage)
+	}
+	return allowlist, profiles, skills, nil
 }
 
 // runProfilesAndSkills is what a run starts from besides its allowlist: its loaded profiles (runProfiles) and the
@@ -168,8 +183,30 @@ func sessionWorkdir(dbPath, sessionID string) string {
 	return filepath.Join(SessionWorkdirRoot(dbPath), sessionID)
 }
 
+// finishSessionExecLoop is finishExecLoopState for a run under lease. The shutdown arm appends
+// session.interrupted only while that lease is still the run's, as the job registry's settle
+// fences: a lease another owner has taken since appends nothing and leaves the run to the next
+// command's reconcile, as a lost one. The fence runs on a detached context, ctx being cancelled
+// by then. The budget and hook-stop arms never fence, as before.
+func finishSessionExecLoop(ctx context.Context, st *store.Store, sess *store.Session, lease ExecLease, err error) error {
+	if shutdownEndsRun(ctx, err) {
+		if ferr := lease.Fence(context.WithoutCancel(ctx)); ferr != nil {
+			return fmt.Errorf("%w: %w", ErrJobShutdown, ferr)
+		}
+	}
+	return finishExecLoopState(ctx, st, sess, err)
+}
+
+// shutdownEndsRun reports whether finishExecLoopState's shutdown arm ends a loop run that
+// returned err: the job registry's shutdown is the cause, and neither the budget nor a hook
+// stop, which that function decides first, ended the run.
+func shutdownEndsRun(ctx context.Context, err error) bool {
+	return errors.Is(context.Cause(ctx), ErrJobShutdown) && !errors.Is(err, ErrExecLoopBudget) && !errors.Is(err, ErrHookStop)
+}
+
 // finishExecLoopState records the contract terminal state for a
-// stopped loop run and returns the error the CLI should observe.
+// stopped loop run and returns the error the CLI should observe. A run
+// the job registry's shutdown cancelled is interrupted, never cancelled.
 func finishExecLoopState(ctx context.Context, st *store.Store, sess *store.Session, err error) error {
 	switch {
 	case errors.Is(err, ErrExecLoopBudget):
@@ -182,6 +219,8 @@ func finishExecLoopState(ctx context.Context, st *store.Store, sess *store.Sessi
 			return fmt.Errorf("%w: %w", err, perr)
 		}
 		return err
+	case shutdownEndsRun(ctx, err):
+		return interruptExecLoopRun(ctx, st, sess.ID)
 	case errors.Is(err, context.Canceled), ctx.Err() != nil:
 		if _, cerr := CancelSession(context.WithoutCancel(ctx), st, sess.ID); cerr != nil {
 			return fmt.Errorf("%w: %w", ErrSessionCancelled, cerr)
@@ -190,6 +229,31 @@ func finishExecLoopState(ctx context.Context, st *store.Store, sess *store.Sessi
 	default:
 		return err
 	}
+}
+
+// interruptExecLoopRun records session.interrupted (reason shutdown) for a
+// run the job registry's shutdown cut short and leaves the session as it is:
+// active and recoverable, like a run a crash lost. The write runs on a
+// detached context, as the cancellation writes do.
+func interruptExecLoopRun(ctx context.Context, st *store.Store, sessionID string) error {
+	if err := appendShutdownMarker(context.WithoutCancel(ctx), st, sessionID); err != nil {
+		return fmt.Errorf("%w: %w", ErrJobShutdown, err)
+	}
+	return ErrJobShutdown
+}
+
+// appendShutdownMarker records session.interrupted with the shutdown reason on sessionID, through
+// a writer of its own: the end of a run the registry's shutdown cut short, a job's own session
+// (interruptExecLoopRun) or a delegated child (finishDelegatedChild) alike. ctx must be detached,
+// as the run's is cancelled by then.
+func appendShutdownMarker(ctx context.Context, st *store.Store, sessionID string) error {
+	w, err := st.NewEventWriter(ctx, sessionID)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = w.Close() }()
+	_, err = w.Append(ctx, session.ActorEngine, TypeSessionInterrupted, map[string]any{"reason": ReasonShutdown})
+	return err
 }
 
 // pauseExecLoopRun pauses the session after a budget stop so a later

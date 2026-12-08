@@ -210,3 +210,316 @@ var _ = Describe("EventWriter.Append under cancellation", func() {
 		})
 	})
 })
+
+// reopenPayload is the caller-supplied follow-up the reopen specs append.
+var reopenPayload = map[string]any{"text": "continue"}
+
+// newCompletedWriter builds a temp store and the single writer of a
+// session stored as completed.
+func newCompletedWriter() (*Store, *EventWriter, string) {
+	s := newTestStore()
+	sid := mustSession(s)
+	w, err := s.NewEventWriter(context.Background(), sid)
+	if err != nil {
+		panic(err)
+	}
+	DeferCleanup(func() { _ = w.Close() })
+	mustStoreStatus(s, sid, "completed")
+	return s, w, sid
+}
+
+// mustStoreStatus sets the stored session status; a setup failure panics.
+func mustStoreStatus(s *Store, sid, status string) {
+	if err := s.UpdateSessionStatus(context.Background(), sid, status); err != nil {
+		panic(err)
+	}
+}
+
+// mustReplay returns the session's event log; a setup failure panics.
+func mustReplay(s *Store, sid string) []RecordedEvent {
+	evs, err := s.Replay(context.Background(), sid)
+	if err != nil {
+		panic(err)
+	}
+	return evs
+}
+
+// raceReopen runs two reopen calls concurrently and reports how many
+// succeeded.
+func raceReopen(w *EventWriter) int {
+	errs := make(chan error, 2)
+	for range 2 {
+		go func() {
+			_, err := w.ReopenWith(context.Background(), "user", "user.message", reopenPayload)
+			errs <- err
+		}()
+	}
+	succeeded := 0
+	for range 2 {
+		if <-errs == nil {
+			succeeded++
+		}
+	}
+	return succeeded
+}
+
+var _ = Describe("EventWriter.ReopenWith", func() {
+	var (
+		s   *Store
+		w   *EventWriter
+		sid string
+		seq int64
+		err error
+	)
+
+	BeforeEach(func() {
+		s, w, sid = newCompletedWriter()
+		err, seq = nil, 0
+	})
+
+	Context("when the writer is closed", func() {
+		BeforeEach(func() {
+			if err := w.Close(); err != nil {
+				panic(err)
+			}
+			_, err = w.ReopenWith(context.Background(), "user", "user.message", reopenPayload)
+		})
+
+		It("returns ErrClosed", func() {
+			Expect(err).To(MatchError(ErrClosed))
+		})
+
+		It("appends no event", func() {
+			Expect(mustReplay(s, sid)).To(BeEmpty())
+		})
+
+		It("leaves the session completed", func() {
+			sess, _ := getSession(s, sid)
+			Expect(sess.Status).To(Equal("completed"))
+		})
+	})
+
+	It("refuses an empty actor before the context is consulted, as Append does", func() {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		_, err := w.ReopenWith(ctx, "", "user.message", reopenPayload)
+		Expect(err).To(MatchError(ErrEmptyActor))
+	})
+
+	It("clears the paused flag on success, so a later Resume returns ErrNotPaused", func() {
+		if err := w.Pause(context.Background(), PauseInfo{Reason: "budget"}); err != nil {
+			panic(err)
+		}
+		mustStoreStatus(s, sid, "completed")
+		if _, err := w.ReopenWith(context.Background(), "user", "user.message", reopenPayload); err != nil {
+			panic(err)
+		}
+		Expect(w.Resume(context.Background())).To(MatchError(ErrNotPaused))
+	})
+
+	DescribeTable("refuses a session that is not stored as completed",
+		func(status string) {
+			mustStoreStatus(s, sid, status)
+			_, err := w.ReopenWith(context.Background(), "user", "user.message", reopenPayload)
+			Expect(err).To(MatchError(ErrNotCompleted))
+		},
+		Entry("active", "active"),
+		Entry("paused", "paused"),
+		Entry("cancelled", "cancelled"),
+		Entry("failed", "failed"),
+	)
+
+	Context("when the actor is empty", func() {
+		BeforeEach(func() { _, err = w.ReopenWith(context.Background(), "", "user.message", reopenPayload) })
+
+		It("returns ErrEmptyActor", func() {
+			Expect(err).To(MatchError(ErrEmptyActor))
+		})
+
+		It("appends no event", func() {
+			Expect(mustReplay(s, sid)).To(BeEmpty())
+		})
+
+		It("leaves the session completed", func() {
+			sess, _ := getSession(s, sid)
+			Expect(sess.Status).To(Equal("completed"))
+		})
+	})
+
+	Context("when the type is empty", func() {
+		BeforeEach(func() { _, err = w.ReopenWith(context.Background(), "user", "", reopenPayload) })
+
+		It("returns ErrEmptyType", func() {
+			Expect(err).To(MatchError(ErrEmptyType))
+		})
+
+		It("appends no event", func() {
+			Expect(mustReplay(s, sid)).To(BeEmpty())
+		})
+
+		It("leaves the session completed", func() {
+			sess, _ := getSession(s, sid)
+			Expect(sess.Status).To(Equal("completed"))
+		})
+	})
+
+	Context("when the session is stored as completed", func() {
+		BeforeEach(func() {
+			for _, typ := range []string{"turn.start", "turn.end"} {
+				if _, err := w.Append(context.Background(), "engine", typ, nil); err != nil {
+					panic(err)
+				}
+			}
+			seq, err = w.ReopenWith(context.Background(), "user", "user.message", reopenPayload)
+		})
+
+		It("returns the next contiguous seq", func() {
+			Expect(seq).To(Equal(int64(2)))
+		})
+
+		It("appends the event at that seq", func() {
+			Expect(mustReplay(s, sid)[2].Seq).To(Equal(int64(2)))
+		})
+
+		It("moves the session to active", func() {
+			sess, _ := getSession(s, sid)
+			Expect(sess.Status).To(Equal("active"))
+		})
+
+		It("records the caller's type", func() {
+			Expect(mustReplay(s, sid)[2].Type).To(Equal("user.message"))
+		})
+
+		It("records the caller's actor", func() {
+			Expect(mustReplay(s, sid)[2].Actor).To(Equal("user"))
+		})
+
+		It("records the caller's payload", func() {
+			Expect(mustReplay(s, sid)[2].PayloadJSON).To(Equal(`{"text":"continue"}`))
+		})
+	})
+
+	Context("when the session is still active", func() {
+		BeforeEach(func() {
+			mustStoreStatus(s, sid, "active")
+			_, err = w.ReopenWith(context.Background(), "user", "user.message", reopenPayload)
+		})
+
+		It("appends no event", func() {
+			Expect(mustReplay(s, sid)).To(BeEmpty())
+		})
+
+		It("leaves the status unchanged", func() {
+			sess, _ := getSession(s, sid)
+			Expect(sess.Status).To(Equal("active"))
+		})
+
+		It("leaves the writer's paused flag clear, so Resume returns ErrNotPaused", func() {
+			Expect(w.Resume(context.Background())).To(MatchError(ErrNotPaused))
+		})
+	})
+
+	Context("when the writer paused the session", func() {
+		BeforeEach(func() {
+			if err := w.Pause(context.Background(), PauseInfo{Reason: "budget"}); err != nil {
+				panic(err)
+			}
+			_, err = w.ReopenWith(context.Background(), "user", "user.message", reopenPayload)
+		})
+
+		It("returns ErrNotCompleted", func() {
+			Expect(err).To(MatchError(ErrNotCompleted))
+		})
+
+		It("leaves the session paused", func() {
+			sess, _ := getSession(s, sid)
+			Expect(sess.Status).To(Equal("paused"))
+		})
+
+		It("leaves the writer's paused flag set, so Resume still succeeds", func() {
+			Expect(w.Resume(context.Background())).To(Succeed())
+		})
+	})
+
+	Context("when the status change fails after the append", func() {
+		BeforeEach(func() {
+			mustRawExec(s, `CREATE TRIGGER fail_reopen BEFORE UPDATE ON sessions
+				BEGIN SELECT RAISE(ABORT, 'forced reopen failure'); END`)
+			_, err = w.ReopenWith(context.Background(), "user", "user.message", reopenPayload)
+		})
+
+		It("returns the failure", func() {
+			Expect(err).To(MatchError(ContainSubstring("forced reopen failure")))
+		})
+
+		It("appends no event", func() {
+			Expect(mustReplay(s, sid)).To(BeEmpty())
+		})
+
+		It("leaves the session completed", func() {
+			sess, _ := getSession(s, sid)
+			Expect(sess.Status).To(Equal("completed"))
+		})
+
+		It("leaves the writer's next seq unchanged", func() {
+			Expect(w.NextSeq()).To(Equal(int64(0)))
+		})
+	})
+
+	It("lets exactly one of two concurrent calls on a completed session succeed", func() {
+		Expect(raceReopen(w)).To(Equal(1))
+	})
+
+	Context("when the context is already done", func() {
+		BeforeEach(func() {
+			ctx, cancel := context.WithCancel(context.Background())
+			cancel()
+			_, err = w.ReopenWith(ctx, "user", "user.message", reopenPayload)
+		})
+
+		It("returns an error wrapping the context error", func() {
+			Expect(err).To(MatchError(context.Canceled))
+		})
+
+		It("appends nothing", func() {
+			Expect(mustReplay(s, sid)).To(BeEmpty())
+		})
+
+		It("leaves the session completed", func() {
+			sess, _ := getSession(s, sid)
+			Expect(sess.Status).To(Equal("completed"))
+		})
+
+		It("leaves the writer's next seq unchanged", func() {
+			Expect(w.NextSeq()).To(Equal(int64(0)))
+		})
+
+		It("gives the next append the refused call's seq", func() {
+			Expect(w.Append(context.Background(), "engine", "session.cancelled", nil)).To(Equal(int64(0)))
+		})
+	})
+
+	Context("when the context is cancelled after the insert", func() {
+		BeforeEach(func() {
+			ctx := &cancelledOnceStarted{Context: context.Background()}
+			seq, err = w.ReopenWith(ctx, "user", "user.message", reopenPayload)
+		})
+
+		It("completes the reopen and reports the committed seq", func() {
+			Expect(seq).To(Equal(int64(0)))
+		})
+
+		It("keeps the writer in step with the log, so the next append does not collide", func() {
+			Expect(w.Append(context.Background(), "engine", "turn.start", nil)).To(Equal(int64(1)))
+		})
+
+		It("commits the event", func() {
+			Expect(mustReplay(s, sid)).To(HaveLen(1))
+		})
+
+		It("moves the session to active", func() {
+			sess, _ := getSession(s, sid)
+			Expect(sess.Status).To(Equal("active"))
+		})
+	})
+})

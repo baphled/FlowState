@@ -35,7 +35,9 @@ import (
 // max_turns (ADR-009 D13), and one cut off at the output cap twice fails with
 // output_truncated: its session is failed, and like any failed child it comes back as a result with a nil error.
 // The child runs under ctx: a cancelled ctx cancels it with ctx's reason, and
-// the settlement runs on a detached context.
+// the settlement runs on a detached context, unless the job registry's shutdown
+// is the cause (ErrJobShutdown): the child is then left as a crash leaves it,
+// for ResumeDelegatedChild (see finishDelegatedChild).
 func RunDelegatedChild(ctx context.Context, req DelegateRequest) (DelegateResult, error) {
 	plan, offered, err := planDelegation(ctx, &req)
 	if err != nil {
@@ -363,7 +365,9 @@ func delegateLoopConfig(ctx context.Context, req *DelegateRequest, run *delegate
 
 // finishDelegatedChild ends the child in the status the run implies and settles
 // it on a detached context: consumption charged, reservation settled, the unspent
-// grant released, the receipt appended. Cancellation wins over any loop error.
+// grant released, the receipt appended. Cancellation wins over any loop error, and the
+// job registry's shutdown (ErrJobShutdown) over both: the child is left as a crash
+// leaves it, the shutdown marker in its log, for ResumeDelegatedChild.
 func finishDelegatedChild(ctx context.Context, req *DelegateRequest, run *delegateRun,
 	res *ExecLoopResult, runErr error) (DelegateResult, error) {
 	child, grant := run.child, run.grant
@@ -372,6 +376,18 @@ func finishDelegatedChild(ctx context.Context, req *DelegateRequest, run *delega
 	out := DelegateResult{ChildID: child.ID}
 	if res != nil {
 		out.Turns, out.ToolCalls, out.FinalContent = res.Turns, res.ToolCalls, res.FinalContent
+	}
+	// A shutdown leaves the child as a crash does (PLAN-RUN-001 D6 b2): active, with session.interrupted
+	// in its log and its grant still reserved and out of the parent's pool. Nothing is charged, settled,
+	// released or receipted, so ResumeDelegatedChild continues the child after the restart. The cause
+	// decides before any loop error, as a cancellation does. A marker that cannot be written leaves the
+	// child as a crash strictly leaves it: the next crash recovery records it process_lost.
+	if errors.Is(context.Cause(ctx), ErrJobShutdown) {
+		out.Status, out.Reason, out.Partial = DelegateStatusCancelled, ReasonShutdown, out.FinalContent != ""
+		if ierr := appendShutdownMarker(dctx, req.Store, child.ID); ierr != nil {
+			return out, fmt.Errorf("app: delegate: interrupt child: %w", ierr)
+		}
+		return out, nil
 	}
 	consumed := out.Turns
 	if run.pool != nil {

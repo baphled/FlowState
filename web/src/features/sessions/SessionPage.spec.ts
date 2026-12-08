@@ -25,6 +25,7 @@ import type {
 } from '../../stores/session/detail';
 import type { useEventsStore } from '../../stores/events';
 import { axeViolations } from '../../testing/axe';
+import RunControls from './RunControls.vue';
 import SessionActions from './SessionActions.vue';
 import SessionDetail from './SessionDetail.vue';
 import SessionPage from './SessionPage.vue';
@@ -39,6 +40,7 @@ import SessionTimeline from './SessionTimeline.vue';
 // navigation unmounts it. The three store MODULES are replaced (vi.mock; @pinia/testing is not a
 // dependency) by REACTIVE fixtures exposing the surfaces the children read, so a change made
 // through a proxy re-renders the page as a store change would, and the actions are spies.
+// `RunControls` (W4b.1) is STUBBED (its store and lifecycle are RunControls.spec's): the page is proved through its props and `jobEnded`.
 
 /** The detail surface the fixture provides, as the page and `SessionDetail` consume it. */
 interface DetailSurface {
@@ -180,12 +182,13 @@ describe('SessionPage', () => {
     router = createRouter({ history: createMemoryHistory(), routes });
     await router.push(path);
     await router.isReady();
+    const global = { plugins: [router], stubs: { RunControls: true } };
     wrapper = shell
-      ? mount(App, { attachTo: document.body, global: { plugins: [router] } })
+      ? mount(App, { attachTo: document.body, global })
       : mount(SessionPage, {
           props: { token },
           attachTo: document.body,
-          global: { plugins: [router] },
+          global,
         });
     return wrapper;
   }
@@ -272,15 +275,22 @@ describe('SessionPage', () => {
       expect(view.findComponent(SessionActions).props('sessionId')).toBe(ID);
     });
 
-    it('renders the detail, then the timeline, then the actions', async () => {
+    it('renders the detail, then the timeline, then the actions, then the run controls', async () => {
       const view = await attach();
-      expect(
+      const child = (component: Parameters<typeof view.findComponent>[0]) =>
+        view.findComponent(component).element;
+      expect([
         inOrder(
-          view.findComponent(SessionDetail).element,
-          view.findComponent(SessionTimeline).element,
-          view.findComponent(SessionActions).element,
+          child(SessionDetail),
+          child(SessionTimeline),
+          child(SessionActions),
         ),
-      ).toBe(true);
+        inOrder(
+          child(SessionTimeline),
+          child(SessionActions),
+          child(RunControls),
+        ),
+      ]).toEqual([true, true]);
     });
 
     it('loads the detail exactly once on mount', async () => {
@@ -311,6 +321,26 @@ describe('SessionPage', () => {
     it('reloads the detail with the route id and the token after a close', async () => {
       const view = await attach({ token: TOKEN });
       view.findComponent(SessionActions).vm.$emit('closed', CLOSED);
+      expect(detail.loadDetail.mock.calls).toEqual([
+        [ID],
+        [ID, { token: TOKEN }],
+      ]);
+    });
+
+    it('renders the RunControls with the route id, the detail status and the token', async () => {
+      ready(session(ID));
+      const view = await attach({ token: TOKEN });
+      const run = view.findComponent(RunControls);
+      expect([
+        run.props('sessionId'),
+        run.props('sessionStatus'),
+        run.props('token'),
+      ]).toEqual([ID, session(ID).status, TOKEN]);
+    });
+
+    it('reloads the detail with the route id and the token once a job ended', async () => {
+      const view = await attach({ token: TOKEN });
+      view.findComponent(RunControls).vm.$emit('jobEnded');
       expect(detail.loadDetail.mock.calls).toEqual([
         [ID],
         [ID, { token: TOKEN }],
