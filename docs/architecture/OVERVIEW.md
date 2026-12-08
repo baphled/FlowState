@@ -114,13 +114,24 @@ owner's delegation (as ADR-011 D11 did), and nothing produces them until ADR-012
 detached from cancellation): body fields override serve config, secret-looking
 keys are 400 `usage` (client input, unlike the config's `config_invalid`).
 
-The durable job routes of PLAN-RUN-001 are planned, not served: their `schemas/http.json` shapes carry
-`x-planned` until R1c dispatches them, and their three codes are in the table and in `app.ErrorCode` already.
+The durable job routes of PLAN-RUN-001 are served through `handleSessions` behind three job ports of
+`server.Ports`: `POST /sessions/{id}/jobs` takes a `session-job-request` and answers 202 `session-job`, and
+`GET /sessions/{id}/jobs` answers the `session-jobs` array, oldest first. `POST /sessions/{id}/cancel` with a
+JSON body naming a `job_id` cancels that job and answers the session row; with no body it still cancels the
+whole session. The binary binds no job port until the serve wiring packet (R1c.2) lands, so until then both
+`/jobs` routes and a cancel naming a job answer 500 `internal` "job port not wired", and only a body-less
+cancel works.
+A job body must be one JSON object sent as `Content-Type: application/json`, with each member spelled exactly
+as in `schemas/http.json`, given once and never null; anything else is 400 `usage` and starts or cancels
+nothing, where a cancel body used to be ignored. While `FLOWSTATE_SERVE_TOKEN` is unset, the two POST bodies
+are also refused with 400 `usage` when the request's `Sec-Fetch-Site` is `cross-site` or `same-site`. A job
+runs on a context detached from its request, so a client disconnect does not cancel it.
 `job_not_found` is 404: the one job lookup is by path session ID and job ID inside that session's log, so a
 job of another session and an unknown job answer the same body. `command_conflict` is 409: the same
 `command_id` accepted with a different payload digest, answered with a fixed message carrying neither the
 payload nor the digest. `job_cap_reached` is 429: the serve-wide cap of concurrent jobs, a retryable refusal
-with a fixed message and no unlock remedy.
+with a fixed message and no unlock remedy. The job routes and the SSE error frame answer these codes and
+`session_busy` with constant messages, never the error's own text, so no host name or pid reaches a client.
 
 ## Structured provider tools
 

@@ -95,16 +95,28 @@ func (s *Server) closeHandler(id string) http.HandlerFunc {
 	}
 }
 
-// cancelHandler answers POST /sessions/{id}/cancel with the cancelled
-// session row. As with close, cancelling a terminal session surfaces
-// session_terminal → 409 rather than a second terminal transition. When the
-// cancel committed but settling the budget reservation failed (the port
-// wraps ErrReservationUnsettled) the answer stays 500 but carries the stable
-// code reservation_unsettled and the session's id and status. Those come
-// from the row the port returned, never from a constant: a port that
-// reports the marker without a cancelled row gets the plain error answer.
+// cancelHandler answers POST /sessions/{id}/cancel. With no body, or an
+// empty JSON object, it cancels the whole session and answers the
+// cancelled session row. As with close, cancelling a terminal session
+// surfaces session_terminal → 409 rather than a second terminal
+// transition. When the cancel committed but settling the budget
+// reservation failed (the port wraps ErrReservationUnsettled) the answer
+// stays 500 but carries the stable code reservation_unsettled and the
+// session's id and status. Those come from the row the port returned,
+// never from a constant: a port that reports the marker without a
+// cancelled row gets the plain error answer. A JSON body naming a job_id
+// cancels that job of the session instead and answers the session row
+// (see cancelTarget); any other body is 400 usage and cancels nothing.
 func (s *Server) cancelHandler(id string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		jobID, ok := s.cancelTarget(w, r)
+		if !ok {
+			return
+		}
+		if jobID != "" {
+			s.cancelJob(w, r, id, jobID)
+			return
+		}
 		sess, err := s.ports.CancelSession(writeContext(r), id)
 		if errors.Is(err, ErrReservationUnsettled) && sess.ID == id && sess.Status == "cancelled" {
 			s.writeJSON(w, statusFor("reservation_unsettled"), apiError{Code: "reservation_unsettled",

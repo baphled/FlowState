@@ -137,8 +137,9 @@ func idValue(values []string, name string) (id, problem string) {
 // handleSessions routes the /sessions/ subtree: /{id} and /{id}/doctor
 // are GET reads, /{id}/close, /{id}/cancel and /{id}/run are POST
 // writes, /{id}/events serves the GET snapshot and /{id}/events/stream
-// the SSE follow, /{id}/budget GET+POST, /{id}/message POST; any other
-// shape stays the S1 404 usage unknown route.
+// the SSE follow, /{id}/budget GET+POST, /{id}/jobs GET+POST,
+// /{id}/message POST; any other shape stays the S1 404 usage unknown
+// route.
 func (s *Server) handleSessions(w http.ResponseWriter, r *http.Request) {
 	id, action, ok := splitSessionPath(r.URL.Path)
 	if !ok {
@@ -156,6 +157,8 @@ func (s *Server) handleSessions(w http.ResponseWriter, r *http.Request) {
 		s.methodOnly(http.MethodPost, s.cancelHandler(id))(w, r)
 	case "budget":
 		s.budgetRoute(id)(w, r)
+	case "jobs":
+		s.jobsRoute(id)(w, r)
 	case "message":
 		s.methodOnly(http.MethodPost, s.messageHandler(id))(w, r)
 	case "events":

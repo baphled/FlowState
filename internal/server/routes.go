@@ -51,7 +51,9 @@ var routes = []Route{
 	route(http.MethodGet, "/sessions/{id}/events/stream", "", "session-events"),
 	route(http.MethodPost, "/sessions/{id}/run", "session-run-request", "session-events"),
 	route(http.MethodPost, "/sessions/{id}/close", "", "session"),
-	route(http.MethodPost, "/sessions/{id}/cancel", "", "session"),
+	route(http.MethodPost, "/sessions/{id}/cancel", "session-cancel-request", "session"),
+	route(http.MethodGet, "/sessions/{id}/jobs", "", "session-jobs"),
+	routeAccepted(http.MethodPost, "/sessions/{id}/jobs", "session-job-request", "session-job"),
 	route(http.MethodGet, "/sessions/{id}/budget", "", "session-budget"),
 	route(http.MethodPost, "/sessions/{id}/budget", "session-budget-request", "session-budget"),
 	route(http.MethodPost, "/sessions/{id}/message", "session-message-request", "session-message"),
@@ -64,11 +66,19 @@ var routes = []Route{
 	route(http.MethodGet, "/ui/", "", "web-console"),
 }
 
-// route builds a row whose only success status is 200, as every current
-// route's is.
+// route builds a row whose only success status is 200, as every route's
+// is but the started job's.
 func route(method, pattern, request, response string) Route {
 	return Route{Method: method, Pattern: pattern, Statuses: []int{http.StatusOK},
 		Request: request, Response: response}
+}
+
+// routeAccepted builds the row of the one route whose success is not 200:
+// a started job answers 202.
+func routeAccepted(method, pattern, request, response string) Route {
+	row := route(method, pattern, request, response)
+	row.Statuses = []int{http.StatusAccepted}
+	return row
 }
 
 // schemaDocument decodes schemas/http.json into its keyed schemas.

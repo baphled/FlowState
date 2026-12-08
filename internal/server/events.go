@@ -226,7 +226,10 @@ func (s *Server) endWithErrorFrame(rc *http.ResponseController, w http.ResponseW
 // body, which writeError itself cannot render here because the status line
 // is already gone: a client disconnect writes nothing, a shutdown
 // cancellation is unavailable and an unknown code is internal. The stream
-// specs pin the frame to the plain route's own body for the same error.
+// specs pin the frame to the plain route's own body for the same error,
+// except that a durable job code carries its constant message
+// (jobErrorBody), as the job routes answer it: no host name or pid can
+// end a stream (RUN-D7 condition 4).
 func (s *Server) streamErrorBody(err error) (apiError, bool) {
 	switch {
 	case errors.Is(err, errClientGone):
@@ -234,11 +237,7 @@ func (s *Server) streamErrorBody(err error) (apiError, bool) {
 	case errors.Is(err, errShuttingDown):
 		return apiError{Code: "unavailable", Message: err.Error()}, true
 	}
-	code := s.ports.ErrCode(err)
-	if _, known := statusByCode[code]; !known {
-		code = "internal"
-	}
-	return apiError{Code: code, Message: err.Error()}, true
+	return s.jobErrorBody(err), true
 }
 
 // parseAfterCursor parses the optional cursor: only an absent key is 0. It

@@ -517,6 +517,23 @@ var _ = DescribeTable("Events stream poll failure after frames",
 	Entry("a client disconnect writes nothing", errClientGone),
 )
 
+// The mandatory pin of RUN-D7 condition 4: a poll that fails with a durable job code ends the stream with the
+// constant message the job routes answer (jobs.go), never the port error's text, which here carries a host name,
+// a pid and the unlock command. The frame need not equal the snapshot route's body for the same error: the
+// existing routes answer a port's text as before (REQ-RUN-05).
+var _ = DescribeTable("Events stream poll failure with a job code",
+	func(portErr error, body string) {
+		shrinkPoll()
+		s, f := streamServer()
+		f.streamErr = portErr
+		done, rec := startStream(s, httptest.NewRequest(http.MethodGet, "/sessions/"+streamID+"/events/stream", nil))
+		awaitClosed(done, "the failed poll left the stream hanging")
+		Expect(rec.Body.String()).To(Equal("data: " + body + "\n\n"))
+	},
+	Entry("a session_busy holder carrying a host and a pid is the constant message", errFakeBusy, busyBody),
+	Entry("a cap refusal is the constant message", errFakeCap, capBody),
+)
+
 // openQuietStream starts the follow handler over a real listener with a log
 // that never produces a frame and the heartbeat interval shrunk to beat, so
 // a returned response proves the headers were flushed before any frame and
