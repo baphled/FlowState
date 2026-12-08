@@ -57,6 +57,7 @@ jobs:
           python3 -B -m unittest discover -s scripts/tests -p test_pr_review_budget.py -v
           python3 -B -m unittest discover -s scripts/tests -p test_security_workflow.py -v
           python3 -B -m unittest discover -s scripts/tests -p test_ci_coverage.py -v
+          python3 -B -m unittest discover -s scripts/tests -p test_worktree_targets.py -v
 
       - name: Test merge admission and negative controls
         run: |
