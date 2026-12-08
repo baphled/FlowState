@@ -471,9 +471,16 @@ help: ## Show this help
 # ZAI_BASE_URL (web/e2e/fixture). The guard runs first and fails on any .only, .skip, .fixme or .todo
 # on test or describe in an e2e spec: Playwright's forbidOnly covers .only alone and never fails a
 # skipped, fixme or empty test. Browsers install with: cd web && npx playwright install --with-deps chromium
-web-e2e: ## Run the Playwright e2e suite against the built binary and the fake provider (guard first)
+# The console is embedded before the build (PLAN-WEB-001 W1f): web-build rebuilds web/dist and
+# web-embed replaces internal/webui/assets with it, so the binary the browser specs drive serves
+# the console at /ui/. build itself stays Go-only, so a Go-only contributor build is unchanged.
+# web-embed removes the tracked .keep, which the embed contents rule rejects; a contributor
+# restores the placeholder with: git clean -fdX internal/webui/assets && git checkout -- internal/webui/assets/.keep
+web-e2e: ## Run the Playwright e2e suite against the built binary (console embedded) and the fake provider (guard first)
 	@bad=$$(grep -rnE '\b(test|describe)(\.[A-Za-z]+)*\.(only|skip|fixme|todo)\b' --include='*.spec.ts' web/e2e); \
 	test -z "$$bad" || { echo "web-e2e: focused or skipped e2e tests are forbidden:" >&2; printf '%s\n' "$$bad" >&2; exit 1; }
 	@test -x web/node_modules/.bin/playwright || { echo "web-e2e: web/node_modules/.bin/playwright is missing; run make web-install" >&2; exit 1; }
+	$(MAKE) web-build
+	$(MAKE) web-embed
 	$(MAKE) build
 	cd web && FLOWSTATE_E2E_BIN="$(CURDIR)/$(BUILD_DIR)/$(BINARY_NAME)" ./node_modules/.bin/playwright test

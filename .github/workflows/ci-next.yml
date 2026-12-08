@@ -405,6 +405,9 @@ jobs:
       - name: Build web console under /ui/
         run: make web-build
 
+      - name: Embed the web console and prove it
+        run: make web-embed web-embed-check
+
       - name: Enforce the web console budgets on the built bundle
         run: make web-size
 
