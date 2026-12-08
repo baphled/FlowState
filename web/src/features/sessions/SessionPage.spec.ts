@@ -8,6 +8,7 @@ import {
   vi,
   type Mock,
 } from 'vitest';
+import { createPinia } from 'pinia';
 import { nextTick, reactive } from 'vue';
 import { createMemoryHistory, createRouter, type Router } from 'vue-router';
 import App from '../../App.vue';
@@ -184,7 +185,11 @@ describe('SessionPage', () => {
     await router.isReady();
     const global = { plugins: [router], stubs: { RunControls: true } };
     wrapper = shell
-      ? mount(App, { attachTo: document.body, global })
+      ? mount(App, {
+          attachTo: document.body,
+          // The shell reads the auth store (W1g.1), so it needs a Pinia; the session stores stay mocked.
+          global: { ...global, plugins: [router, createPinia()] },
+        })
       : mount(SessionPage, {
           props: { token },
           attachTo: document.body,
