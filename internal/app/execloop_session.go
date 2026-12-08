@@ -33,8 +33,10 @@ const MaxTurnsLimit int64 = 1000
 // function has returned, that is after the post-loop writers below. On success it appends the
 // terminal turn.end event and marks the session completed; on budget
 // exhaustion it pauses the session; on interruption it cancels the
-// session and returns ErrSessionCancelled. Provider failures keep the
-// loop's own failed-status recording.
+// session and returns ErrSessionCancelled, unless the job registry's
+// shutdown is the cause (ErrJobShutdown), when it records
+// session.interrupted, leaves the session active and returns ErrJobShutdown.
+// Provider failures keep the loop's own failed-status recording.
 func RunSessionExecLoop(ctx context.Context, st *store.Store, dbPath string, sess *store.Session, streamer provider.Streamer, req SessionExecLoopRequest) (*ExecLoopResult, error) {
 	if err := checkSessionLease(sess, req.Lease); err != nil {
 		return nil, err
@@ -181,7 +183,8 @@ func sessionWorkdir(dbPath, sessionID string) string {
 }
 
 // finishExecLoopState records the contract terminal state for a
-// stopped loop run and returns the error the CLI should observe.
+// stopped loop run and returns the error the CLI should observe. A run
+// the job registry's shutdown cancelled is interrupted, never cancelled.
 func finishExecLoopState(ctx context.Context, st *store.Store, sess *store.Session, err error) error {
 	switch {
 	case errors.Is(err, ErrExecLoopBudget):
@@ -194,6 +197,8 @@ func finishExecLoopState(ctx context.Context, st *store.Store, sess *store.Sessi
 			return fmt.Errorf("%w: %w", err, perr)
 		}
 		return err
+	case errors.Is(context.Cause(ctx), ErrJobShutdown):
+		return interruptExecLoopRun(ctx, st, sess.ID)
 	case errors.Is(err, context.Canceled), ctx.Err() != nil:
 		if _, cerr := CancelSession(context.WithoutCancel(ctx), st, sess.ID); cerr != nil {
 			return fmt.Errorf("%w: %w", ErrSessionCancelled, cerr)
@@ -202,6 +207,23 @@ func finishExecLoopState(ctx context.Context, st *store.Store, sess *store.Sessi
 	default:
 		return err
 	}
+}
+
+// interruptExecLoopRun records session.interrupted (reason shutdown) for a
+// run the job registry's shutdown cut short and leaves the session as it is:
+// active and recoverable, like a run a crash lost. The write runs on a
+// detached context, as the cancellation writes do.
+func interruptExecLoopRun(ctx context.Context, st *store.Store, sessionID string) error {
+	cctx := context.WithoutCancel(ctx)
+	w, err := st.NewEventWriter(cctx, sessionID)
+	if err != nil {
+		return fmt.Errorf("%w: %w", ErrJobShutdown, err)
+	}
+	defer func() { _ = w.Close() }()
+	if _, err := w.Append(cctx, session.ActorEngine, TypeSessionInterrupted, map[string]any{"reason": ReasonShutdown}); err != nil {
+		return fmt.Errorf("%w: %w", ErrJobShutdown, err)
+	}
+	return ErrJobShutdown
 }
 
 // pauseExecLoopRun pauses the session after a budget stop so a later

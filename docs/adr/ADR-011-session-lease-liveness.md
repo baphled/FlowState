@@ -534,6 +534,14 @@ Distributed leases across machines; lease TTL and tuning knobs; a daemon that ow
 2); recording the previous holder in the `session.interrupted` payload (a useful audit field, a payload change for
 its own packet); closing the `close`/`cancel` race.
 
+A job registry inside `serve` is no longer "not now" (decided 4 December 2026, PLAN-RUN-001 RUN-D6 (a)). `serve` owns
+durable jobs: a command accepted on a session's log runs under the harness until it ends, on a context of the process
+and never of the client connection. The registry is not the daemon deferred above. It holds no session between jobs:
+each job takes the ordinary judged `exec:` lease through `AcquireSessionRunLease`, keeps it for its whole run and
+releases it when its runner returns. It recovers nothing at startup, only when a command arrives on a session, and it
+ends with the process, recording `session.interrupted` for each running job and leaving the session active (RUN-D6
+b2). A job cannot outlive the process.
+
 ### Packets
 
 Packets are numbered 1 to 13 (the liveness options above use the letters (a) to (d)). Each lands with the specs that

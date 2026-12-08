@@ -10,12 +10,25 @@ import (
 	"github.com/baphled/flowstate/internal/store"
 )
 
-// ErrJobRegistryClosed reports an Accept on a registry that is closing or was stopped: nothing was appended for
-// the command. ErrorCode has no arm for it; the transport gives a shutdown its own answer.
+// ErrJobRegistryClosed reports an Accept, or a Cancel of a live job, on a registry that is shutting down or was
+// shut down: nothing was appended for the command, and the job is left to the shutdown. ErrorCode has no arm for
+// it; the transport gives a shutdown its own answer.
 var ErrJobRegistryClosed = errors.New("job registry is closed")
 
-// ReasonShutdown is the session.interrupted reason of a job the registry's closing cut short before its run began.
-const ReasonShutdown = "shutdown"
+// ErrJobShutdown is the cancellation cause Shutdown gives every live job's context, and the error the loop run
+// of such a job returns: the one cause a loop run answers with session.interrupted instead of session.cancelled
+// (PLAN-RUN-001 D6 b2). A synchronous run cancelled with the reason `shutdown` keeps cancelling its session, as
+// before: only this cause, never that text, makes the difference.
+var ErrJobShutdown = errors.New("job shutdown")
+
+const (
+	// ReasonShutdown is the session.interrupted reason of a job the registry's shutdown cut short, before or
+	// after its loop's first event. The session stays active.
+	ReasonShutdown = "shutdown"
+	// ReasonLoopFailed is the session.interrupted reason of a job whose loop returned an error before it recorded
+	// an end while the registry still held its lease: not process_lost, as no process was lost, and not shutdown.
+	ReasonLoopFailed = "loop_failed"
+)
 
 // NewJobRegistry builds a registry over cfg. The store's own log reader and appender stand in for a nil one,
 // and MaxConcurrentJobs for a cap that is not positive.
@@ -34,7 +47,8 @@ func NewJobRegistry(cfg JobRegistryConfig) *JobRegistry {
 	root, cancel := context.WithCancelCause(context.Background())
 	spawn := func() (context.Context, context.CancelCauseFunc) { return context.WithCancelCause(root) }
 	return &JobRegistry{st: cfg.Store, dbPath: cfg.DBPath, loop: cfg.Loop, streamer: cfg.Streamer, log: log,
-		appender: appender, limit: limit, cancel: cancel, spawn: spawn, gate: make(chan struct{}, 1)}
+		appender: appender, limit: limit, cancel: cancel, spawn: spawn, gate: make(chan struct{}, 1),
+		live: make(map[string]*liveJob)}
 }
 
 // Accept starts cmd on sessionID as a durable job and returns its record, or the prior job of a repeat. The
@@ -144,7 +158,7 @@ func (r *JobRegistry) acceptUnderLease(ctx context.Context, lease *store.RunLeas
 		r.releaseSlot()
 		return Job{}, false, err
 	}
-	r.launch(ctx, lease, sess, streamer, cmd)
+	r.launch(ctx, job, lease, sess, streamer, cmd)
 	return job, true, nil
 }
 
@@ -205,16 +219,17 @@ func (r *JobRegistry) appendAccepted(ctx context.Context, sessionID string, cmd 
 		State: JobAccepted, Cursor: seq}, nil
 }
 
-// launch hands an accepted job to its runner. When the registry began closing since the slot was taken no
+// launch hands an accepted job to its runner. When the registry began shutting down since the slot was taken no
 // runner starts: the acceptance is already durable, so the job is recorded interrupted at once, its slot and
 // lease are released, and the command is still answered with that job.
-func (r *JobRegistry) launch(ctx context.Context, lease *store.RunLease, sess *store.Session,
+func (r *JobRegistry) launch(ctx context.Context, job Job, lease *store.RunLease, sess *store.Session,
 	streamer provider.Streamer, cmd JobCommand) {
 	jctx, cancel := r.spawn()
+	live := &liveJob{job: job, cancel: cancel, done: make(chan struct{})}
 	r.mu.Lock()
 	closing := r.closing
 	if !closing {
-		r.wg.Add(1)
+		r.live[sess.ID] = live
 	}
 	r.mu.Unlock()
 	if closing {
@@ -225,20 +240,26 @@ func (r *JobRegistry) launch(ctx context.Context, lease *store.RunLease, sess *s
 		r.releaseSlot()
 		return
 	}
-	go func() {
-		defer cancel(nil)
-		r.run(jctx, lease, sess, streamer, cmd)
-	}()
+	go r.run(jctx, live, lease, sess, streamer, cmd)
 }
 
 // run is one job's runner. It holds the run lease for the job's whole lifetime and drives RunSessionExecLoop only
-// (decision 6). Its return ends its hold on the lease, then on the slot, whatever ended the run, a pause included.
-func (r *JobRegistry) run(ctx context.Context, lease *store.RunLease, sess *store.Session,
+// (decision 6). Its return ends the job's hold on the lease and then on the slot, whatever ended the run, a
+// budget or hook pause included; before either, settle records a signal or an error that ended the run before
+// it recorded its end. done is closed last, so a waiter on it finds the session and the slot free. No caller is
+// left to take settle's error: a record that fails leaves the job accepted until the next command on its
+// session reconciles it (decision 2, option B).
+func (r *JobRegistry) run(ctx context.Context, live *liveJob, lease *store.RunLease, sess *store.Session,
 	streamer provider.Streamer, cmd JobCommand) {
-	defer r.wg.Done()
-	defer r.releaseSlot()
-	defer func() { _ = lease.Release(context.WithoutCancel(ctx)) }()
-	_, _ = RunSessionExecLoop(ctx, r.st, r.dbPath, sess, streamer, r.loopRequest(cmd, lease))
+	cctx := context.WithoutCancel(ctx)
+	defer live.cancel(nil) // last: the child leaves the root's once the job is recorded and given back
+	defer close(live.done)
+	defer r.retire(sess.ID, live)
+	defer func() { _ = lease.Release(cctx) }()
+	_, err := RunSessionExecLoop(ctx, r.st, r.dbPath, sess, streamer, r.loopRequest(cmd, lease))
+	if err != nil {
+		_ = r.settle(cctx, lease, sess.ID, context.Cause(ctx))
+	}
 }
 
 // loopRequest is one job's loop request: the registry's serve configuration under the lease it holds and the
@@ -247,6 +268,30 @@ func (r *JobRegistry) loopRequest(cmd JobCommand, lease ExecLease) SessionExecLo
 	req := r.loop
 	req.Lease, req.Budget, req.MaxTokens, req.MaxTurns = lease, cmd.Budget, cmd.MaxTokens, cmd.MaxTurns
 	return req
+}
+
+// settle records the end of a job whose loop returned an error without one, so the job still reads accepted
+// (decision 11). Only the holder of the lease may append: a lease another owner has taken since leaves the job
+// to the next command's reconcile, as a lost run. The log is read first, as a job that ended needs nothing. A
+// shutdown is session.interrupted with reason shutdown (D6 b2), a cancel is the session's own cancellation, and
+// any other error is session.interrupted with reason loop_failed.
+func (r *JobRegistry) settle(ctx context.Context, lease ExecLease, sessionID string, cause error) error {
+	jobs, err := r.log.Jobs(ctx, sessionID)
+	if err != nil || !openJob(jobs) {
+		return err
+	}
+	if err := lease.Fence(ctx); err != nil {
+		return fmt.Errorf("job on session %s: its lease is no longer held: %w", sessionID, err)
+	}
+	switch {
+	case errors.Is(cause, ErrJobShutdown):
+		return r.interruptOpenJob(ctx, sessionID, ReasonShutdown)
+	case cause != nil:
+		_, err := CancelSession(ctx, r.st, sessionID)
+		return err
+	default:
+		return r.interruptOpenJob(ctx, sessionID, ReasonLoopFailed)
+	}
 }
 
 // interruptOpenJob appends session.interrupted, with reason, for the session's open job, when it has one. It
@@ -269,29 +314,82 @@ func openJob(jobs []Job) bool {
 	return n > 0 && jobs[n-1].State == JobAccepted
 }
 
-// releaseSlot gives back a slot: of a job that never started, or of one whose runner is returning.
+// releaseSlot gives back a slot taken for a job that never started.
 func (r *JobRegistry) releaseSlot() { r.mu.Lock(); r.inUse--; r.mu.Unlock() }
+
+// retire ends a job's hold on its slot and on its session, when its runner returns. The live entry goes only
+// when it is still this job's: the lease is free since the line above, and a later job of the session may hold it.
+func (r *JobRegistry) retire(sessionID string, live *liveJob) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.live[sessionID] == live {
+		delete(r.live, sessionID)
+	}
+	r.inUse--
+}
 
 // InUse returns the cap slots held: the jobs accepted whose runner has not yet returned.
 func (r *JobRegistry) InUse() int { r.mu.Lock(); defer r.mu.Unlock(); return r.inUse }
 
-// stop closes the registry to new commands, cancels every live job's context and joins the runners, or waits for
-// ctx to be done. Unexported, it only joins: nothing outside the package can end a job through it.
-func (r *JobRegistry) stop(ctx context.Context) error {
+// Cancel ends the live job jobID of sessionID. The signal is the job's own context, cancelled with the reason
+// `cancelled`, so the run's writer, the one the session has, records session.cancelled and no second event
+// writer is opened. It returns once the job's end is recorded and its lease and slot are given back, or when ctx
+// is done, with ctx.Err(); the job still ends. Any other job ID is a no-op answered ErrJobNotFound, and nothing
+// is touched: a job of another session, an unknown ID and a job of this session that is not running are alike.
+// While the registry is shutting down a live job is left to that and answered ErrJobRegistryClosed.
+func (r *JobRegistry) Cancel(ctx context.Context, sessionID, jobID string) error {
+	if jobID == "" {
+		return fmt.Errorf("%w: job_id is required", ErrUsage)
+	}
+	r.mu.Lock()
+	live := r.live[sessionID]
+	if live == nil || live.job.JobID != jobID {
+		r.mu.Unlock()
+		return ErrJobNotFound
+	}
+	if r.closing {
+		r.mu.Unlock()
+		return ErrJobRegistryClosed
+	}
+	// Under the lock Shutdown takes: the signal and the shutdown are ordered, so each job has one cause.
+	live.cancel(&CancelCause{Reason: ReasonCancelled})
+	r.mu.Unlock()
+	return waitDone(ctx, live.done)
+}
+
+// Shutdown ends every live job the way a serve shutdown does (PLAN-RUN-001 D6 b2): each job's context is
+// cancelled with ErrJobShutdown, so its run records session.interrupted and leaves the session active. It
+// blocks until every runner has returned, so every lease and slot is given back, or until ctx is done, when
+// some may still be recording and ctx.Err() is returned: call it before the store is closed. From the call on
+// Accept refuses a command with ErrJobRegistryClosed. A second call only waits again.
+func (r *JobRegistry) Shutdown(ctx context.Context) error {
 	r.mu.Lock()
 	r.closing = true
-	r.cancel(nil)
+	r.cancel(ErrJobShutdown)
 	r.mu.Unlock()
 	return r.wait(ctx)
 }
 
-// wait blocks on the runners until all have returned or ctx is done.
+// wait blocks until every live job's runner has returned or ctx is done. It waits on the runners' own done
+// channels, so a ctx that ends first parks no goroutine: the jobs live at the call are the ones waited for, and
+// a shutting-down registry launches no more.
 func (r *JobRegistry) wait(ctx context.Context) error {
-	done := make(chan struct{})
-	go func() {
-		r.wg.Wait()
-		close(done)
-	}()
+	r.mu.Lock()
+	pending := make([]<-chan struct{}, 0, len(r.live))
+	for _, live := range r.live {
+		pending = append(pending, live.done)
+	}
+	r.mu.Unlock()
+	for _, done := range pending {
+		if err := waitDone(ctx, done); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// waitDone returns nil once done is closed, or ctx.Err() when ctx is done first.
+func waitDone(ctx context.Context, done <-chan struct{}) error {
 	select {
 	case <-done:
 		return nil

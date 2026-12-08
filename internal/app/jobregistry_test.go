@@ -3,9 +3,12 @@ package app
 import (
 	"context"
 	"errors"
+	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"sync"
+	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -13,6 +16,7 @@ import (
 	"github.com/baphled/flowstate/internal/provider"
 	"github.com/baphled/flowstate/internal/session"
 	"github.com/baphled/flowstate/internal/store"
+	"github.com/baphled/flowstate/internal/tool"
 )
 
 // jobBG is the context every job call of these specs is made on: no job may depend on it.
@@ -29,12 +33,14 @@ var jobAsk = [][]provider.StreamEvent{{provText("need a tool"), provCall(echoCal
 func doneFact() provider.Streamer { return &execLoopStreamer{turns: jobDone} }
 
 // heldStream holds its stream until release is closed, then answers answer (jobDone[0] for a nil one or any later
-// request); it signals in, when set, as requests arrive, and a run cancelled meanwhile gets no event.
+// request); it signals in, when set, as requests arrive, and a run cancelled meanwhile gets no event. cut, when
+// set, is closed as the run's context ends, and the stream then stays open until release.
 type heldStream struct {
 	execLoopStreamer
 	in      chan struct{}
 	release <-chan struct{}
 	answer  []provider.StreamEvent
+	cut     chan struct{}
 }
 
 func (h *heldStream) Stream(ctx context.Context, req *provider.ChatRequest) <-chan provider.StreamEvent {
@@ -55,7 +61,37 @@ func (h *heldStream) Stream(ctx context.Context, req *provider.ChatRequest) <-ch
 				out <- ev
 			}
 		case <-ctx.Done():
+			if h.cut != nil {
+				close(h.cut)
+				<-h.release
+			}
 		}
+		close(out)
+	}()
+	return out
+}
+
+// toolThenHold answers its first request at once with a tool call, then holds the next one, signalling arrived
+// as it comes, until the run's context ends: a run with partial output, held at its second request.
+type toolThenHold struct {
+	execLoopStreamer
+	arrived chan struct{}
+	asks    int
+}
+
+func (s *toolThenHold) Stream(ctx context.Context, _ *provider.ChatRequest) <-chan provider.StreamEvent {
+	s.asks++
+	if s.asks == 1 {
+		out := make(chan provider.StreamEvent, 2)
+		out <- provCall(echoCall("p1"))
+		out <- provFinish()
+		close(out)
+		return out
+	}
+	s.arrived <- struct{}{}
+	out := make(chan provider.StreamEvent)
+	go func() {
+		<-ctx.Done()
 		close(out)
 	}()
 	return out
@@ -69,15 +105,26 @@ func jobSeed(st *store.Store) *store.Session {
 }
 
 // jobs is a registry over st on cfg whose every job streams through a fresh streamer of fact, a Streamer in cfg
-// notwithstanding; it is stopped, joining every runner, when the spec ends.
+// notwithstanding; it is shut down, joining every runner, when the spec ends.
 func jobs(st *store.Store, cfg JobRegistryConfig, fact func() provider.Streamer) *JobRegistry {
 	if cfg.Streamer == nil {
 		cfg.Streamer = func(context.Context, *store.Session, JobCommand) (provider.Streamer, error) { return fact(), nil }
 	}
 	cfg.Store, cfg.DBPath = st, filepath.Join(GinkgoT().TempDir(), "jobs.db")
 	reg := NewJobRegistry(cfg)
-	DeferCleanup(func() { check(reg.stop(jobBG)) })
+	DeferCleanup(func() { check(reg.Shutdown(jobBG)) })
 	return reg
+}
+
+// cancelBeforeRun makes every job reg launches start on a context already cancelled with cause, as a Cancel or a
+// Shutdown that reached the job between its launch and its runner's first write.
+func cancelBeforeRun(reg *JobRegistry, cause error) {
+	spawn := reg.spawn
+	reg.spawn = func() (context.Context, context.CancelCauseFunc) {
+		jctx, cancel := spawn()
+		cancel(cause)
+		return jctx, cancel
+	}
 }
 
 // newJobs is jobs with the loop request loop and turns scripted for every job.
@@ -125,21 +172,39 @@ func (a *tapAppender) Append(ctx context.Context, sessionID, actor, eventType st
 	return storeJobAppender{st: a.st}.Append(ctx, sessionID, actor, eventType, payload)
 }
 
-// stopOnAccepted is the store's appender behind a stop of reg: once job.accepted is appended, after the slot was
-// taken and before the runner is launched, it notes the slots held and stops the registry, as a shutdown there does.
+// stopOnAccepted is the store's appender behind a shutdown of reg: once job.accepted is appended, after the slot
+// was taken and before the runner is launched, it notes the slots held and shuts the registry down.
 type stopOnAccepted struct {
-	storeJobAppender
+	*tapAppender
 	reg  *JobRegistry
 	held int
 }
 
 func (a *stopOnAccepted) Append(ctx context.Context, sessionID, actor, eventType string, payload any) (int64, error) {
-	seq, err := a.storeJobAppender.Append(ctx, sessionID, actor, eventType, payload)
+	seq, err := a.tapAppender.Append(ctx, sessionID, actor, eventType, payload)
 	if err == nil && eventType == TypeJobAccepted {
 		a.held = a.reg.InUse()
-		check(a.reg.stop(jobBG))
+		check(a.reg.Shutdown(jobBG))
 	}
 	return seq, err
+}
+
+// cancelOnReadLog is the store's job log until its at-th read, which ends the caller's context after it: a
+// command whose caller gave up between the slot and the resume.
+type cancelOnReadLog struct {
+	storeJobLog
+	at     int
+	reads  int
+	cancel context.CancelFunc
+}
+
+func (l *cancelOnReadLog) Jobs(ctx context.Context, sessionID string) ([]Job, error) {
+	jobs, err := l.storeJobLog.Jobs(ctx, sessionID)
+	l.reads++
+	if l.reads == l.at {
+		l.cancel()
+	}
+	return jobs, err
 }
 
 // lateJobLog reads no job once and later's jobs afterwards: a job another process appended between the two reads
@@ -253,7 +318,7 @@ var _ = Describe("JobRegistry", func() {
 			Expect(eventsOfType(st, sess.ID, TypeJobAccepted)).To(HaveLen(1))
 		})
 		It("gives the slot back once the job ends", func() {
-			check(reg.stop(jobBG))
+			check(reg.Shutdown(jobBG))
 			Expect(reg.InUse()).To(BeZero())
 		})
 	})
@@ -322,7 +387,7 @@ var _ = Describe("JobRegistry", func() {
 		var err error
 		BeforeEach(func() {
 			reg = newJobs(st, SessionExecLoopRequest{}, jobDone...)
-			check(reg.stop(jobBG))
+			check(reg.Shutdown(jobBG))
 			err = refuse()
 		})
 		It("refuses a command without starting a job", func() { Expect(err).To(MatchError(ErrJobRegistryClosed)) })
@@ -472,7 +537,7 @@ var _ = Describe("JobRegistry", func() {
 			reg = newJobs(st, SessionExecLoopRequest{Allow: []string{"echo"}}, jobAsk...)
 			must(reg.Accept(jobBG, sess.ID, JobCommand{CommandID: "c0", Budget: 1}))
 			check(reg.wait(jobBG))
-			check(reg.stop(jobBG))
+			check(reg.Shutdown(jobBG))
 		})
 		It("refuses its command", func() { Expect(refuse()).To(MatchError(ErrJobRegistryClosed)) })
 		It("leaves the session paused", func() { _ = refuse(); Expect(statusOf(st, sess.ID)).To(Equal("paused")) })
@@ -527,7 +592,7 @@ var _ = Describe("JobRegistry", func() {
 			stopper *stopOnAccepted
 		)
 		BeforeEach(func() {
-			stopper = &stopOnAccepted{storeJobAppender: storeJobAppender{st: st}}
+			stopper = &stopOnAccepted{tapAppender: &tapAppender{st: st}}
 			reg = jobs(st, JobRegistryConfig{Appender: stopper}, doneFact)
 			stopper.reg = reg
 			job = must(reg.Accept(jobBG, sess.ID, JobCommand{CommandID: "c1"}))
@@ -580,4 +645,314 @@ var _ = Describe("JobRegistry", func() {
 			Expect(jobOf(st, sess.ID, job.JobID).State).To(Equal(JobInterrupted))
 		})
 	})
+
+	Context("when the registry shuts down after a command took its slot and the interrupted record fails", func() {
+		var job Job
+		BeforeEach(func() {
+			stopper := &stopOnAccepted{tapAppender: &tapAppender{st: st, fail: TypeSessionInterrupted}}
+			reg = jobs(st, JobRegistryConfig{Appender: stopper}, doneFact)
+			stopper.reg = reg
+			job = must(reg.Accept(jobBG, sess.ID, JobCommand{CommandID: "c1"}))
+		})
+		It("gives the slot back", func() { Expect(reg.InUse()).To(BeZero()) })
+		It("releases the run lease", func() { Expect(leaseFree(st, sess.ID)).To(Succeed()) })
+		It("leaves the job accepted until a later command", func() {
+			Expect(jobOf(st, sess.ID, job.JobID).State).To(Equal(JobAccepted))
+		})
+		Context("and a later registry takes the next command", func() {
+			BeforeEach(func() {
+				must(newJobs(st, SessionExecLoopRequest{}, jobDone...).Accept(jobBG, sess.ID, JobCommand{CommandID: "c2"}))
+			})
+			It("records the job interrupted", func() {
+				Expect(jobOf(st, sess.ID, job.JobID).State).To(Equal(JobInterrupted))
+			})
+			It("appends one session.interrupted in all", func() {
+				Expect(eventsOfType(st, sess.ID, TypeSessionInterrupted)).To(HaveLen(1))
+			})
+		})
+	})
+
+	Context("when a paused session's resume fails because the caller's context ended", func() {
+		var err error
+		BeforeEach(func() {
+			reg = newJobs(st, SessionExecLoopRequest{Allow: []string{"echo"}}, jobAsk...)
+			must(reg.Accept(jobBG, sess.ID, JobCommand{CommandID: "c1", Budget: 1}))
+			check(reg.wait(jobBG))
+			ctx, cancel := context.WithCancel(jobBG)
+			DeferCleanup(cancel)
+			reg.log = &cancelOnReadLog{storeJobLog: storeJobLog{st: st}, at: 3, cancel: cancel}
+			_, err = reg.Accept(ctx, sess.ID, JobCommand{CommandID: "c2"})
+		})
+		It("answers the resume error", func() { Expect(err).To(MatchError(ContainSubstring("resume"))) })
+		It("gives the slot back", func() { Expect(reg.InUse()).To(BeZero()) })
+		It("releases the run lease", func() { Expect(leaseFree(st, sess.ID)).To(Succeed()) })
+		It("leaves the session paused", func() { Expect(statusOf(st, sess.ID)).To(Equal("paused")) })
+		It("appends no job.accepted", func() { Expect(eventsOfType(st, sess.ID, TypeJobAccepted)).To(HaveLen(1)) })
+	})
+
+	Context("with a job held at its stream and a wait whose context ended first", func() {
+		var waitErr error
+		BeforeEach(func() {
+			reg = jobs(st, JobRegistryConfig{}, func() provider.Streamer { return &heldStream{} })
+			must(reg.Accept(jobBG, sess.ID, JobCommand{CommandID: "c1"}))
+			ctx, cancel := context.WithCancel(jobBG)
+			cancel()
+			waitErr = reg.wait(ctx)
+		})
+		It("answers the context's error", func() { Expect(waitErr).To(MatchError(context.Canceled)) })
+		It("leaves no goroutine of its own parked on the runners", func() {
+			buf := make([]byte, 1<<20)
+			Expect(string(buf[:runtime.Stack(buf, true)])).NotTo(ContainSubstring("(*JobRegistry).wait"))
+		})
+	})
+
+	Context("with a job held at its stream until its context ends", func() {
+		var (
+			cut, release chan struct{}
+			letGo        func()
+			job          Job
+			failure      error
+		)
+		BeforeEach(func() {
+			cut, release = make(chan struct{}), make(chan struct{})
+			letGo = sync.OnceFunc(func() { close(release) })
+			entered := make(chan struct{}, 1)
+			reg = jobs(st, JobRegistryConfig{}, func() provider.Streamer {
+				return &heldStream{in: entered, release: release, cut: cut}
+			})
+			DeferCleanup(letGo) // before the registry's Shutdown, so a run left cut still ends
+			job = must(reg.Accept(jobBG, sess.ID, JobCommand{CommandID: "c1"}))
+			select {
+			case <-entered: // the run is at its stream, where a signal finds it
+			case <-time.After(10 * time.Second):
+				panic("the job never reached its stream")
+			}
+		})
+		It("refuses an empty job ID as usage, never as the whole session", func() {
+			Expect(ErrorCode(reg.Cancel(jobBG, sess.ID, ""))).To(Equal(CodeUsage))
+		})
+		It("keeps the live job running after an empty job ID", func() {
+			_ = reg.Cancel(jobBG, sess.ID, "")
+			Expect(reg.InUse()).To(Equal(1))
+		})
+		Describe("Cancel", func() {
+			var returned chan error
+			BeforeEach(func() {
+				ch := make(chan error, 1)
+				returned = ch // a local for the goroutine: the next spec rebinds returned
+				go func() { ch <- reg.Cancel(jobBG, sess.ID, job.JobID) }()
+				<-cut // the job's context is cut; its run is held at the stream until let go
+			})
+			It("has not returned while the job is still ending", func() {
+				Consistently(returned).WithTimeout(100 * time.Millisecond).WithPolling(10 * time.Millisecond).ShouldNot(Receive())
+			})
+			Context("once the run reached its end", func() {
+				BeforeEach(func() {
+					letGo()
+					failure = <-returned
+				})
+				It("returns no error", func() { Expect(failure).NotTo(HaveOccurred()) })
+				It("ends the job cancelled", func() {
+					Expect(jobOf(st, sess.ID, job.JobID).State).To(Equal(JobCancelled))
+				})
+				It("marks the session cancelled", func() { Expect(statusOf(st, sess.ID)).To(Equal("cancelled")) })
+				It("writes one session.cancelled", func() {
+					Expect(eventsOfType(st, sess.ID, session.TypeSessionCancelled)).To(HaveLen(1))
+				})
+				It("gives the slot back", func() { Expect(reg.InUse()).To(BeZero()) })
+				It("releases the run lease", func() { Expect(leaseFree(st, sess.ID)).To(Succeed()) })
+			})
+		})
+		Describe("Shutdown", func() {
+			var shutdown chan error
+			BeforeEach(func() {
+				ch := make(chan error, 1)
+				shutdown = ch // a local for the goroutine: the next spec rebinds shutdown
+				go func() { ch <- reg.Shutdown(jobBG) }()
+				<-cut // the registry is closing: the job's context was cut under its lock
+			})
+			It("has not returned while the job is still ending", func() {
+				Consistently(shutdown).WithTimeout(100 * time.Millisecond).WithPolling(10 * time.Millisecond).ShouldNot(Receive())
+			})
+			Context("once the run reached its end", func() {
+				BeforeEach(func() {
+					letGo()
+					failure = <-shutdown
+				})
+				It("returns no error", func() { Expect(failure).NotTo(HaveOccurred()) })
+				It("ends the job interrupted", func() {
+					Expect(jobOf(st, sess.ID, job.JobID).State).To(Equal(JobInterrupted))
+				})
+				It("records one session.interrupted", func() {
+					Expect(eventsOfType(st, sess.ID, TypeSessionInterrupted)).To(HaveLen(1))
+				})
+				It("records the reason shutdown", func() {
+					Expect(payloadFieldText(eventsOfType(st, sess.ID, TypeSessionInterrupted)[0].PayloadJSON, "reason")).To(Equal(ReasonShutdown))
+				})
+				It("leaves the session active", func() { Expect(statusOf(st, sess.ID)).To(Equal("active")) })
+				It("writes no session.cancelled", func() {
+					Expect(eventsOfType(st, sess.ID, session.TypeSessionCancelled)).To(BeEmpty())
+				})
+				It("gives the slot back", func() { Expect(reg.InUse()).To(BeZero()) })
+				It("releases the run lease", func() { Expect(leaseFree(st, sess.ID)).To(Succeed()) })
+				It("makes Accept refuse a later command", func() {
+					_, err := reg.Accept(jobBG, sess.ID, JobCommand{CommandID: "c2"})
+					Expect(err).To(MatchError(ErrJobRegistryClosed))
+				})
+				It("needs no second session.interrupted on the next run", func() {
+					next := newJobs(st, SessionExecLoopRequest{}, jobDone...)
+					must(next.Accept(jobBG, sess.ID, JobCommand{CommandID: "c2"}))
+					check(next.wait(jobBG))
+					Expect(eventsOfType(st, sess.ID, TypeSessionInterrupted)).To(HaveLen(1))
+				})
+			})
+		})
+		Context("when Shutdown is waiting for the job", func() {
+			BeforeEach(func() {
+				shutdown := make(chan error, 1)
+				go func() { shutdown <- reg.Shutdown(jobBG) }()
+				<-cut // the registry is closing: the job's context was cut under its lock
+				failure = reg.Cancel(jobBG, sess.ID, job.JobID)
+				letGo()
+				check(<-shutdown)
+			})
+			It("answers Cancel ErrJobRegistryClosed", func() { Expect(failure).To(MatchError(ErrJobRegistryClosed)) })
+			It("still ends the job interrupted", func() {
+				Expect(jobOf(st, sess.ID, job.JobID).State).To(Equal(JobInterrupted))
+			})
+			It("writes no session.cancelled for it", func() {
+				Expect(eventsOfType(st, sess.ID, session.TypeSessionCancelled)).To(BeEmpty())
+			})
+		})
+	})
+	Context("with a run Shutdown cuts at its second request, after a tool call", func() {
+		BeforeEach(func() {
+			arrived := make(chan struct{}, 1)
+			loop := SessionExecLoopRequest{Allow: []string{"echo"}}
+			reg = jobs(st, JobRegistryConfig{Loop: loop}, func() provider.Streamer { return &toolThenHold{arrived: arrived} })
+			must(reg.Accept(jobBG, sess.ID, JobCommand{CommandID: "c1"}))
+			select {
+			case <-arrived: // the run recorded its tool call and waits for its second request
+			case <-time.After(10 * time.Second):
+				panic("the run never asked for its second request")
+			}
+			check(reg.Shutdown(jobBG))
+		})
+		It("records session.interrupted after the partial output", func() {
+			Expect(types(eventsOfType(st, sess.ID, tool.TypeToolResult, TypeSessionInterrupted))).To(
+				Equal([]string{tool.TypeToolResult, TypeSessionInterrupted}))
+		})
+		It("leaves the session active", func() { Expect(statusOf(st, sess.ID)).To(Equal("active")) })
+	})
+
+	Describe("a job whose context a signal ended before its loop's first event", func() {
+		// ended accepts c1 on a context already cancelled with cause, and waits for its runner. The budget makes
+		// the loop's prologue stop at its first write, before any event.
+		ended := func(cause error) Job {
+			reg = newJobs(st, SessionExecLoopRequest{}, jobDone...)
+			cancelBeforeRun(reg, cause)
+			job := must(reg.Accept(jobBG, sess.ID, JobCommand{CommandID: "c1", Budget: 1}))
+			check(reg.wait(jobBG))
+			return job
+		}
+		DescribeTable("ends the job",
+			func(cause error, want JobState) {
+				job := ended(cause)
+				Expect(jobOf(st, sess.ID, job.JobID).State).To(Equal(want))
+			},
+			Entry("cancelled, for a cancel", &CancelCause{Reason: ReasonCancelled}, JobCancelled),
+			Entry("interrupted, for a shutdown", ErrJobShutdown, JobInterrupted),
+		)
+		DescribeTable("and leaves its session",
+			func(cause error, want string) {
+				ended(cause)
+				Expect(statusOf(st, sess.ID)).To(Equal(want))
+			},
+			Entry("cancelled, for a cancel", &CancelCause{Reason: ReasonCancelled}, "cancelled"),
+			Entry("active, for a shutdown", ErrJobShutdown, "active"),
+		)
+		It("records the reason shutdown for a shutdown", func() {
+			ended(ErrJobShutdown)
+			Expect(payloadFieldText(eventsOfType(st, sess.ID, TypeSessionInterrupted)[0].PayloadJSON, "reason")).To(Equal(ReasonShutdown))
+		})
+		It("gives the slot back", func() { ended(ErrJobShutdown); Expect(reg.InUse()).To(BeZero()) })
+		It("releases the run lease", func() {
+			ended(ErrJobShutdown)
+			Expect(leaseFree(st, sess.ID)).To(Succeed())
+		})
+	})
+
+	Context("when a job's loop stops before its first event with an error", func() {
+		var job Job
+		BeforeEach(func() {
+			// The default workdir cannot be created, as its parent is a file, so the run stops before any write.
+			reg = newJobs(st, SessionExecLoopRequest{Allow: []string{"delegate"}, Agents: "project", ProjectRoot: GinkgoT().TempDir()}, jobDone...)
+			check(os.WriteFile(SessionWorkdirRoot(reg.dbPath), nil, 0o600))
+			job = must(reg.Accept(jobBG, sess.ID, JobCommand{CommandID: "c1"}))
+			check(reg.wait(jobBG))
+		})
+		It("records the job interrupted", func() { Expect(jobOf(st, sess.ID, job.JobID).State).To(Equal(JobInterrupted)) })
+		It("with the reason loop_failed", func() {
+			Expect(payloadFieldText(eventsOfType(st, sess.ID, TypeSessionInterrupted)[0].PayloadJSON, "reason")).To(Equal(ReasonLoopFailed))
+		})
+		It("leaves its session active", func() { Expect(statusOf(st, sess.ID)).To(Equal("active")) })
+		It("gives the slot back", func() { Expect(reg.InUse()).To(BeZero()) })
+		It("releases the run lease", func() { Expect(leaseFree(st, sess.ID)).To(Succeed()) })
+	})
+
+	Context("given jobs no cancel on the session may name", func() {
+		var (
+			ended, foreign Job
+			other          *JobRegistry
+		)
+		BeforeEach(func() {
+			// The session's first job ended paused at its budget and a later one runs: only that one is live.
+			reg = newJobs(st, SessionExecLoopRequest{Allow: []string{"echo"}}, jobAsk...)
+			ended = must(reg.Accept(jobBG, sess.ID, JobCommand{CommandID: "c1", Budget: 1}))
+			check(reg.wait(jobBG))
+			reg.streamer = func(context.Context, *store.Session, JobCommand) (provider.Streamer, error) {
+				return &heldStream{}, nil
+			}
+			must(reg.Accept(jobBG, sess.ID, JobCommand{CommandID: "c2"}))
+			other = jobs(st, JobRegistryConfig{}, func() provider.Streamer { return &heldStream{} })
+			foreign = must(other.Accept(jobBG, jobSeed(st).ID, JobCommand{CommandID: "c1"}))
+		})
+		DescribeTable("Cancel answers job_not_found for",
+			func(jobID func() string) {
+				Expect(ErrorCode(reg.Cancel(jobBG, sess.ID, jobID()))).To(Equal(CodeJobNotFound))
+			},
+			Entry("a job of another session", func() string { return foreign.JobID }),
+			Entry("an unknown job ID", func() string { return "nope" }),
+			Entry("a job of this session that has ended", func() string { return ended.JobID }),
+		)
+		DescribeTable("and leaves the session as it was",
+			func(jobID func() string) {
+				before := stateOf(st, reg, sess.ID)
+				_ = reg.Cancel(jobBG, sess.ID, jobID())
+				Expect(stateOf(st, reg, sess.ID)).To(Equal(before))
+			},
+			Entry("a job of another session", func() string { return foreign.JobID }),
+			Entry("an unknown job ID", func() string { return "nope" }),
+			Entry("a job of this session that has ended", func() string { return ended.JobID }),
+		)
+		It("keeps the job of the other session running", func() {
+			_ = reg.Cancel(jobBG, sess.ID, foreign.JobID)
+			Expect(other.InUse()).To(Equal(1))
+		})
+		It("keeps the session's running job going after a cancel of its earlier one", func() {
+			_ = reg.Cancel(jobBG, sess.ID, ended.JobID)
+			Expect(reg.InUse()).To(Equal(1))
+		})
+	})
 })
+
+// asLeft is a session as a denied cancel must leave it: its status, the length of its log and the slots held.
+type asLeft struct {
+	status string
+	events int
+	inUse  int
+}
+
+func stateOf(st *store.Store, reg *JobRegistry, sessionID string) asLeft {
+	return asLeft{statusOf(st, sessionID), len(must(st.Replay(jobBG, sessionID))), reg.InUse()}
+}
