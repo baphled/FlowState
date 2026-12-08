@@ -2,6 +2,24 @@
 
 All notable changes to the FlowState project will be documented in this file.
 
+## [1.27.0](https://github.com/baphled/FlowState/compare/v1.26.0...v1.27.0) (2026-12-08)
+
+### Features
+
+* **app:** accept a durable job atomically under the serve-wide cap ([#621](https://github.com/baphled/FlowState/issues/621)) ([678cca1](https://github.com/baphled/FlowState/commit/678cca1e3756cdf92ee67d39dbffe9eafd3883ed))
+* **app:** cancel a durable job and interrupt jobs on shutdown ([#622](https://github.com/baphled/FlowState/issues/622)) ([c5f4b04](https://github.com/baphled/FlowState/commit/c5f4b0437025eb5c42b4b6327bf23b349f2dc2bc))
+* **app:** freeze the durable job command, status and error contract ([#619](https://github.com/baphled/FlowState/issues/619)) ([5a1b220](https://github.com/baphled/FlowState/commit/5a1b220470f2243b9b04ec812a7f29882af1b14a))
+* **app:** leave a shutdown-interrupted delegated child recoverable ([#624](https://github.com/baphled/FlowState/issues/624)) ([1b7aabc](https://github.com/baphled/FlowState/commit/1b7aabcddc29bbe666eeb864922a6752a448f5a6))
+* **app:** wire the durable job registry into flowstate serve ([#625](https://github.com/baphled/FlowState/issues/625)) ([7426d53](https://github.com/baphled/FlowState/commit/7426d530d5f58229b4c2418da378e88eb6cb4aad))
+* **build:** run and cancel a durable job from the session page ([#632](https://github.com/baphled/FlowState/issues/632)) ([68c06ff](https://github.com/baphled/FlowState/commit/68c06ffcae14437348513f9dafd1307a49afe955))
+* **build:** ship the web console inside the binary ([#630](https://github.com/baphled/FlowState/issues/630)) ([f892c43](https://github.com/baphled/FlowState/commit/f892c4328d3c457fce58a149aff31470805079c9))
+* **server:** serve the durable job routes behind job ports ([#623](https://github.com/baphled/FlowState/issues/623)) ([925f2a2](https://github.com/baphled/FlowState/commit/925f2a2085b7f1b27e8d825ee40491cc7e777faf))
+* **store:** reopen a completed session atomically with its event ([#629](https://github.com/baphled/FlowState/issues/629)) ([ee1c7cf](https://github.com/baphled/FlowState/commit/ee1c7cfc003bf04d7385521ec28588af1d71c8b5))
+
+### Bug Fixes
+
+* **build:** close http errors in the reconcile target ([#628](https://github.com/baphled/FlowState/issues/628)) ([618195e](https://github.com/baphled/FlowState/commit/618195e7f46383a5c842baf43d085418f68119f9))
+
 ## [1.26.0](https://github.com/baphled/FlowState/compare/v1.25.0...v1.26.0) (2026-12-05)
 
 ### Features
