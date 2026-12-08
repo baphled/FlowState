@@ -19,9 +19,11 @@ Every development branch is named:
   work (for example `chore/code-modularity-20261028`).
 
 Branches are created from `origin/next` inside the registered bare root
-(`~/Projects/FlowState.git`), per the worktree instructions in `AGENTS.md`.
-Working directly on `main` or `next` is illegal; every change goes through a
-feature branch PR.
+(`~/Projects/FlowState.git`). The repository states that rule in the
+[Always-rules](../AGENTS.md#always-rules) of `AGENTS.md`, which defers to the
+worktree rules in the Dropbox pack (`/FlowState/Dev/AGENTS.md`, "Delivery
+pipeline and attestation"). Working directly on `main` or `next` is illegal;
+every change goes through a feature branch PR.
 
 ## Allowed prefixes
 
