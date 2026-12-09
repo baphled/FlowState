@@ -10,6 +10,6 @@ import { useAuthStore } from './stores/auth';
 const app = createApp(App);
 app.use(createPinia());
 // Any same-origin API 401 marks the auth store unauthorized; the shell then redirects to sign-in.
-installAuthObserver(window, () => useAuthStore().markUnauthorized());
+installAuthObserver(window, (sent) => useAuthStore().markUnauthorizedFor(sent));
 app.use(router);
 app.mount('#app');

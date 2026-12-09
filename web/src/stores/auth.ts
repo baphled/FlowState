@@ -40,6 +40,11 @@ export const useAuthStore = defineStore('auth', () => {
     unauthorized.value = true;
   }
 
+  /** Records a 401 only when `sent`, the token the request carried, is the token now held (W1g.4). */
+  function markUnauthorizedFor(sent: string | undefined): void {
+    if (sent === (token.value ?? undefined)) unauthorized.value = true;
+  }
+
   /** Consumes the unauthorized flag. */
   function acknowledgeUnauthorized(): void {
     unauthorized.value = false;
@@ -68,6 +73,7 @@ export const useAuthStore = defineStore('auth', () => {
     token,
     unauthorized,
     markUnauthorized,
+    markUnauthorizedFor,
     acknowledgeUnauthorized,
     setToken,
     clear,

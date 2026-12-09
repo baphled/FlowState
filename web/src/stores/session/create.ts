@@ -1,5 +1,6 @@
 import { defineStore } from 'pinia';
 import { computed, ref, shallowRef } from 'vue';
+import { bearer } from '../../api/bearer';
 import type { SessionCreateRequest, SessionNew } from '../../contract/http';
 import {
   SessionsHttpError,
@@ -117,10 +118,7 @@ export const useSessionCreateStore = defineStore('session-create', () => {
       const response = await fetch('/sessions', {
         method: 'POST',
         signal: ctl.signal,
-        headers:
-          opts.token === undefined
-            ? json
-            : { ...json, Authorization: `Bearer ${opts.token}` },
+        headers: { ...json, ...bearer(opts.token) },
         body: JSON.stringify({
           provider: input.provider,
           model: input.model,
