@@ -26,6 +26,7 @@ import type {
 } from '../../stores/session/detail';
 import type { useEventsStore } from '../../stores/events';
 import { axeViolations } from '../../testing/axe';
+import ChildSessions from './ChildSessions.vue';
 import RunControls from './RunControls.vue';
 import SessionActions from './SessionActions.vue';
 import SessionDetail from './SessionDetail.vue';
@@ -41,6 +42,7 @@ import SessionTimeline from './SessionTimeline.vue';
 // navigation unmounts it. The three store MODULES are replaced (vi.mock; @pinia/testing is not a
 // dependency) by REACTIVE fixtures exposing the surfaces the children read, so a change made
 // through a proxy re-renders the page as a store change would, and the actions are spies.
+// `ChildSessions` (W7a.1) is STUBBED likewise (ChildSessions.spec owns it): the page is proved through its props and the parent link.
 // `RunControls` (W4b.1) is STUBBED (its store and lifecycle are RunControls.spec's): the page is proved through its props and `jobEnded`.
 
 /** The detail surface the fixture provides, as the page and `SessionDetail` consume it. */
@@ -183,7 +185,10 @@ describe('SessionPage', () => {
     router = createRouter({ history: createMemoryHistory(), routes });
     await router.push(path);
     await router.isReady();
-    const global = { plugins: [router], stubs: { RunControls: true } };
+    const global = {
+      plugins: [router],
+      stubs: { RunControls: true, ChildSessions: true },
+    };
     wrapper = shell
       ? mount(App, {
           attachTo: document.body,
@@ -391,6 +396,53 @@ describe('SessionPage', () => {
     it('yields no axe violation', async () => {
       const view = await attach();
       expect(await axeViolations(view.element)).toEqual([]);
+    });
+  });
+
+  describe('Given the session route and a token (W7a.1)', () => {
+    it('renders ChildSessions with the route id and the token', async () => {
+      const view = await attach({ token: TOKEN });
+      const children = view.findComponent(ChildSessions);
+      expect([children.props('sessionId'), children.props('token')]).toEqual([
+        ID,
+        TOKEN,
+      ]);
+    });
+
+    it('renders ChildSessions beneath the run controls', async () => {
+      const view = await attach();
+      const after = view
+        .findComponent(RunControls)
+        .element.compareDocumentPosition(
+          view.findComponent(ChildSessions).element,
+        );
+      expect(after & Node.DOCUMENT_POSITION_FOLLOWING).not.toBe(0);
+    });
+  });
+
+  describe('Given a child session whose parent_id is set', () => {
+    beforeEach(() => {
+      ready({ ...session(ID), parent_id: 'par' });
+    });
+
+    it('links to the parent session page', async () => {
+      const view = await attach();
+      expect(view.find('[data-parent-link]').attributes('href')).toBe(
+        `${router.options.history.base}/sessions/par`,
+      );
+    });
+
+    it('yields no axe violation', async () => {
+      const view = await attach();
+      expect(await axeViolations(view.element)).toEqual([]);
+    });
+  });
+
+  describe('Given a root session', () => {
+    it('renders no parent link', async () => {
+      ready(session(ID));
+      const view = await attach();
+      expect(view.find('[data-parent-link]').exists()).toBe(false);
     });
   });
 
