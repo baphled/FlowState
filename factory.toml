@@ -223,6 +223,7 @@ blocking = false
 timeout = 480
 filter = '^New findings|^NEW '
 output = "head:5"
+error_output = "tail:3"                # a failed scan shows its last three lines, as precheck.sh did
 on_timeout = "== security: scan timed out after 8 minutes (advisory)"
 on_error = "== security: scan error exit {exit} (advisory)"
 
