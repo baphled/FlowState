@@ -21,6 +21,7 @@ import {
   DetailProtocolError,
   DetailUsageError,
   type DetailError,
+  type DetailOptions,
   type DetailStatus,
 } from '../../stores/session/detail';
 import { axeViolations } from '../../testing/axe';
@@ -39,7 +40,7 @@ interface Surface {
   detail: Readonly<Session> | null;
   status: DetailStatus;
   error: DetailError | undefined;
-  loadDetail: Mock<(id: string) => Promise<void>>;
+  loadDetail: Mock<(id: string, opts?: DetailOptions) => Promise<void>>;
   clear: Mock<() => void>;
 }
 
@@ -122,9 +123,9 @@ describe('SessionDetail', () => {
   let wrapper: VueWrapper | undefined;
 
   /** Mounts the view for `id` on document.body (axe rejects a detached subtree). */
-  function attach(id = 's1'): VueWrapper {
+  function attach(id = 's1', token?: string): VueWrapper {
     wrapper = mount(SessionDetail, {
-      props: { sessionId: id },
+      props: { sessionId: id, token },
       attachTo: document.body,
     });
     return wrapper;
@@ -141,7 +142,9 @@ describe('SessionDetail', () => {
       detail: null,
       status: 'loading',
       error: undefined,
-      loadDetail: vi.fn<(id: string) => Promise<void>>(() => Promise.resolve()),
+      loadDetail: vi.fn<(id: string, opts?: DetailOptions) => Promise<void>>(
+        () => Promise.resolve(),
+      ),
       clear: vi.fn<() => void>(),
     });
     mocked.store = store;
@@ -156,19 +159,55 @@ describe('SessionDetail', () => {
   describe('Given the sessionId prop', () => {
     it('calls loadDetail with the prop exactly once on mount', () => {
       attach('s1');
-      expect(store.loadDetail.mock.calls).toEqual([['s1']]);
+      expect(store.loadDetail.mock.calls).toEqual([
+        ['s1', { token: undefined }],
+      ]);
     });
 
     it('calls loadDetail with the new id when the prop changes', async () => {
       const view = attach('s1');
       await view.setProps({ sessionId: 's2' });
-      expect(store.loadDetail.mock.calls).toEqual([['s1'], ['s2']]);
+      expect(store.loadDetail.mock.calls).toEqual([
+        ['s1', { token: undefined }],
+        ['s2', { token: undefined }],
+      ]);
     });
 
     it('calls clear on unmount', () => {
       const view = attach('s1');
       view.unmount();
       expect(store.clear).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  describe('Given a token prop', () => {
+    const TOKEN = 'tok';
+
+    it('calls loadDetail with the id and the token on mount', () => {
+      attach('s1', TOKEN);
+      expect(store.loadDetail.mock.calls).toEqual([['s1', { token: TOKEN }]]);
+    });
+
+    it('calls loadDetail with the new id and the token when the id changes', async () => {
+      const view = attach('s1', TOKEN);
+      await view.setProps({ sessionId: 's2' });
+      expect(store.loadDetail.mock.calls[1]).toEqual(['s2', { token: TOKEN }]);
+    });
+
+    it('calls loadDetail with the id and the token on retry', () => {
+      failed(new DetailNetworkError('down', { cause: undefined }));
+      const view = attach('s1', TOKEN);
+      activate(retryControl(view).element);
+      expect(store.loadDetail.mock.calls[1]).toEqual(['s1', { token: TOKEN }]);
+    });
+
+    it('puts the token in no DOM attribute', () => {
+      attach('s1', TOKEN);
+      const values = Array.from(
+        document.body.querySelectorAll<Element>('*'),
+        (el) => Array.from(el.attributes, (a) => a.value),
+      ).flat();
+      expect(values).not.toContain(TOKEN);
     });
   });
 
@@ -243,7 +282,11 @@ describe('SessionDetail', () => {
       const view = attach('s1');
       await view.setProps({ sessionId: 's2' });
       activate(retryControl(view).element);
-      expect(store.loadDetail.mock.calls).toEqual([['s1'], ['s2'], ['s2']]);
+      expect(store.loadDetail.mock.calls).toEqual([
+        ['s1', { token: undefined }],
+        ['s2', { token: undefined }],
+        ['s2', { token: undefined }],
+      ]);
     });
 
     it('yields no axe violation', async () => {

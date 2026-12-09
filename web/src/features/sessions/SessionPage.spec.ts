@@ -8,6 +8,7 @@ import {
   vi,
   type Mock,
 } from 'vitest';
+import { createPinia } from 'pinia';
 import { nextTick, reactive } from 'vue';
 import { createMemoryHistory, createRouter, type Router } from 'vue-router';
 import App from '../../App.vue';
@@ -184,7 +185,11 @@ describe('SessionPage', () => {
     await router.isReady();
     const global = { plugins: [router], stubs: { RunControls: true } };
     wrapper = shell
-      ? mount(App, { attachTo: document.body, global })
+      ? mount(App, {
+          attachTo: document.body,
+          // The shell reads the auth store (W1g.1), so it needs a Pinia; the session stores stay mocked.
+          global: { ...global, plugins: [router, createPinia()] },
+        })
       : mount(SessionPage, {
           props: { token },
           attachTo: document.body,
@@ -296,7 +301,9 @@ describe('SessionPage', () => {
     it('loads the detail exactly once on mount', async () => {
       // SessionDetail owns the load; the page adds none, so there is no double load.
       await attach();
-      expect(detail.loadDetail.mock.calls).toStrictEqual([[ID]]);
+      expect(detail.loadDetail.mock.calls).toStrictEqual([
+        [ID, { token: undefined }],
+      ]);
     });
 
     it('opens the timeline stream exactly once on mount', async () => {
@@ -313,6 +320,16 @@ describe('SessionPage', () => {
       expect(events.open.mock.calls).toEqual([[ID, { token: TOKEN }]]);
     });
 
+    it('hands the token to the detail', async () => {
+      const view = await attach({ token: TOKEN });
+      expect(view.findComponent(SessionDetail).props('token')).toBe(TOKEN);
+    });
+
+    it('loads the detail with the token on mount', async () => {
+      await attach({ token: TOKEN });
+      expect(detail.loadDetail.mock.calls[0]).toEqual([ID, { token: TOKEN }]);
+    });
+
     it('hands the token to the actions', async () => {
       const view = await attach({ token: TOKEN });
       expect(view.findComponent(SessionActions).props('token')).toBe(TOKEN);
@@ -322,7 +339,7 @@ describe('SessionPage', () => {
       const view = await attach({ token: TOKEN });
       view.findComponent(SessionActions).vm.$emit('closed', CLOSED);
       expect(detail.loadDetail.mock.calls).toEqual([
-        [ID],
+        [ID, { token: TOKEN }],
         [ID, { token: TOKEN }],
       ]);
     });
@@ -342,7 +359,7 @@ describe('SessionPage', () => {
       const view = await attach({ token: TOKEN });
       view.findComponent(RunControls).vm.$emit('jobEnded');
       expect(detail.loadDetail.mock.calls).toEqual([
-        [ID],
+        [ID, { token: TOKEN }],
         [ID, { token: TOKEN }],
       ]);
     });
@@ -353,7 +370,7 @@ describe('SessionPage', () => {
       const view = await attach();
       view.findComponent(SessionActions).vm.$emit('closed', CLOSED);
       expect(detail.loadDetail.mock.calls).toStrictEqual([
-        [ID],
+        [ID, { token: undefined }],
         [ID, { token: undefined }],
       ]);
     });
@@ -395,7 +412,7 @@ describe('SessionPage', () => {
       const view = await attach();
       await closeAnswered(view, { closeStatus: 'ready', closed: CLOSED });
       expect(detail.loadDetail.mock.calls).toStrictEqual([
-        [ID],
+        [ID, { token: undefined }],
         [ID, { token: undefined }],
       ]);
     });
@@ -422,14 +439,19 @@ describe('SessionPage', () => {
       await attach({ shell: true });
       await router.push(`/sessions/${OTHER}`);
       await flushPromises();
-      expect(detail.loadDetail.mock.calls).toStrictEqual([[ID], [OTHER]]);
+      expect(detail.loadDetail.mock.calls).toStrictEqual([
+        [ID, { token: undefined }],
+        [OTHER, { token: undefined }],
+      ]);
     });
   });
 
   describe('Given a route that names no session', () => {
     it('hands the detail store an empty id, which it refuses before any request', async () => {
       await attach({ path: '/sessions' });
-      expect(detail.loadDetail.mock.calls).toStrictEqual([['']]);
+      expect(detail.loadDetail.mock.calls).toStrictEqual([
+        ['', { token: undefined }],
+      ]);
     });
   });
 
