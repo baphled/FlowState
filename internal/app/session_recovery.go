@@ -48,11 +48,23 @@ func crashedFromEvents(events []store.RecordedEvent) bool {
 	if !hasRunActivity {
 		return false
 	}
+	// followUp is set by a user.message seen after the marker under
+	// inspection and cleared by session.resumed. A first turn and a resumed
+	// turn echo their user.message after turn.start or session.resumed, so
+	// position alone tells that echo from a follow-up after turn.end,
+	// session.paused or session.interrupted, which is a dangling turn.
+	followUp := false
 	for i := len(events) - 1; i >= 0; i-- {
 		switch events[i].Type {
+		case "user.message":
+			followUp = true
+		case "session.resumed":
+			followUp = false
 		case "turn.start":
 			return true
-		case "turn.end", "session.cancelled", "session.paused", "session.interrupted":
+		case "turn.end", "session.paused", "session.interrupted":
+			return followUp
+		case "session.cancelled":
 			return false
 		}
 	}
