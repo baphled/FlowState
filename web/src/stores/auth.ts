@@ -32,6 +32,23 @@ function writeStored(value: string | null): void {
  */
 export const useAuthStore = defineStore('auth', () => {
   const token = ref<string | null>(readStored());
+  /** True after an API 401 until the shell consumes it (W1g.3), or a token is set or cleared. */
+  const unauthorized = ref(false);
+
+  /** Records that the API answered 401. */
+  function markUnauthorized(): void {
+    unauthorized.value = true;
+  }
+
+  /** Records a 401 only when `sent`, the token the request carried, is the token now held (W1g.4). */
+  function markUnauthorizedFor(sent: string | undefined): void {
+    if (sent === (token.value ?? undefined)) unauthorized.value = true;
+  }
+
+  /** Consumes the unauthorized flag. */
+  function acknowledgeUnauthorized(): void {
+    unauthorized.value = false;
+  }
 
   /** Holds `value` trimmed as the token; a blank value clears it. */
   function setToken(value: string): void {
@@ -41,14 +58,24 @@ export const useAuthStore = defineStore('auth', () => {
       return;
     }
     token.value = trimmed;
+    unauthorized.value = false;
     writeStored(trimmed);
   }
 
   /** Forgets the token, in memory and in storage. */
   function clear(): void {
     token.value = null;
+    unauthorized.value = false;
     writeStored(null);
   }
 
-  return { token, setToken, clear };
+  return {
+    token,
+    unauthorized,
+    markUnauthorized,
+    markUnauthorizedFor,
+    acknowledgeUnauthorized,
+    setToken,
+    clear,
+  };
 });

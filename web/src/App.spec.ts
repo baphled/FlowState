@@ -8,6 +8,7 @@ import {
   type RouteRecordRaw,
   type Router,
 } from 'vue-router';
+import SignInView from './features/auth/SignInView.vue';
 import NewSessionView from './features/sessions/NewSessionView.vue';
 import SessionPage from './features/sessions/SessionPage.vue';
 import SessionsList from './features/sessions/SessionsList.vue';
@@ -229,6 +230,106 @@ describe('App shell', () => {
 
     it('yields no axe violation', async () => {
       await shell('/sign-in');
+      expect(await axeViolations(document.body)).toEqual([]);
+    });
+  });
+
+  describe('Given an API 401 flagged in the store', () => {
+    /** The shell mounted on `path`, with the real routes, and its auth store. */
+    async function flagged(path: string) {
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(() => Promise.resolve(Response.json([]))),
+      );
+      sessionStorage.clear();
+      const pinia = createPinia();
+      setActivePinia(pinia);
+      router = createRouter({ history: createMemoryHistory(), routes });
+      await router.push(path);
+      wrapper = mount(App, {
+        attachTo: document.body,
+        global: { plugins: [pinia, router] },
+      });
+      await flushPromises();
+      const { useAuthStore } = await import('./stores/auth');
+      return useAuthStore();
+    }
+
+    it('replaces the route with sign-in carrying the current route as redirect', async () => {
+      const auth = await flagged('/sessions/abc');
+      auth.markUnauthorized();
+      await flushPromises();
+      expect(router.currentRoute.value.fullPath).toBe(
+        '/sign-in?redirect=/sessions/abc',
+      );
+    });
+
+    it('resolves the redirect to SignInView', async () => {
+      const auth = await flagged('/sessions/abc');
+      auth.markUnauthorized();
+      await flushPromises();
+      expect(router.currentRoute.value.matched[0]?.components?.default).toBe(
+        SignInView,
+      );
+    });
+
+    it('consumes the flag with the redirect', async () => {
+      const auth = await flagged('/sessions/abc');
+      auth.markUnauthorized();
+      await flushPromises();
+      expect(auth.unauthorized).toBe(false);
+    });
+
+    it('redirects again on a second 401 later', async () => {
+      const auth = await flagged('/sessions/abc');
+      auth.markUnauthorized();
+      await flushPromises();
+      await router.push('/sessions/def');
+      auth.markUnauthorized();
+      await flushPromises();
+      expect(router.currentRoute.value.fullPath).toBe(
+        '/sign-in?redirect=/sessions/def',
+      );
+    });
+
+    it('does not navigate when already on sign-in', async () => {
+      const auth = await flagged('/sign-in');
+      const replace = vi.spyOn(router, 'replace');
+      auth.markUnauthorized();
+      await flushPromises();
+      expect(replace).not.toHaveBeenCalled();
+    });
+
+    it('does not navigate on a trailing-slash sign-in path', async () => {
+      const auth = await flagged('/sign-in/');
+      const replace = vi.spyOn(router, 'replace');
+      auth.markUnauthorized();
+      await flushPromises();
+      expect(replace).not.toHaveBeenCalled();
+    });
+
+    it('keeps the flag while on sign-in', async () => {
+      const auth = await flagged('/sign-in');
+      auth.markUnauthorized();
+      await flushPromises();
+      expect(auth.unauthorized).toBe(true);
+    });
+
+    it('redirects back to sign-in when the user leaves it with the flag set', async () => {
+      const auth = await flagged('/sign-in');
+      auth.markUnauthorized();
+      await flushPromises();
+      await router.push('/sessions');
+      await flushPromises();
+      expect(router.currentRoute.value.fullPath).toBe(
+        '/sign-in?redirect=/sessions',
+      );
+    });
+
+    it('yields no axe violation over the shell', async () => {
+      const auth = await flagged('/sessions/abc');
+      auth.markUnauthorized();
+      await flushPromises();
       expect(await axeViolations(document.body)).toEqual([]);
     });
   });

@@ -1,5 +1,6 @@
 import { defineStore } from 'pinia';
 import { computed, ref, shallowRef } from 'vue';
+import { bearer } from '../api/bearer';
 import { parseSseStream, SseProtocolError, SseServerError } from '../api/sse';
 import type { SessionEvent } from '../api/sse';
 
@@ -167,10 +168,7 @@ export const useEventsStore = defineStore('events', () => {
         `/sessions/${encodeURIComponent(id)}/events/stream?after=${lastId.value ?? -1}`,
         {
           signal: ctl.signal,
-          headers:
-            token === undefined
-              ? undefined
-              : { Authorization: `Bearer ${token}` },
+          headers: bearer(token),
         },
       );
       if (gen !== generation) return { kind: 'superseded', delivered };

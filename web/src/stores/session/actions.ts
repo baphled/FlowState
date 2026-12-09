@@ -1,5 +1,6 @@
 import { defineStore } from 'pinia';
 import { computed, ref, shallowRef } from 'vue';
+import { bearer } from '../../api/bearer';
 import type { Session, SessionDoctor } from '../../contract/http';
 
 /** What `doctor` and `close` take: `token` is sent as `Authorization: Bearer` when set. */
@@ -150,10 +151,6 @@ function session(body: unknown, id: string): Readonly<Session> {
   if (body.id !== id) throw protocol('another session answered');
   return Object.freeze(body as unknown as Session);
 }
-
-/** The `Authorization: Bearer` header for `token`, or none without one. */
-const bearer = (token: string | undefined) =>
-  token === undefined ? undefined : { Authorization: `Bearer ${token}` };
 
 /** A non-200 answer as its typed error; a body without the api-error shape leaves `code` unset and the message `HTTP <status>`. */
 async function httpError(response: Response): Promise<SessionActionHttpError> {

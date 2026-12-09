@@ -19,12 +19,12 @@ test('signing in with the serve token lets the console create and list a session
     'success',
     async (stack) => {
       await page.goto(`${stack.serverURL}/ui/sessions`);
-      await expect(page.getByRole('alert')).toBeVisible();
+      await page.waitForURL(/\/ui\/sign-in\?redirect=(%2F|\/)sessions/);
 
-      await page.goto(`${stack.serverURL}/ui/sign-in?redirect=/sessions/new`);
       await page.getByLabel('Access token', { exact: true }).fill(TOKEN);
       await page.getByRole('button', { name: 'Save' }).click();
-      await page.waitForURL(`${stack.serverURL}/ui/sessions/new`);
+      await page.waitForURL(`${stack.serverURL}/ui/sessions`);
+      await page.goto(`${stack.serverURL}/ui/sessions/new`);
 
       await page.getByLabel('Provider', { exact: true }).fill('z.ai');
       await page.getByLabel('Model', { exact: true }).fill('glm-5.3');

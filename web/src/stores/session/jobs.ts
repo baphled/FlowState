@@ -1,5 +1,6 @@
 import { defineStore } from 'pinia';
 import { computed, ref, shallowRef } from 'vue';
+import { bearer } from '../../api/bearer';
 import type { SessionJob, SessionJobRequest } from '../../contract/http';
 import { SessionsNetworkError, SessionsProtocolError } from './sessions';
 
@@ -102,7 +103,7 @@ const headers = (
   json = false,
 ): Record<string, string> => ({
   ...(json ? { 'Content-Type': 'application/json' } : {}),
-  ...(token === undefined ? {} : { Authorization: `Bearer ${token}` }),
+  ...bearer(token),
 });
 /** Whether a refusal says the jobs held are stale, so run and cancel reload after it as after a success. */
 const stale = (settled: Settled): boolean =>
