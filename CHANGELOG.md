@@ -2,6 +2,13 @@
 
 All notable changes to the FlowState project will be documented in this file.
 
+## [1.29.0](https://github.com/baphled/FlowState/compare/v1.28.0...v1.29.0) (2026-12-09)
+
+### Features
+
+* **build:** send the user to sign-in when the api answers 401 ([#636](https://github.com/baphled/FlowState/issues/636)) ([f31d863](https://github.com/baphled/FlowState/commit/f31d863cc25f435cc0b8f2f9e97923885d787848))
+* **build:** share one bearer helper and ignore a stale-token 401 ([#638](https://github.com/baphled/FlowState/issues/638)) ([0c9c675](https://github.com/baphled/FlowState/commit/0c9c6753549e5b7dd9cfe5e22cf2aa4392bdc711))
+
 ## [1.28.0](https://github.com/baphled/FlowState/compare/v1.27.0...v1.28.0) (2026-12-09)
 
 ### Features
