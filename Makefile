@@ -30,11 +30,15 @@ reconcile: ## Run the reconciliation gate for one admitted packet (CHECKPOINT=<n
 check-reconciliation: ## Run the reconciliation gate test suites
 	python3 -B -m unittest discover -s scripts/tests -p 'test_reconcile_*.py' -v
 
+# The release tool is the software factory's, installed by its pipeline/install.sh; FACTORY_HOME is this project's home.
+FACTORY_RELEASE ?= $(HOME)/.cache/flowstate-pipeline/release_cli.py
+FACTORY_RELEASE_HOME ?= $(HOME)/Projects/FlowState.git/.factory
+
 release: ## Cut a release from the integration tip ([BOUNDARY=<sha>] [DRY_RUN=1])
-	python3 -B -m scripts.release_cli $(if $(BOUNDARY),--boundary $(BOUNDARY),) $(if $(DRY_RUN),--dry-run,)
+	FACTORY_HOME="$(FACTORY_RELEASE_HOME)" python3 -B "$(FACTORY_RELEASE)" --worktree "$(CURDIR)" $(if $(BOUNDARY),--boundary $(BOUNDARY),) $(if $(DRY_RUN),--dry-run,)
 
 release-restore: ## Restore main protection from a release record (RECORD=<dir>)
-	python3 -B -m scripts.release_cli --restore "$(RECORD)"
+	FACTORY_HOME="$(FACTORY_RELEASE_HOME)" python3 -B "$(FACTORY_RELEASE)" --worktree "$(CURDIR)" --restore "$(RECORD)"
 
 check-release: ## Run the release automation test suites
 	python3 -B -m unittest discover -s scripts/tests -p 'test_release_*.py' -v
