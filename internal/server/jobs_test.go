@@ -393,6 +393,11 @@ var _ = Describe("Job cancel body", func() {
 		Expect(reply{rec.Code, rec.Body.String()}).To(Equal(reply{http.StatusOK, jobCancelJSON}))
 	})
 
+	It("refuses a cross-site cancel with no body as 400 usage and calls no port", func() {
+		rec := doWith(s, http.MethodPost, jobCancelPath, "", map[string]string{"Sec-Fetch-Site": "cross-site"})
+		Expect(reply{rec.Code, strings.Join(f.portCalls, ";")}).To(Equal(reply{http.StatusBadRequest, ""}))
+	})
+
 	DescribeTable("cancels the whole session, as before the job body, when no job is named",
 		func(body string, headers map[string]string) {
 			doWith(s, http.MethodPost, jobCancelPath, body, headers)
@@ -400,7 +405,6 @@ var _ = Describe("Job cancel body", func() {
 		},
 		Entry("no body", "", nil),
 		Entry("no body under a form content type", "", formType),
-		Entry("a cross-site request with no body", "", map[string]string{"Sec-Fetch-Site": "cross-site"}),
 		Entry("an empty JSON object", `{}`, jsonType),
 	)
 
