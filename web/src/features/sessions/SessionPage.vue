@@ -15,14 +15,17 @@
  * controls show their own outcome. `RunControls` (W4b.1) mounts beneath the actions with the same
  * id, status and token and owns its own store's lifetime. The router mounts one route at a time,
  * so the children's clear-on-unmount is safe.
+ * `ChildSessions` (W7a.1) mounts beneath the run controls with the same id and token, and a child
+ * session's page (`parent_id` non-empty) opens with a `data-parent-link` to its parent's page.
  *
  * The page root is a plain element, not a `main`: `SessionDetail` carries the page's landmark and
  * heading, and the timeline and the controls keep the same landmark context they were audited in.
  */
 import { computed } from 'vue';
-import { useRoute } from 'vue-router';
+import { RouterLink, useRoute } from 'vue-router';
 import { useSessionDetailStore } from '../../stores/session/detail';
 import SessionActions from './SessionActions.vue';
+import ChildSessions from './ChildSessions.vue';
 import RunControls from './RunControls.vue';
 import SessionDetail from './SessionDetail.vue';
 import SessionTimeline from './SessionTimeline.vue';
@@ -43,6 +46,9 @@ const id = computed(() => String(route.params.id ?? ''));
 /** The detail store's current status for the controls' close rule: empty until the detail is held, so close stays enabled. */
 const sessionStatus = computed(() => detail.detail?.status ?? '');
 
+/** The parent session's id, empty for a root session or while no detail is held. */
+const parentId = computed(() => detail.detail?.parent_id ?? '');
+
 /** Reloads the route's session once the controls closed it or its active job ended, so the status refreshes and close and run disable. */
 function reload(): void {
   void detail.loadDetail(id.value, { token: props.token });
@@ -51,6 +57,14 @@ function reload(): void {
 
 <template>
   <div>
+    <nav v-if="parentId !== ''" aria-label="Parent session">
+      <RouterLink
+        :to="`/sessions/${encodeURIComponent(parentId)}`"
+        data-parent-link
+      >
+        Parent session
+      </RouterLink>
+    </nav>
     <SessionDetail :session-id="id" :token="token" />
     <SessionTimeline :session-id="id" :token="token" />
     <SessionActions
@@ -65,5 +79,6 @@ function reload(): void {
       :token="token"
       @job-ended="reload"
     />
+    <ChildSessions :session-id="id" :token="token" />
   </div>
 </template>
