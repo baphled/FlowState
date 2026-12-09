@@ -61,7 +61,11 @@ func (s *Server) Handler() http.Handler {
 	// /ui/ included, takes the "/" pattern and the token middleware.
 	outer := http.NewServeMux()
 	outer.Handle(uiPattern, http.StripPrefix(uiPrefix, s.console()))
-	outer.Handle("/", s.withToken(s.withBodyLimit(mux)))
+	api := s.withBodyLimit(mux)
+	if s.token == "" {
+		api = s.withCrossSiteGuard(api)
+	}
+	outer.Handle("/", s.withToken(api))
 	return outer
 }
 
@@ -155,6 +159,9 @@ func (s *Server) httpServer() *http.Server {
 // Serve runs Handler on l until ctx is done, then drains within 5s.
 func (s *Server) Serve(ctx context.Context, l net.Listener) error {
 	srv := s.httpServer()
+	if s.token == "" && isLoopbackListener(l) {
+		srv.Handler = s.withHostGuard(srv.Handler) // console included
+	}
 	// Requests inherit the serve context, so shutdown cancels in-flight
 	// reads instead of waiting the whole grace period on them; writes
 	// opt out through writeContext and are drained by Shutdown.
