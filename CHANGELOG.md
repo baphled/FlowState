@@ -2,6 +2,16 @@
 
 All notable changes to the FlowState project will be documented in this file.
 
+## [1.30.0](https://github.com/baphled/FlowState/compare/v1.29.0...v1.30.0) (2026-12-09)
+
+### Features
+
+* **build:** drill from a session to its child agents ([#640](https://github.com/baphled/FlowState/issues/640)) ([87fc106](https://github.com/baphled/FlowState/commit/87fc1060876a5c5ab3af8a67b1fe0a415ed1da02))
+
+### Bug Fixes
+
+* **server:** guard the serve surface against browsers from other sites ([#641](https://github.com/baphled/FlowState/issues/641)) ([a1f9df0](https://github.com/baphled/FlowState/commit/a1f9df0239d99832368880b7553e507bde12355f))
+
 ## [1.29.0](https://github.com/baphled/FlowState/compare/v1.28.0...v1.29.0) (2026-12-09)
 
 ### Features
