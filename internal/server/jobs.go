@@ -10,7 +10,6 @@ import (
 	"mime"
 	"net/http"
 	"slices"
-	"strings"
 )
 
 // jobMessages are the constant messages the job routes and the SSE error frame answer for the durable job codes
@@ -175,21 +174,21 @@ func (s *Server) cancelJob(w http.ResponseWriter, r *http.Request, id, jobID str
 // acceptJSON guards the job POST bodies (RUN-D7 condition 7). The request
 // must carry Content-Type application/json, so a browser page cannot
 // deliver a JSON body through a text/plain form POST. And while no token
-// is configured, so any page may call the server, its Sec-Fetch-Site must
-// not be cross-site or same-site: with a token configured that header is
+// is configured it applies refuseCrossSite, as withCrossSiteGuard does for
+// every state-changing route: with a token configured those headers are
 // not consulted, because a page cannot attach the bearer to such a
 // request without a CORS preflight the server never approves. A refused
-// request is 400 usage and reaches no port. The existing routes are not
-// guarded (REQ-RUN-05).
+// request is 400 usage and reaches no port.
 func (s *Server) acceptJSON(w http.ResponseWriter, r *http.Request) bool {
 	if mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type")); err != nil || mediaType != "application/json" {
 		s.writeErrorStatus(w, http.StatusBadRequest, "usage", "Content-Type must be application/json")
 		return false
 	}
-	site := r.Header.Get("Sec-Fetch-Site")
-	if s.token == "" && (strings.EqualFold(site, "cross-site") || strings.EqualFold(site, "same-site")) {
-		s.writeErrorStatus(w, http.StatusBadRequest, "usage", "cross-site and same-site requests are refused without a bearer token")
-		return false
+	if s.token == "" {
+		if reason, refused := refuseCrossSite(r); refused {
+			s.writeErrorStatus(w, http.StatusBadRequest, "usage", reason)
+			return false
+		}
 	}
 	return true
 }
