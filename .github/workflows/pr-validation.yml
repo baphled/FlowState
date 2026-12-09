@@ -161,7 +161,7 @@ jobs:
           # selector come from the protected base, never the candidate, and
           # the kind (feat/docs/...) from the head commit subject, so a
           # feature PR is sized against its feature tier.
-          budget=500
+          budget=600  # fallback matches .env.ci
           if git cat-file -e "$PR_BASE_SHA:.env.ci" 2>/dev/null; then
             git show "$PR_BASE_SHA:.env.ci" > "$RUNNER_TEMP/env_ci_base"
             if git cat-file -e "$PR_BASE_SHA:scripts/pr_review_budget.py" 2>/dev/null; then

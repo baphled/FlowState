@@ -88,7 +88,7 @@ jobs:
           # Read the budget only from the trusted target, never the candidate PR.
           # Kind-aware: docs commits select FLOWSTATE_PR_MAX_LINES_DOCS via the
           # base-branch selector; other kinds fall through to FLOWSTATE_PR_MAX_LINES.
-          # Bootstrap before .env.ci exists on next with the original 500-line cap.
+          # Bootstrap before .env.ci exists on next; the 600 fallback matches .env.ci.
           if git cat-file -e "$BASE_SHA:scripts/pr_review_budget.py" 2>/dev/null; then
             git show "$BASE_SHA:scripts/pr_review_budget.py" > "$RUNNER_TEMP/pr_review_budget_base.py"
             git show "$BASE_SHA:.env.ci" > "$RUNNER_TEMP/env_ci_base" 2>/dev/null || true
@@ -123,7 +123,7 @@ jobs:
               budget="$(git show "$BASE_SHA:.env.ci" | sed -n 's/^FLOWSTATE_PR_MAX_LINES=//p')"
               files="$(git show "$BASE_SHA:.env.ci" | sed -n 's/^FLOWSTATE_PR_MAX_FILES=//p')"
             else
-              budget=500
+              budget=600
               files=10
             fi
             if ! [[ "$budget" =~ ^[1-9][0-9]{0,5}$ ]]; then
