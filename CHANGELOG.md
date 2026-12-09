@@ -2,6 +2,17 @@
 
 All notable changes to the FlowState project will be documented in this file.
 
+## [1.28.0](https://github.com/baphled/FlowState/compare/v1.27.0...v1.28.0) (2026-12-09)
+
+### Features
+
+* **build:** load the session detail with the signed-in token ([#634](https://github.com/baphled/FlowState/issues/634)) ([201f571](https://github.com/baphled/FlowState/commit/201f571828f66950ed7a2deeaf35c4023777248e))
+* **build:** sign in to the console with the serve token ([#633](https://github.com/baphled/FlowState/issues/633)) ([de2d19c](https://github.com/baphled/FlowState/commit/de2d19c07dbf74d95975e5498d80f6b71ed3eb40))
+
+### Bug Fixes
+
+* **build:** shard make test into five bounded ginkgo runs ([#635](https://github.com/baphled/FlowState/issues/635)) ([0192091](https://github.com/baphled/FlowState/commit/01920912d3efcf1af3480a788be62c8e2234686d))
+
 ## [1.27.0](https://github.com/baphled/FlowState/compare/v1.26.0...v1.27.0) (2026-12-08)
 
 ### Features
