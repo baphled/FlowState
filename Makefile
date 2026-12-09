@@ -3,7 +3,7 @@
 -include .env
 export FLOWSTATE_PR_MAX_LINES
 
-.PHONY: all build run test test-e2e fmt lint check clean help ai-commit check-ai-attribution list-ai-commits install-tools check-pr-size check-size-live install-hooks check-python-contract worktree-new worktree-remove
+.PHONY: all build run test test-e2e fmt lint check clean help ai-commit check-ai-attribution list-ai-commits install-tools check-pr-size check-size-live install-hooks check-python-contract test-store test-app test-cli test-tool test-rest worktree-new worktree-remove
 .PHONY: web-install web-contract web-build web-typecheck web-lint web-lint-selftest web-test web-coverage web-test-contract web-test-contract-selftest web-size web-embed web-embed-check web-e2e
 .PHONY: check-admission-commits check-admission merge-pr preflight preflight-guard
 .PHONY: reconcile check-reconciliation session-gate
@@ -65,6 +65,20 @@ GOVET=$(GOCMD) vet
 GOMOD=$(GOCMD) mod
 GINKGO_PROCS ?= 2
 GINKGO_COMPILERS ?= 2
+# make test runs five Ginkgo invocations, not one recursive run, because a
+# recursive run has one --timeout shared by every suite: a slow suite spent the
+# budget of the suites after it. Each heavy suite (store, app, CLI, tool) runs
+# alone with its own deadline; the 15 light suites share the last one. make -k
+# runs every shard after a failure and exits non-zero. Each shard prints its
+# own random seed. The defaults are overridable: make test-cli TEST_CLI_TIMEOUT=30s.
+GINKGO ?= $(GOCMD) run github.com/onsi/ginkgo/v2/ginkgo
+GINKGO_FLAGS := --procs=$(GINKGO_PROCS) --compilers=$(GINKGO_COMPILERS) --randomize-all --randomize-suites --fail-on-pending --fail-on-empty --keep-going --race
+TEST_CLI_TIMEOUT ?= 7m
+TEST_STORE_TIMEOUT ?= 7m
+TEST_APP_TIMEOUT ?= 6m
+TEST_TOOL_TIMEOUT ?= 6m
+TEST_REST_TIMEOUT ?= 4m
+TEST_REST_DIRS := ./scripts ./internal/agent ./internal/metadata ./internal/provider ./internal/providerhealth ./internal/server ./internal/session ./internal/skill ./internal/swarm ./internal/webui
 
 # Default target
 all: check build
@@ -91,8 +105,23 @@ clean: ## Clean build artifacts
 # Testing
 #
 
-test: ## Run every non-e2e Ginkgo spec once, with the race detector (make test-e2e runs the e2e specs; make check runs both)
-	$(GOCMD) run github.com/onsi/ginkgo/v2/ginkgo -r --procs=$(GINKGO_PROCS) --compilers=$(GINKGO_COMPILERS) --randomize-all --randomize-suites --fail-on-pending --fail-on-empty --keep-going --race --label-filter='!e2e' --timeout=12m
+test: ## Run every non-e2e Ginkgo spec once in five bounded shards (make test-e2e runs the e2e specs; make check runs both)
+	$(MAKE) -k test-store test-app test-cli test-tool test-rest
+
+test-store: ## Run the Store suite with its own deadline
+	$(GINKGO) -r $(GINKGO_FLAGS) --timeout=$(TEST_STORE_TIMEOUT) ./internal/store
+
+test-app: ## Run the App suite with its own deadline
+	$(GINKGO) -r $(GINKGO_FLAGS) --timeout=$(TEST_APP_TIMEOUT) ./internal/app
+
+test-cli: ## Run the non-e2e CLI suite with its own deadline
+	$(GINKGO) -r $(GINKGO_FLAGS) --label-filter='!e2e' --timeout=$(TEST_CLI_TIMEOUT) ./cmd/flowstate
+
+test-tool: ## Run the Tool suite with its own deadline
+	$(GINKGO) -r $(GINKGO_FLAGS) --timeout=$(TEST_TOOL_TIMEOUT) ./internal/tool
+
+test-rest: ## Run the 15 light suites with one shared deadline
+	$(GINKGO) -r $(GINKGO_FLAGS) --timeout=$(TEST_REST_TIMEOUT) $(TEST_REST_DIRS)
 
 test-e2e: ## Run the CLI end-to-end matrix suite against the real built binary
 	$(GOCMD) run github.com/onsi/ginkgo/v2/ginkgo --procs=$(GINKGO_PROCS) --compilers=$(GINKGO_COMPILERS) --label-filter=e2e --fail-on-pending --race --timeout=8m ./cmd/flowstate

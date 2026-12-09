@@ -31,10 +31,14 @@ so a rename does not exempt legacy tests. Working-copy edits cannot hide a commi
 violation; use explicit `--worktree` only for a precommit preview. Do not delete tests to make the gate pass;
 retain the behavioural cases and review coverage changes.
 
-`make test` runs legacy coverage and Ginkgo recursively with process parallelism,
-full randomization, race detection, bounded timeout, fail-on-pending and
-fail-on-empty. Ginkgo prints the random seed; retain failures in Dropbox Metadata
-and reproduce with `--seed`. No retry-until-green gate or Copilot quota dependency.
+`make test` runs five bounded Ginkgo invocations (Store, App, CLI, Tool and the
+15 light suites), each with process parallelism, full randomization, race
+detection, fail-on-pending, fail-on-empty and its own `--timeout`, so no suite
+spends another's deadline. Suite order is random only inside the light shard.
+Every shard runs after a failure (`make -k`) and `make test` then exits non-zero.
+Each shard prints its own random seed; retain failures in Dropbox Metadata
+and reproduce with that shard's command and `--seed`. No retry-until-green gate
+or Copilot quota dependency.
 
 Run `make check-test-contract BASE_SHA=<actual PR base SHA>`, `make check` and the
 required Actions jobs. ginkgolinter additionally checks matcher usage, async

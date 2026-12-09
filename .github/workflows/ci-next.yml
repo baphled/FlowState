@@ -348,6 +348,7 @@ jobs:
   test:
     name: Test (${{ matrix.os }})
     needs: [scope]
+    timeout-minutes: 55   # 40 + 10 + 5 for checkout and setup-go; backstop for a hang outside Ginkgo's deadlines
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -362,9 +363,11 @@ jobs:
           go-version-file: go.mod
 
       - name: Run Go tests with race detection
+        timeout-minutes: 40   # five shard deadlines, 30 minutes, plus five `go run` starts of at most 39 s each
         run: make test
 
       - name: Run CLI end-to-end matrix suite
+        timeout-minutes: 10   # the 8m e2e deadline plus one `go run` start
         run: make test-e2e
 
   web:
