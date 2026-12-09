@@ -132,6 +132,9 @@ Report APPROVE or REJECT as the first word. End by restating PR number {pr} and 
 [source]
 modules = ["scripts/reconcile_records.py", "scripts/review_signature.py"]  # the project modules the signer imports
 worktree = "/home/baphled/Projects/FlowState.git/wt-recon-gate"  # the default checkout they are imported from
+packet_ids = ["scripts/reconcile_plan_commands.py", "packet-ids", "## 9. "]  # the prefix equals evidence.packets_heading
+load_packet = ["scripts/reconcile_plan_commands.py", "load-packet"]
+check_approval = ["scripts/reconcile_plan_commands.py", "check-approval"]
 
 [docs]
 columns = 120                         # the longest documentation line
