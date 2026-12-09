@@ -132,6 +132,39 @@ describe('auth store', () => {
     });
   });
 
+  describe('Given the unauthorized flag', () => {
+    it('starts false', () => {
+      expect(fresh().unauthorized).toBe(false);
+    });
+
+    it('is set by markUnauthorized', () => {
+      const auth = fresh();
+      auth.markUnauthorized();
+      expect(auth.unauthorized).toBe(true);
+    });
+
+    it('is reset by setToken', () => {
+      const auth = fresh();
+      auth.markUnauthorized();
+      auth.setToken('t');
+      expect(auth.unauthorized).toBe(false);
+    });
+
+    it('is reset by clear', () => {
+      const auth = fresh();
+      auth.markUnauthorized();
+      auth.clear();
+      expect(auth.unauthorized).toBe(false);
+    });
+
+    it('is reset by acknowledgeUnauthorized', () => {
+      const auth = fresh();
+      auth.markUnauthorized();
+      auth.acknowledgeUnauthorized();
+      expect(auth.unauthorized).toBe(false);
+    });
+  });
+
   describe('Given any use', () => {
     it('never logs the token', () => {
       const spies = (['log', 'info', 'warn', 'error', 'debug'] as const).map(
