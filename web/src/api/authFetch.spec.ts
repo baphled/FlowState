@@ -102,6 +102,30 @@ describe('installAuthObserver', () => {
     });
   });
 
+  describe('Given a same-origin 401 for a request carrying a token', () => {
+    it('passes the carried token to the observer', async () => {
+      const { t } = target(401);
+      installAuthObserver(t, onUnauthorized);
+      await t.fetch('/sessions', { headers: { Authorization: 'Bearer old' } });
+      expect(onUnauthorized).toHaveBeenCalledWith('old');
+    });
+
+    it('reports the token sent even when the caller changes its headers while pending', async () => {
+      let answer: (r: Response) => void = () => {};
+      const original = vi.fn(
+        () => new Promise<Response>((resolve) => (answer = resolve)),
+      );
+      const t = { fetch: original as unknown as typeof fetch };
+      installAuthObserver(t, onUnauthorized);
+      const headers = new Headers({ Authorization: 'Bearer old' });
+      const pending = t.fetch('/sessions', { headers });
+      headers.set('Authorization', 'Bearer new');
+      answer(new Response(null, { status: 401 }));
+      await pending;
+      expect(onUnauthorized).toHaveBeenCalledWith('old');
+    });
+  });
+
   describe('Given a fetch that rejects', () => {
     it('rejects with the very error', async () => {
       const error = new TypeError('network');

@@ -1,5 +1,6 @@
 import { defineStore } from 'pinia';
 import { computed, ref, shallowRef } from 'vue';
+import { bearer } from '../../api/bearer';
 import type { Session } from '../../contract/http';
 
 /** What `loadDetail` takes: `token` is sent as `Authorization: Bearer` when set. */
@@ -197,10 +198,7 @@ export const useSessionDetailStore = defineStore('session-detail', () => {
     try {
       const response = await fetch(`/sessions/${encodeURIComponent(id)}`, {
         signal: ctl.signal,
-        headers:
-          token === undefined
-            ? undefined
-            : { Authorization: `Bearer ${token}` },
+        headers: bearer(token),
       });
       if (!response.ok) throw await httpError(response);
       const detail = fields(await response.json(), id);

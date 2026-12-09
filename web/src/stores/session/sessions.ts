@@ -1,5 +1,6 @@
 import { defineStore } from 'pinia';
 import { computed, ref, shallowRef } from 'vue';
+import { bearer } from '../../api/bearer';
 import type { Session, SessionList } from '../../contract/http';
 
 /** The page requested when `limit` is not an integer within 1..MAX_LIMIT. */
@@ -191,10 +192,7 @@ export const useSessionsStore = defineStore('sessions', () => {
     try {
       const response = await fetch(pageUrl(request), {
         signal: ctl.signal,
-        headers:
-          request.token === undefined
-            ? undefined
-            : { Authorization: `Bearer ${request.token}` },
+        headers: bearer(request.token),
       });
       if (!response.ok) {
         const failure = await httpError(response);
