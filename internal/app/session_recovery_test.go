@@ -502,3 +502,45 @@ var _ = Describe("AcquireSessionRunLease", func() {
 		})
 	})
 })
+
+// followUpLog builds an event log from event types alone; the predicate reads
+// only the type, so the order is the whole fixture.
+func followUpLog(types ...string) []store.RecordedEvent {
+	events := make([]store.RecordedEvent, 0, len(types))
+	for _, t := range types {
+		events = append(events, store.RecordedEvent{Type: t})
+	}
+	return events
+}
+
+var _ = DescribeTable("crash detection of a follow-up user.message",
+	func(want bool, types ...string) {
+		Expect(crashedFromEvents(followUpLog(types...))).To(Equal(want))
+	},
+	Entry("follow-up: first turn completed is not crashed", false,
+		"turn.start", "user.message", TypeAssistantDelta, "turn.end"),
+	Entry("follow-up: first turn dangling is crashed", true,
+		"turn.start", "user.message", TypeAssistantDelta),
+	Entry("follow-up: initial turn.start only is not crashed", false, "turn.start"),
+	Entry("follow-up: the echo after a resume is not crashed", false,
+		"turn.start", "user.message", TypeAssistantDelta, "session.paused",
+		"session.resumed", "user.message", TypeAssistantDelta),
+	Entry("follow-up: user.message after turn.end is crashed", true,
+		"turn.start", "user.message", TypeAssistantDelta, "turn.end", "user.message"),
+	Entry("follow-up: crash mid-stream of the follow-up is crashed", true,
+		"turn.start", "user.message", TypeAssistantDelta, "turn.end", "user.message", TypeAssistantDelta),
+	Entry("follow-up: user.message after session.paused is crashed", true,
+		"turn.start", "user.message", TypeAssistantDelta, "session.paused", "user.message"),
+	Entry("follow-up: turn.end after the follow-up is not crashed", false,
+		"turn.start", "user.message", TypeAssistantDelta, "turn.end", "user.message", "session.interrupted"),
+	Entry("follow-up: user.message after session.interrupted is crashed", true,
+		"turn.start", "user.message", TypeAssistantDelta, "session.interrupted", "user.message"),
+	Entry("follow-up: mid-stream after session.interrupted is crashed", true,
+		"turn.start", "user.message", TypeAssistantDelta, "session.interrupted", "user.message", TypeAssistantDelta),
+	Entry("follow-up: session.interrupted alone is not crashed", false,
+		"turn.start", "user.message", TypeAssistantDelta, "session.interrupted"),
+	Entry("follow-up: a cancelled follow-up is not crashed", false,
+		"turn.start", "user.message", TypeAssistantDelta, "turn.end", "user.message", "session.cancelled"),
+	Entry("follow-up: session.paused alone is not crashed", false,
+		"turn.start", "user.message", TypeAssistantDelta, "session.paused"),
+)
