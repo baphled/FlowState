@@ -53,7 +53,7 @@ give a review verdict or a design or security judgement. Where a check is determ
 
 A release promotes the integration branch (`next`) to `main`, where the Release workflow and semantic-release
 cut the version, tag, GitHub release, `CHANGELOG.md`, `VERSION` and the `chore(release)` commit. The release tool
-(`scripts/release_cli.py`, wired to a make target in a later packet) is the only route; it never chooses a version
+(the software factory's release tool, run by `make release`) is the only route; it never chooses a version
 or creates a tag.
 
 What the tool does, in order:
