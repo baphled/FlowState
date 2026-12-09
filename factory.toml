@@ -94,12 +94,12 @@ argv = ["bash", "scripts/merge_pr.sh", "--pr", "$FACTORY_PR", "--base", "next"]
 output = "tail:1"
 
 [commands.release]
-argv = ["python3", "-B", "-m", "scripts.release_cli", "--worktree", "$FACTORY_RELEASE_WORKTREE"]
+argv = ["make", "release"]
 log = "release.log"
 output = "tail:8"
 
 [commands.release_dry_run]
-argv = ["python3", "-B", "-m", "scripts.release_cli", "--worktree", "$FACTORY_RELEASE_WORKTREE", "--dry-run"]
+argv = ["make", "release", "DRY_RUN=1"]
 log = "dry-run.log"
 output = "tail:5"
 
