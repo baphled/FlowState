@@ -13,5 +13,22 @@ export default defineConfig({
   expect: { timeout: 5_000 },
   reporter: [['list']],
   use: { baseURL: 'http://127.0.0.1', trace: 'off' },
-  projects: [{ name: 'chromium', use: { browserName: 'chromium' } }],
+  projects: [
+    {
+      name: 'chromium',
+      testIgnore: 'perf/**',
+      use: { browserName: 'chromium' },
+    },
+    // The real-browser qualification harness (make web-perf): serial, never part of make web-e2e.
+    // workers is a top-level setting in Playwright, so make web-perf passes --workers=1; the
+    // project itself is not fully parallel and the spec is one serial group.
+    {
+      name: 'perf',
+      testMatch: 'perf/**/*.spec.ts',
+      fullyParallel: false,
+      retries: 0,
+      timeout: 300_000,
+      use: { browserName: 'chromium' },
+    },
+  ],
 });

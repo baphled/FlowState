@@ -421,11 +421,42 @@ jobs:
       - name: Drive the built binary through the e2e fixture
         run: make web-e2e
 
+  web-perf:
+    name: Web Perf
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: go.mod
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+
+      - name: Install web console dependencies
+        run: make web-install
+
+      - name: Install Playwright Chromium
+        run: cd web && npx playwright install --with-deps chromium
+
+      - name: Qualify the console in real Chromium
+        run: make web-perf
+
+      - name: Upload the web perf report
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: web-perf-report
+          path: web/test-results/perf/report.json
+          retention-days: 30
+
   build:
     name: Build
     runs-on: ubuntu-latest
     if: ${{ always() }}
-    needs: [lint, test, metadata, security, scope, commitlint, pr-policy, review-handoff, web]
+    needs: [lint, test, metadata, security, scope, commitlint, pr-policy, review-handoff, web, web-perf]
     steps:
       - name: Require successful prerequisites
         env:

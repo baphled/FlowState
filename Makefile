@@ -4,7 +4,7 @@
 export FLOWSTATE_PR_MAX_LINES
 
 .PHONY: all build run test test-e2e fmt lint check clean help ai-commit check-ai-attribution list-ai-commits install-tools check-pr-size check-size-live install-hooks check-python-contract test-store test-app test-cli test-tool test-rest worktree-new worktree-remove
-.PHONY: web-install web-contract web-build web-typecheck web-lint web-lint-selftest web-test web-coverage web-test-contract web-test-contract-selftest web-size web-embed web-embed-check web-e2e
+.PHONY: web-install web-contract web-build web-typecheck web-lint web-lint-selftest web-test web-coverage web-test-contract web-test-contract-selftest web-size web-embed web-embed-check web-e2e web-perf
 .PHONY: check-admission-commits check-admission merge-pr preflight preflight-guard
 .PHONY: reconcile check-reconciliation session-gate
 .PHONY: package-admission-runner install-admission-runner admission-runner-start admission-runner-stop admission-runner-status
@@ -515,4 +515,17 @@ web-e2e: ## Run the Playwright e2e suite against the built binary (console embed
 	$(MAKE) web-build
 	$(MAKE) web-embed
 	$(MAKE) build
-	cd web && FLOWSTATE_E2E_BIN="$(CURDIR)/$(BUILD_DIR)/$(BINARY_NAME)" ./node_modules/.bin/playwright test
+	cd web && FLOWSTATE_E2E_BIN="$(CURDIR)/$(BUILD_DIR)/$(BINARY_NAME)" ./node_modules/.bin/playwright test --project=chromium
+
+# web-perf is the real-browser qualification harness (PLAN-WEB-001 W6a.1): the perf Playwright project
+# against the same embedded binary, serial (--workers=1). It never runs under web-e2e. It writes
+# web/test-results/perf/report.json; the timings in it are informational (D7), the two count gates
+# (open event streams, DOM node and listener growth) are hard.
+web-perf: ## Run the real-browser qualification harness (perf project) against the built binary; writes web/test-results/perf/report.json
+	@bad=$$(grep -rnE '\b(test|describe)(\.[A-Za-z]+)*\.(only|skip|fixme|todo)\b' --include='*.spec.ts' web/e2e); \
+	test -z "$$bad" || { echo "web-perf: focused or skipped e2e tests are forbidden:" >&2; printf '%s\n' "$$bad" >&2; exit 1; }
+	@test -x web/node_modules/.bin/playwright || { echo "web-perf: web/node_modules/.bin/playwright is missing; run make web-install" >&2; exit 1; }
+	$(MAKE) web-build
+	$(MAKE) web-embed
+	$(MAKE) build
+	cd web && FLOWSTATE_E2E_BIN="$(CURDIR)/$(BUILD_DIR)/$(BINARY_NAME)" ./node_modules/.bin/playwright test --project=perf --workers=1
