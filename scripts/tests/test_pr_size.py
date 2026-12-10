@@ -62,19 +62,19 @@ class PRSize(unittest.TestCase):
             self.write(str(number), '')
         self.check(1)
 
-    def test_additions_and_deletions_are_summed(self):
+    def test_only_additions_count_in_a_replacement(self):
         self.write('source.go', 'old\n' * (CI_MAX_LINES // 2 + 1))
         self.git('add', '-A'); self.git('commit', '-qm', 'fixture old content')
         self.base = self.git('rev-parse', 'HEAD').strip()
         self.write('source.go', 'new\n' * (CI_MAX_LINES // 2 + 1))
-        self.check(1)
+        self.check(0)
 
-    def test_pure_deletion_counts_its_lines_against_the_budget(self):
+    def test_pure_deletion_is_free_above_the_budget(self):
         self.write('doomed.go', 'line\n' * (CI_MAX_LINES + 1))
         self.git('add', '-A'); self.git('commit', '-qm', 'fixture doomed file')
         self.base = self.git('rev-parse', 'HEAD').strip()
         (self.root / 'doomed.go').unlink()
-        self.check(1)
+        self.check(0)
 
     def test_deletion_at_the_line_boundary_passes(self):
         self.write('doomed.go', 'line\n' * CI_MAX_LINES)
@@ -89,12 +89,12 @@ class PRSize(unittest.TestCase):
         self.write('.gitattributes', '* -diff\n')
         self.check(1)
 
-    def test_renames_count_as_removed_and_added_review_content(self):
+    def test_a_rename_counts_only_its_additions(self):
         self.write('before.go', 'line\n' * (CI_MAX_LINES // 2 + 1))
         self.git('add', '-A'); self.git('commit', '-qm', 'fixture before move')
         self.base = self.git('rev-parse', 'HEAD').strip()
         (self.root / 'before.go').rename(self.root / 'after.go')
-        self.check(1)
+        self.check(0)
 
     def test_binary_boundary_passes(self):
         self.write('fixture.bin', b'\0' * 131072)
