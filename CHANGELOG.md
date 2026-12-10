@@ -2,6 +2,12 @@
 
 All notable changes to the FlowState project will be documented in this file.
 
+## [1.38.0](https://github.com/baphled/FlowState/compare/v1.37.0...v1.38.0) (2026-12-10)
+
+### Features
+
+* **server:** read a session's last events with a tail query ([#669](https://github.com/baphled/FlowState/issues/669)) ([3a156ae](https://github.com/baphled/FlowState/commit/3a156ae56bed96ff779c84b6d9585763808ab0ff))
+
 ## [1.37.0](https://github.com/baphled/FlowState/compare/v1.36.0...v1.37.0) (2026-12-10)
 
 ### Features
