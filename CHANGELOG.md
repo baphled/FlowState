@@ -2,6 +2,13 @@
 
 All notable changes to the FlowState project will be documented in this file.
 
+## [1.36.0](https://github.com/baphled/FlowState/compare/v1.35.0...v1.36.0) (2026-12-10)
+
+### Features
+
+* **build:** add a nightly one-hour soak of the web console ([#664](https://github.com/baphled/FlowState/issues/664)) ([d155dfb](https://github.com/baphled/FlowState/commit/d155dfb9b3004c87cd12614cd7dc73944aa04836))
+* **build:** make lcp and the frame budget hard perf gates ([#662](https://github.com/baphled/FlowState/issues/662)) ([b402ab2](https://github.com/baphled/FlowState/commit/b402ab2777db3fc36d9f980ac0429b6ef9958bdb))
+
 ## [1.35.0](https://github.com/baphled/FlowState/compare/v1.34.0...v1.35.0) (2026-12-10)
 
 ### Features
