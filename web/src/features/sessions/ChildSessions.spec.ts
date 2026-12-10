@@ -34,6 +34,7 @@ interface Surface {
   status: ChildrenStatus;
   error: SessionsError | undefined;
   truncated: boolean;
+  commands: Map<string, string | null | undefined>;
   load: Mock<(id: string, opts?: ChildrenOptions) => Promise<void>>;
   retry: Mock<() => Promise<void>>;
   reset: Mock<() => void>;
@@ -97,6 +98,7 @@ describe('ChildSessions', () => {
       status: 'loading',
       error: undefined,
       truncated: false,
+      commands: new Map(),
       load: vi.fn(() => Promise.resolve()),
       retry: vi.fn(() => Promise.resolve()),
       reset: vi.fn(),
@@ -353,6 +355,50 @@ describe('ChildSessions', () => {
       store.rows = [child('k-1')];
       await nextTick();
       expect(view.find('[role="list"]').exists()).toBe(true);
+    });
+  });
+
+  describe('Given children with a known, a none and an unknown command', () => {
+    beforeEach(() => {
+      store.status = 'ready';
+      store.rows = [child('k-1'), child('k-2'), child('k-3'), child('k-4')];
+      store.commands = new Map<string, string | null | undefined>([
+        ['k-1', 'shell'],
+        ['k-2', null],
+        ['k-3', undefined],
+      ]);
+    });
+
+    it('carries data-current-command for each child', () => {
+      expect(attrs(attach(), 'data-current-command')).toEqual([
+        'shell',
+        '',
+        '',
+        '',
+      ]);
+    });
+
+    it('carries the state of each child, a pending one being unknown', () => {
+      expect(attrs(attach(), 'data-current-command-state')).toEqual([
+        'known',
+        'none',
+        'unknown',
+        'unknown',
+      ]);
+    });
+
+    it('yields no axe violation', async () => {
+      expect(await axeViolations(attach().element)).toEqual([]);
+    });
+  });
+
+  describe('Given a command probe whose arguments hold a secret', () => {
+    it('puts the secret in no attribute', () => {
+      store.status = 'ready';
+      store.rows = [child('k-1')];
+      store.commands = new Map([['k-1', 'shell']]);
+      const html = attach().html();
+      expect(/SECRET-ARG/.test(html)).toBe(false);
     });
   });
 });
