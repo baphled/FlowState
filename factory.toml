@@ -306,11 +306,26 @@ phase = "pre-push"
 each = "commit"
 blocking = true
 
-# (SW2.2 adds the gate "reconcile" here, after commit-subjects.)
+# pre-push: the reconciliation gate then admission-commits for HEAD (the old hook's L10-12 and L48-76); the budget is
+# the one pr-size computes, handed on as FLOWSTATE_PR_MAX_LINES and _FILES
+[[gates]]
+name = "reconcile"
+argv = ["bash", "-c", '''b=$(git symbolic-ref --short HEAD) || exit 2
+t=$(git log --reverse --format=%s "$1..HEAD" | sed -n 1p)
+p=(--policy "$2" --at "$1" --prefix "$3" --kinds "$4" --title "$t" --branch "$b")
+lines=$(python3 -I "$0/budget.py" "${p[@]}") || exit $?
+files=$(python3 -I "$0/budget.py" "${p[@]}" --files) || exit $?
+FLOWSTATE_PR_MAX_LINES="$lines" FLOWSTATE_PR_MAX_FILES="$files" exec python3 -B scripts/reconcile_prepush.py --base "$1"
+''', "$FACTORY_PIPELINE/checks", "$FACTORY_BASE_SHA", "$FACTORY_CHECKS_BUDGETS", "$FACTORY_CHECKS_BUDGET_PREFIX",
+        "$FACTORY_CHECKS_CHANGE_KINDS"]
+phase = "pre-push"
+blocking = true
 
 [[gates]]
 name = "preflight"
 argv = ["bash", "-c", '''[ "${FLOWSTATE_QUALIFIED_BASE:-}" = "$0" ] && { echo "preflight: ship.sh ran it"; exit 0; }
+v="$HOME/.local/share/flowstate-admission/venv/bin"
+[ -x "$v/python3" ] && "$v/python3" -c 'import cryptography' 2>/dev/null && PATH="$v:$PATH"
 exec make preflight BASE_SHA="$0"
 ''', "$FACTORY_BASE_SHA"]
 phase = "pre-push"
