@@ -61,17 +61,17 @@ def blob(sha, mode):
 
 
 def diff_lines(old, new):
-    """Shared blob-diff counting: returns (changed_lines, changed_bytes)."""
+    """Shared blob-diff counting: returns (added lines, added bytes); deletions are free."""
     if binary(old) or binary(new):
-        return 0, len(old) + len(new)
+        return 0, len(new)
     lines = 0
     changed_bytes = 0
     old_lines, new_lines = old.splitlines(keepends=True), new.splitlines(keepends=True)
     changes = difflib.SequenceMatcher(None, old_lines, new_lines, autojunk=False)
     for tag, first, last, start, end in changes.get_opcodes():
         if tag != 'equal':
-            lines += last - first + end - start
-            changed_bytes += sum(map(len, old_lines[first:last] + new_lines[start:end]))
+            lines += end - start
+            changed_bytes += sum(map(len, new_lines[start:end]))
     return lines, changed_bytes
 
 

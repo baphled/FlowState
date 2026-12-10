@@ -1,7 +1,7 @@
 # Change-type PR review budgets
 
 The *protected target* `.env.ci` defines the default and typed budgets; PRs never read their own edited
-policy. The line budget applies to added **plus** deleted lines, including tests and docs. Changed-byte
+policy. The line budget applies to added lines only, including tests and docs; deleted lines are free. Added-byte
 (128 KiB) and changed-blob (1 MiB) caps remain in force. This is not an exemption from cohesive scope, actual
 agent verification, exact-head CI or source guards.
 

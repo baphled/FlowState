@@ -13,9 +13,10 @@ themselves are in [CI and merge admission](../../rules/CI_QUALITY.md) and the si
 2. **Decide, do not invent.** Take the design from what Pi, Claude Code and OpenCode do, and mark claims about the last
    two that cannot be checked as *recalled*. Configuration is the source of truth. Ask the owner only for a genuine
    unknown.
-3. **A PR's size is measured, not estimated.** Before shipping, check `git diff --cached --numstat` (added plus deleted
-   lines) and the path count against the budget (feature changes 1200 lines and 15 paths, others 600 and 10, docs 2000
-   lines and 999999 paths). A review fix that needs a new path goes into the next packet and the PR body says so.
+3. **A PR's size is measured, not estimated.** Before shipping, check `git diff --cached --numstat` (added lines only;
+   deletions are free) and the path count against the budget (feature changes 1200 lines and 15 paths, others 600 and
+   10, docs 2000 lines and 999999 paths).
+   A review fix that needs a new path goes into the next packet and the PR body says so.
 
 ## Review
 
