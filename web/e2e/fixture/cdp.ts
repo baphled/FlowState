@@ -67,6 +67,58 @@ export async function domCounters(page: Page): Promise<DomCounters> {
   }
 }
 
+/** The detached DOM nodes of a heap snapshot. */
+export interface DetachedNodes {
+  readonly count: number;
+  /** Detached node count per V8 node name (for example `Detached <div>`). */
+  readonly byName: Record<string, number>;
+}
+
+/**
+ * Collects garbage twice, takes a heap snapshot in memory (chunks are never written to disk) and
+ * counts the detached DOM nodes: those no longer in a document yet still reachable. Chromium marks
+ * them with `detachedness` 2 (the DevTools UI then shows `Detached <div>`); a name that itself starts
+ * with `Detached ` (older V8) counts too. `byName` keys always carry the `Detached ` prefix.
+ */
+export async function detachedNodes(page: Page): Promise<DetachedNodes> {
+  const session = await page.context().newCDPSession(page);
+  try {
+    const chunks: string[] = [];
+    session.on('HeapProfiler.addHeapSnapshotChunk', (event) => {
+      chunks.push(event.chunk);
+    });
+    await session.send('HeapProfiler.enable');
+    await session.send('HeapProfiler.collectGarbage');
+    await session.send('HeapProfiler.collectGarbage');
+    await session.send('HeapProfiler.takeHeapSnapshot', {
+      reportProgress: false,
+    });
+    const snapshot = JSON.parse(chunks.join('')) as {
+      snapshot: { meta: { node_fields: string[]; node_types: unknown[] } };
+      nodes: number[];
+      strings: string[];
+    };
+    const fields = snapshot.snapshot.meta.node_fields;
+    const stride = fields.length;
+    const nameAt = fields.indexOf('name');
+    const detachedAt = fields.indexOf('detachedness');
+    const byName: Record<string, number> = {};
+    let count = 0;
+    for (let i = 0; i < snapshot.nodes.length; i += stride) {
+      const name = snapshot.strings[snapshot.nodes[i + nameAt] ?? -1] ?? '';
+      const prefixed = name.startsWith('Detached ');
+      if (!prefixed && (detachedAt < 0 || snapshot.nodes[i + detachedAt] !== 2))
+        continue;
+      const key = prefixed ? name : `Detached ${name}`;
+      count += 1;
+      byName[key] = (byName[key] ?? 0) + 1;
+    }
+    return { count, byName };
+  } finally {
+    await session.detach();
+  }
+}
+
 /** One tracked event-stream request. */
 export interface TrackedStream {
   readonly url: string;
