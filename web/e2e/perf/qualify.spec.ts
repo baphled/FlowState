@@ -116,10 +116,40 @@ test('DOM nodes and listeners do not grow over 50 route cycles', async ({
   expect(after.documents - before.documents).toBe(0);
 });
 
+interface Req {
+  path: string;
+  initiatorType: string;
+  startTime: number;
+  responseStart: number;
+  responseEnd: number;
+  transferSize: number;
+}
+
+interface Breakdown {
+  document: {
+    responseStart: number;
+    responseEnd: number;
+    domContentLoadedEventEnd: number;
+  };
+  resources: Req[];
+  api: Req | null;
+  lcpEntry: {
+    startTime: number;
+    renderTime: number;
+    loadTime: number;
+    size: number;
+    tag: string;
+    role: string | null;
+    data: Record<string, string>;
+  };
+  criticalPath: Req[];
+}
+
 interface Sample {
   lcp: number;
   cls: number;
   domContentLoaded: number;
+  breakdown: Breakdown;
 }
 
 /** The nearest-rank percentile of the values. */
@@ -139,10 +169,36 @@ test('cold-load timings are recorded in the report', async ({ browser }) => {
     const context = await browser.newContext();
     try {
       await context.addInitScript(() => {
-        const w = window as unknown as { __lcp?: number; __cls: number };
+        const w = window as unknown as {
+          __lcp?: number;
+          __lcpEntry?: Breakdown['lcpEntry'];
+          __cls: number;
+        };
         w.__cls = 0;
+        performance.setResourceTimingBufferSize(1000);
         new PerformanceObserver((list) => {
-          for (const e of list.getEntries()) w.__lcp = e.startTime;
+          for (const e of list.getEntries()) {
+            w.__lcp = e.startTime;
+            const l = e as PerformanceEntry & {
+              renderTime: number;
+              loadTime: number;
+              size: number;
+              element: Element | null;
+            };
+            const data: Record<string, string> = {};
+            for (const a of Array.from(l.element?.attributes ?? []))
+              if (a.name.startsWith('data-')) data[a.name] = a.value;
+            // Tag, role and data-* only: never the element's text.
+            w.__lcpEntry = {
+              startTime: l.startTime,
+              renderTime: l.renderTime,
+              loadTime: l.loadTime,
+              size: l.size,
+              tag: l.element?.tagName ?? '',
+              role: l.element?.getAttribute('role') ?? null,
+              data,
+            };
+          }
         }).observe({ type: 'largest-contentful-paint', buffered: true });
         new PerformanceObserver((list) => {
           for (const e of list.getEntries()) {
@@ -171,7 +227,47 @@ test('cold-load timings are recorded in the report', async ({ browser }) => {
         .toBeGreaterThanOrEqual(0);
       samples.push(
         await page.evaluate(() => {
-          const w = window as unknown as { __lcp: number; __cls: number };
+          const w = window as unknown as {
+            __lcp: number;
+            __cls: number;
+            __lcpEntry: Breakdown['lcpEntry'];
+          };
+          const collect = (
+            nav: PerformanceNavigationTiming,
+            lcp: number,
+            lcpEntry: Breakdown['lcpEntry'],
+          ): Breakdown => {
+            const reqs = performance
+              .getEntriesByType('resource')
+              .map((e) => {
+                const r = e as PerformanceResourceTiming;
+                return {
+                  path: new URL(r.name).pathname,
+                  initiatorType: r.initiatorType,
+                  startTime: r.startTime,
+                  responseStart: r.responseStart,
+                  responseEnd: r.responseEnd,
+                  transferSize: r.transferSize,
+                };
+              })
+              .filter(
+                (r) =>
+                  r.path.startsWith('/ui/assets/') || r.path === '/sessions',
+              );
+            return {
+              document: {
+                responseStart: nav.responseStart,
+                responseEnd: nav.responseEnd,
+                domContentLoadedEventEnd: nav.domContentLoadedEventEnd,
+              },
+              resources: reqs.filter((r) => r.path !== '/sessions'),
+              api: reqs.find((r) => r.path === '/sessions') ?? null,
+              lcpEntry,
+              criticalPath: reqs
+                .filter((r) => r.responseEnd < lcp)
+                .sort((a, b) => a.responseEnd - b.responseEnd),
+            };
+          };
           const nav = performance.getEntriesByType(
             'navigation',
           )[0] as PerformanceNavigationTiming;
@@ -179,6 +275,7 @@ test('cold-load timings are recorded in the report', async ({ browser }) => {
             lcp: w.__lcp,
             cls: w.__cls,
             domContentLoaded: nav.domContentLoadedEventEnd,
+            breakdown: collect(nav, w.__lcp, w.__lcpEntry),
           };
         }),
       );
@@ -199,9 +296,35 @@ test('cold-load timings are recorded in the report', async ({ browser }) => {
   const commit =
     process.env.GITHUB_SHA ??
     execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
-  const column = (k: keyof Sample): number[] => samples.map((s) => s[k]);
+  const column = (k: 'lcp' | 'cls' | 'domContentLoaded'): number[] =>
+    samples.map((s) => s[k]);
   const clsP95 = summary(column('cls')).p95;
   const dclP95 = summary(column('domContentLoaded')).p95;
+  const ended = (b: Breakdown, ext: string): number =>
+    Math.max(
+      ...b.resources
+        .filter((r) => r.path.endsWith(ext))
+        .map((r) => r.responseEnd),
+    ) || NaN;
+  const med = (f: (b: Breakdown) => number): number =>
+    percentile(samples.map((s) => f(s.breakdown)).filter(Number.isFinite), 50);
+  const tags: Record<string, number> = {};
+  for (const s of samples) {
+    const t = s.breakdown.lcpEntry.tag || 'none';
+    tags[t] = (tags[t] ?? 0) + 1;
+  }
+  const lcpBreakdown = {
+    samples: samples.map((s) => s.breakdown),
+    medians: {
+      documentResponseEnd: med((b) => b.document.responseEnd),
+      scriptsResponseEnd: med((b) => ended(b, '.js')),
+      stylesResponseEnd: med((b) => ended(b, '.css')),
+      apiStart: med((b) => b.api?.startTime ?? NaN),
+      apiResponseEnd: med((b) => b.api?.responseEnd ?? NaN),
+      lcp: med((b) => b.lcpEntry.startTime),
+    },
+    lcpElementTags: tags,
+  };
   const gates = {
     cls: {
       threshold: CLS_THRESHOLD,
@@ -238,6 +361,7 @@ test('cold-load timings are recorded in the report', async ({ browser }) => {
     domContentLoaded: summary(column('domContentLoaded')),
     gates,
     detached,
+    lcpBreakdown,
   };
   await mkdir(REPORT_DIR, { recursive: true });
   await writeFile(

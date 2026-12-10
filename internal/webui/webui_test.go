@@ -1,7 +1,10 @@
 package webui
 
 import (
+	"bytes"
+	"compress/gzip"
 	"fmt"
+	"io"
 	"io/fs"
 	"net/http"
 	"net/http/httptest"
@@ -320,3 +323,166 @@ func must(err error) {
 		panic(err)
 	}
 }
+
+// bigScript is a 2,000-byte script: compressible and past the size floor.
+var bigScript = strings.Repeat("console.log('flowstate');\n", 77)[:2000]
+
+// bigShell is a shell past the size floor.
+var bigShell = shell + strings.Repeat("<!-- padding -->", 100)
+
+// gzipTree holds a compressible shell and script, and files that must stay
+// as they are: a small script and a large font.
+func gzipTree() fstest.MapFS {
+	return fstest.MapFS{
+		"index.html":                 {Data: []byte(bigShell)},
+		"assets/index-DGVVsbpI.js":   {Data: []byte(bigScript)},
+		"assets/small-DGVVsbpI.js":   {Data: []byte("console.log(1)")},
+		"assets/font-DGVVsbpI.woff2": {Data: []byte(bigScript)},
+	}
+}
+
+func gunzip(body string) string {
+	zr, err := gzip.NewReader(bytes.NewReader([]byte(body)))
+	must(err)
+	out, err := io.ReadAll(zr)
+	must(err)
+	return string(out)
+}
+
+var _ = Describe("The console's gzip encoding", func() {
+	const script = "/assets/index-DGVVsbpI.js"
+	var h http.Handler
+
+	BeforeEach(func() {
+		var err error
+		h, err = newFromFS(gzipTree())
+		Expect(err).NotTo(HaveOccurred())
+	})
+
+	DescribeTable("answers gzip bytes that decode to the embedded file",
+		func(target, want string) {
+			Expect(gunzip(serve(h, http.MethodGet, target, map[string]string{"Accept-Encoding": "gzip, br"}).body)).To(Equal(want))
+		},
+		Entry("the shell", "/", bigShell),
+		Entry("a hashed script", script, bigScript),
+	)
+
+	DescribeTable("declares the encoding",
+		func(target, header, want string) {
+			Expect(serve(h, http.MethodGet, target, map[string]string{"Accept-Encoding": "gzip, br"}).header.Get(header)).To(Equal(want))
+		},
+		Entry("Content-Encoding of the shell", "/", "Content-Encoding", "gzip"),
+		Entry("Content-Encoding of a script", script, "Content-Encoding", "gzip"),
+		Entry("Vary of the shell", "/", "Vary", "Accept-Encoding"),
+		Entry("Vary of a script", script, "Vary", "Accept-Encoding"),
+	)
+
+	It("declares the gzip length", func() {
+		got := serve(h, http.MethodGet, script, map[string]string{"Accept-Encoding": "gzip"})
+		Expect(got.header.Get("Content-Length")).To(Equal(strconv.Itoa(len(got.body))))
+	})
+
+	It("is smaller than the original", func() {
+		got := serve(h, http.MethodGet, script, map[string]string{"Accept-Encoding": "gzip"})
+		Expect(len(got.body)).To(BeNumerically("<", len(bigScript)))
+	})
+
+	DescribeTable("accepts gzip by name or wildcard, in any case, spacing or order",
+		func(value string) {
+			Expect(serve(h, http.MethodGet, script, map[string]string{"Accept-Encoding": value}).header.Get("Content-Encoding")).To(Equal("gzip"))
+		},
+		Entry("a wildcard", "*"),
+		Entry("upper case", "GZIP"),
+		Entry("a list with spaces", " br , gzip ;q=0.5"),
+		Entry("q=1", "gzip;q=1.000"),
+		Entry("gzip over a refused wildcard", "*;q=0, gzip"),
+	)
+
+	DescribeTable("answers the original bytes without gzip",
+		func(value string, set bool) {
+			headers := map[string]string{}
+			if set {
+				headers["Accept-Encoding"] = value
+			}
+			Expect(serve(h, http.MethodGet, script, headers).body).To(Equal(bigScript))
+		},
+		Entry("no Accept-Encoding", "", false),
+		Entry("identity", "identity", true),
+		Entry("gzip;q=0", "gzip;q=0", true),
+		Entry("gzip;q=0.000", "gzip;q=0.000", true),
+		Entry("a malformed q", "gzip;q=abc", true),
+		Entry("a q above 1", "gzip;q=1.5", true),
+		Entry("an empty q", "gzip;q=", true),
+		Entry("a refused gzip beside a wildcard", "gzip;q=0, *", true),
+		Entry("garbage", ";;,,", true),
+	)
+
+	DescribeTable("sends no Content-Encoding but still Vary without gzip",
+		func(value string) {
+			got := serve(h, http.MethodGet, script, map[string]string{"Accept-Encoding": value})
+			Expect([]string{got.header.Get("Content-Encoding"), got.header.Get("Vary")}).To(Equal([]string{"", "Accept-Encoding"}))
+		},
+		Entry("empty", ""),
+		Entry("identity", "identity"),
+		Entry("gzip;q=0", "gzip;q=0"),
+		Entry("malformed", "gzip;q=x"),
+	)
+
+	It("answers HEAD with the gzip length and no body", func() {
+		got := serve(h, http.MethodHead, script, map[string]string{"Accept-Encoding": "gzip"})
+		want := serve(h, http.MethodGet, script, map[string]string{"Accept-Encoding": "gzip"})
+		Expect(got).To(Equal(answer{http.StatusOK, want.header, ""}))
+	})
+
+	It("answers HEAD of the shell with the gzip encoding", func() {
+		got := serve(h, http.MethodHead, "/", map[string]string{"Accept-Encoding": "gzip"})
+		Expect(got.header.Get("Content-Encoding")).To(Equal("gzip"))
+	})
+
+	DescribeTable("keeps the other headers as the uncompressed answer's",
+		func(target, header string) {
+			plain := serve(h, http.MethodGet, target, nil)
+			zipped := serve(h, http.MethodGet, target, map[string]string{"Accept-Encoding": "gzip"})
+			Expect(zipped.header.Values(header)).To(Equal(plain.header.Values(header)))
+		},
+		Entry("the shell's CSP", "/", "Content-Security-Policy"),
+		Entry("the shell's cache rule", "/", "Cache-Control"),
+		Entry("the shell's nosniff", "/", "X-Content-Type-Options"),
+		Entry("the shell's type", "/", "Content-Type"),
+		Entry("a script's CSP", script, "Content-Security-Policy"),
+		Entry("a script's cache rule", script, "Cache-Control"),
+		Entry("a script's nosniff", script, "X-Content-Type-Options"),
+		Entry("a script's type", script, "Content-Type"),
+	)
+
+	DescribeTable("never compresses a small file or a non-compressible type",
+		func(target string) {
+			got := serve(h, http.MethodGet, target, map[string]string{"Accept-Encoding": "gzip"})
+			Expect(got.header.Get("Content-Encoding")).To(BeEmpty())
+		},
+		Entry("a small script", "/assets/small-DGVVsbpI.js"),
+		Entry("a font", "/assets/font-DGVVsbpI.woff2"),
+	)
+
+	It("sends no Vary for a file that is never compressed", func() {
+		got := serve(h, http.MethodGet, "/assets/small-DGVVsbpI.js", map[string]string{"Accept-Encoding": "gzip"})
+		Expect(got.header.Values("Vary")).To(BeEmpty())
+	})
+
+	It("leaves the 404 unchanged with gzip accepted", func() {
+		Expect(serve(h, http.MethodGet, "/assets/none-DGVVsbpI.js", map[string]string{"Accept-Encoding": "gzip"})).
+			To(Equal(answerOf(http.StatusNotFound, jsonType, "", "", notFoundBody)))
+	})
+
+	It("compresses once, at construction", func() {
+		c := h.(*console)
+		before := c.gz["assets/index-DGVVsbpI.js"]
+		serve(h, http.MethodGet, script, map[string]string{"Accept-Encoding": "gzip"})
+		serve(h, http.MethodGet, script, map[string]string{"Accept-Encoding": "gzip"})
+		Expect(&c.gz["assets/index-DGVVsbpI.js"][0]).To(BeIdenticalTo(&before[0]))
+	})
+
+	It("holds a gzip form of the compressible files only", func() {
+		Expect(h.(*console).gz).To(HaveLen(2))
+	})
+})
