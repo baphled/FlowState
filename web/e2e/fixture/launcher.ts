@@ -7,6 +7,7 @@ import {
   DUMMY_API_KEY,
   startFakeProvider,
   type FakeProvider,
+  type FloodOptions,
   type Mode,
 } from './fake-provider';
 
@@ -34,6 +35,8 @@ export interface LaunchOptions {
   binary?: string;
   /** Sets FLOWSTATE_SERVE_TOKEN for the binary, so every API route but GET /ui/ wants `Authorization: Bearer <token>`. Unset leaves the API open. */
   serveToken?: string;
+  /** In `flood` mode: how many single-character chunks one completion streams and how fast. */
+  flood?: FloodOptions;
 }
 
 /** The ambient environment minus provider/FlowState/Anthropic settings (as e2eEnv in cmd/flowstate/cli_test.go). */
@@ -105,7 +108,7 @@ export async function launch(opts: LaunchOptions): Promise<Stack> {
     throw new Error(
       `fixture config: flowstate binary not found at ${binary}; run make web-e2e`,
     );
-  const provider = await startFakeProvider(opts.mode);
+  const provider = await startFakeProvider(opts.mode, opts.flood);
   const dir = await mkdtemp(join(tmpdir(), 'flowstate-web-e2e-'));
   const dbPath = join(dir, 'e2e.db');
   let child: ChildProcess | undefined;

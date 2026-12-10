@@ -1,4 +1,5 @@
 import { createPinia, setActivePinia } from 'pinia';
+import { watch } from 'vue';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { EVENT_RING_CAP, useEventsStore } from './events';
 
@@ -26,6 +27,8 @@ const url = (sid: string, after: number): string =>
   `/sessions/${sid}/events/stream?after=${after}`;
 /** Longer than the whole retry schedule, so one advance lets every pending reconnect fire. */
 const ALL_BACKOFFS = 200_000;
+/** The store's flush interval: the ring catches up this long after the first pending event. */
+const FLUSH_MS = 16;
 
 /**
  * One scripted answer: a 200 SSE body (then closed, held open or failed), a non-200, a
@@ -180,6 +183,7 @@ describe('events store', () => {
     it('requests after=-1 with no Last-Event-ID and is open on the 200', async () => {
       server.queue.push({ sse: ev(0) + ': keep-alive\n\n', open: true });
       const store = await opened();
+      await advance(FLUSH_MS); // the ring catches up at the flush, not at the append
       const first = request(0);
       const sent = [first.url, first.headers['last-event-id']];
       expect([sent, store.status, seqs(store)]).toEqual([
@@ -516,6 +520,165 @@ describe('events store', () => {
       server.queue.push({ sse: TERMINAL });
       await opened();
       expect(request(0).headers).toEqual({});
+    });
+  });
+  describe('Given events arriving faster than the flush interval', () => {
+    let assignments: number;
+    let store: ReturnType<typeof useEventsStore>;
+    const burst = (from: number, to: number, sid = 's'): string =>
+      Array.from({ length: to - from }, (_, i) => ev(from + i, sid)).join('');
+
+    beforeEach(() => {
+      assignments = 0;
+      store = useEventsStore();
+      watch(
+        () => store.events,
+        () => {
+          assignments += 1;
+        },
+        { flush: 'sync' },
+      );
+    });
+
+    it('leaves the ring unchanged and moves lastId to the fifth seq before the timer fires', async () => {
+      server.queue.push({ sse: burst(0, 5), open: true });
+      store.open('s');
+      await flush();
+      expect([seqs(store), store.lastId, assignments]).toEqual([[], 4, 0]);
+    });
+
+    it('appends the five events in one ring assignment once the timer fires', async () => {
+      server.queue.push({ sse: burst(0, 5), open: true });
+      store.open('s');
+      await flush();
+      await advance(FLUSH_MS);
+      expect([seqs(store), assignments]).toEqual([[0, 1, 2, 3, 4], 1]);
+    });
+
+    it('holds exactly the last cap of a 25,000 burst, frozen, in one assignment', async () => {
+      server.queue.push({ sse: burst(0, 25_000), open: true });
+      store.open('s');
+      await flush();
+      await advance(FLUSH_MS);
+      const { events } = store;
+      expect([
+        events.length,
+        events[0]?.seq,
+        events[events.length - 1]?.seq,
+        Object.isFrozen(events),
+        events.every((e) => Object.isFrozen(e)),
+        assignments,
+      ]).toEqual([EVENT_RING_CAP, 15_000, 24_999, true, true, 1]);
+    });
+
+    it('drops a duplicate seq inside one batch', async () => {
+      server.queue.push({
+        sse: ev(0) + ev(1) + ev(1) + ev(0) + ev(2),
+        open: true,
+      });
+      store.open('s');
+      await flush();
+      await advance(FLUSH_MS);
+      expect([seqs(store), assignments]).toEqual([[0, 1, 2], 1]);
+    });
+
+    it('flushes the pending events at the terminal frame with no timer left', async () => {
+      server.queue.push({ sse: burst(0, 3) + TERMINAL, open: true });
+      store.open('s');
+      await flush();
+      expect([seqs(store), assignments, vi.getTimerCount()]).toEqual([
+        [0, 1, 2],
+        1,
+        0,
+      ]);
+    });
+
+    it('flushes the pending events at close() and leaves no timer', async () => {
+      server.queue.push({ sse: burst(0, 3), open: true });
+      store.open('s');
+      await flush();
+      store.close();
+      expect([seqs(store), assignments, vi.getTimerCount()]).toEqual([
+        [0, 1, 2],
+        1,
+        0,
+      ]);
+    });
+
+    it('flushes the pending events at an error frame', async () => {
+      server.queue.push({ sse: burst(0, 3) + ERROR_FRAME });
+      store.open('s');
+      await flush();
+      expect([seqs(store), store.status, vi.getTimerCount()]).toEqual([
+        [0, 1, 2],
+        'error',
+        0,
+      ]);
+    });
+
+    it('flushes the pending events when the retries are exhausted', async () => {
+      await ran({ sse: burst(0, 3) }, ...Array.from({ length: 9 }, drop));
+      expect([seqs(store), store.status, vi.getTimerCount()]).toEqual([
+        [0, 1, 2],
+        'error',
+        0,
+      ]);
+    });
+
+    it('flushes the pending events at a drop, before the backoff wait', async () => {
+      server.queue.push({ sse: burst(0, 3) });
+      store.open('s');
+      await flush();
+      expect([seqs(store), store.status]).toEqual([[0, 1, 2], 'reconnecting']);
+    });
+
+    it('requests after=<lastId of the last pending event> when it reconnects after a drop', async () => {
+      server.queue.push({ sse: burst(0, 5) }, { hang: true });
+      store.open('s');
+      await flush();
+      await advance(500);
+      expect(request(1).url).toBe(url('s', 4));
+    });
+
+    it('discards the old session pending events on a session change', async () => {
+      server.queue.push({ sse: burst(0, 3, 'a'), open: true }, { hang: true });
+      store.open('a');
+      await flush();
+      store.open('b');
+      await advance(FLUSH_MS);
+      expect([seqs(store), store.lastId, vi.getTimerCount()]).toEqual([
+        [],
+        undefined,
+        0,
+      ]);
+    });
+
+    it('flushes the pending events when the same session is opened again', async () => {
+      server.queue.push({ sse: burst(0, 3), open: true }, { hang: true });
+      store.open('s');
+      await flush();
+      store.open('s');
+      expect(seqs(store)).toEqual([0, 1, 2]);
+    });
+  });
+
+  describe('Given 100,000 events through the frame path', () => {
+    it('holds the last cap ending at the last seq; the elapsed time is informational', async () => {
+      const total = 100_000;
+      server.queue.push({
+        sse: Array.from({ length: total }, (_, i) => ev(i)).join('') + TERMINAL,
+      });
+      const start = performance.now();
+      const store = await opened();
+      const elapsed = performance.now() - start;
+      console.log(
+        `events-ring-benchmark ${total} events in ${elapsed.toFixed(0)} ms`,
+      );
+      const { events } = store;
+      expect([events.length, events[events.length - 1]?.seq]).toEqual([
+        EVENT_RING_CAP,
+        total - 1,
+      ]);
     });
   });
 });

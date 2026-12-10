@@ -52,7 +52,8 @@ export const BUDGET = {
 /**
  * The name of every metric the report carries: three web vitals, three shell measurements, the
  * timeline's mounted rows over a direct 100k-event and a direct 1 000-event array, and the
- * JavaScript update time of one append through the store.
+ * JavaScript update time of one ring flush through the store (`timeline_flush`, which
+ * `timeline-append-ms` aliases for one release).
  */
 export type MetricName =
   | 'CLS'
@@ -63,7 +64,8 @@ export type MetricName =
   | 'shell-warm-navigate-ms'
   | 'timeline-dom-nodes'
   | 'timeline-dom-nodes-1k'
-  | 'timeline-append-ms';
+  | 'timeline-append-ms'
+  | 'timeline_flush';
 
 /** One metric's samples with their nearest-rank p50 and p95, its gate and its budget. */
 export interface Distribution {
@@ -95,7 +97,7 @@ export interface TimelineWindow {
 export interface ReplayReading {
   /** The `after` cursor of every request the store made, in order. */
   readonly cursors: readonly number[];
-  /** How many appends the tap recorded. */
+  /** How many events the tap saw delivered: one per change of the store's lastId. */
   readonly delivered: number;
   /** Steps between consecutive delivered seqs that are not +1: each is a seq never appended, or appended twice. */
   readonly breaks: number;
@@ -488,8 +490,6 @@ const SMALL = 1_000;
 const DROP_AT = WORKLOAD - EVENT_RING_CAP / 2;
 /** Events per chunk of the fake stream, so the workload arrives over many turns as a socket's would. */
 const CHUNK = 1_000;
-/** One append in every STRIDE has its update timed: the samples the report keeps of 100 000. */
-const STRIDE = 1_000;
 const TERMINAL = 'data: {"session_id":"s","status":"completed"}\n\n';
 
 /** The event fields the workload holds constant: nothing in it is random. */
@@ -681,21 +681,22 @@ function stream(
 const cursor = (url: string): number =>
   Number(url.slice(url.indexOf('after=') + 'after='.length));
 
-/** What the tap recorded: every append, and the update time of every STRIDE-th. */
+/** What the tap recorded: every delivered seq, and the update time of every ring flush. */
 interface Tap {
   readonly seqs: number[];
-  readonly appendMs: number[];
-  /** The seq of a timed append whose row was not mounted by its next tick: the tap timed the wrong thing. */
+  readonly flushMs: number[];
+  /** The seq of a timed flush whose last row was not mounted by its next tick: the tap timed the wrong thing. */
   unflushed: number | undefined;
 }
 
 /**
  * Streams the workload through the store into a mounted timeline and reads the resume integrity
- * off a client-side tap: a synchronous watcher on the store's ring, firing at every append before
- * the flush that applies it. The connection drops after DROP_AT events and the store reconnects
- * by its `after` cursor under its real backoff. The first append of every STRIDE is timed to the
- * end of the flush that applies it (its nextTick): the JavaScript update one append costs the
- * timeline, since the view is pinned to the tail and the appended row must then be mounted last.
+ * off a client-side tap: a synchronous watcher on the store's lastId, which moves once per
+ * delivered event (the ring now moves once per 16 ms flush). The connection drops after DROP_AT
+ * events and the store reconnects by its `after` cursor under its real backoff. Every ring
+ * assignment (one flush) is timed to the end of the render that applies it (its nextTick): the
+ * JavaScript update one flush costs the timeline, since the view is pinned to the tail and the
+ * last row must then be mounted. The timeline's per-flush rebuild is still O(cap): W6a.2 measures it.
  */
 async function measureReplay(): Promise<{
   readonly reading: ReplayReading;
@@ -703,7 +704,7 @@ async function measureReplay(): Promise<{
 }> {
   setActivePinia(createPinia());
   const store = useEventsStore();
-  const tap: Tap = { seqs: [], appendMs: [], unflushed: undefined };
+  const tap: Tap = { seqs: [], flushMs: [], unflushed: undefined };
   const server = fakeStream(() => tap.seqs.length);
   vi.stubGlobal('fetch', server.fetch);
   CountingResizeObserver.tally = {
@@ -714,18 +715,24 @@ async function measureReplay(): Promise<{
   const addSpy = vi.spyOn(EventTarget.prototype, 'addEventListener');
   const removeSpy = vi.spyOn(EventTarget.prototype, 'removeEventListener');
   const mounted = mountTimeline(() => store.events);
-  // Subscribed after the host rendered, so each append queues the flush before the tap times it.
-  const stop = watch(
+  const stopSeqs = watch(
+    () => store.lastId,
+    (seq) => {
+      if (seq === undefined) return;
+      tap.seqs.push(seq);
+    },
+    { flush: 'sync' },
+  );
+  // Subscribed after the host rendered, so each flush queues the render before the tap times it.
+  const stopFlush = watch(
     () => store.events,
     (ring) => {
       const seq = ring[ring.length - 1]?.seq;
       if (seq === undefined)
-        throw new RangeError('an append left the ring empty');
-      tap.seqs.push(seq);
-      if (tap.seqs.length % STRIDE !== 0) return;
+        throw new RangeError('a flush left the ring empty');
       const start = performance.now();
       void nextTick(() => {
-        tap.appendMs.push(performance.now() - start);
+        tap.flushMs.push(performance.now() - start);
         const rows = mounted.element.querySelectorAll('[role="listitem"]');
         if (Number(rows[rows.length - 1]?.getAttribute('data-seq')) !== seq)
           tap.unflushed = seq;
@@ -743,7 +750,8 @@ async function measureReplay(): Promise<{
     }
   } finally {
     mounted.unmount();
-    stop();
+    stopSeqs();
+    stopFlush();
     added = addSpy.mock.contexts.filter((c) => c === mounted.element).length;
     removed = removeSpy.mock.contexts.filter(
       (c) => c === mounted.element,
@@ -757,14 +765,14 @@ async function measureReplay(): Promise<{
   }
   if (tap.unflushed !== undefined) {
     throw new Error(
-      `the nextTick of append ${tap.unflushed} ran before the flush that mounts it: the tap is mis-wired`,
+      `the nextTick of flush ${tap.unflushed} ran before the flush that mounts it: the tap is mis-wired`,
     );
   }
   const at = server.deliveredAt[1] ?? 0;
   const seqs = tap.seqs;
   const ring = store.events.map((e) => e.seq);
   return {
-    appendMs: tap.appendMs,
+    appendMs: tap.flushMs,
     reading: {
       cursors: server.requests.map(cursor),
       delivered: seqs.length,
@@ -887,6 +895,14 @@ export async function measure(): Promise<Report> {
         'timeline-dom-nodes-1k',
         (sample) => sample.small,
       ),
+      timeline_flush: distribution(
+        'timeline_flush',
+        'ms',
+        'informational',
+        undefined,
+        'measured',
+        appendMs,
+      ),
       'timeline-append-ms': distribution(
         'timeline-append-ms',
         'ms',
@@ -904,7 +920,7 @@ export async function measure(): Promise<Report> {
 describe('perf budget', () => {
   let report: Report;
 
-  // The measurement streams 100 000 appends, one flush each: 46 s where it was first run, past
+  // The measurement streams 100 000 appends: 46 s where it was first run, past
   // the target's 60 s hook timeout on a slower runner. Ten times that.
   beforeAll(async () => {
     installTimeline();
@@ -921,7 +937,7 @@ describe('perf budget', () => {
   });
 
   describe('Given the console measured 30 times under jsdom', () => {
-    it('reports exactly the nine metric names', () => {
+    it('reports exactly the ten metric names', () => {
       expect(Object.keys(report.metrics)).toEqual([
         'CLS',
         'INP',
@@ -931,13 +947,24 @@ describe('perf budget', () => {
         'shell-warm-navigate-ms',
         'timeline-dom-nodes',
         'timeline-dom-nodes-1k',
+        'timeline_flush',
         'timeline-append-ms',
       ]);
     });
 
-    it('reports 30 samples for every metric but the 100 timed appends', () => {
+    it('reports 30 samples for every metric but the timed flushes, which the alias repeats', () => {
+      const [flushes] = [report.metrics.timeline_flush.n];
       expect(Object.values(report.metrics).map((metric) => metric.n)).toEqual([
-        30, 30, 30, 30, 30, 30, 30, 30, 100,
+        30,
+        30,
+        30,
+        30,
+        30,
+        30,
+        30,
+        30,
+        flushes,
+        flushes,
       ]);
     });
 
@@ -979,6 +1006,7 @@ describe('perf budget', () => {
         'hard',
         'hard',
         'informational',
+        'informational',
       ]);
     });
   });
@@ -1001,16 +1029,15 @@ describe('perf budget', () => {
   });
 
   describe('Given the 100k workload streamed through the store into the timeline', () => {
-    it('reports the per-append update time as informational: 100 timed appends, a p50 and a p95', () => {
-      const { gate, budget, n, p50, p95 } =
-        report.metrics['timeline-append-ms'];
+    it('reports the per-flush update time as informational: at least one timed flush, a p50 and a p95', () => {
+      const { gate, budget, n, p50, p95 } = report.metrics.timeline_flush;
       expect([
         gate,
         budget,
-        n,
+        n > 0,
         Number.isFinite(p50) && p50 > 0,
         Number.isFinite(p95) && p95 >= p50,
-      ]).toEqual(['informational', undefined, 100, true, true]);
+      ]).toEqual(['informational', undefined, true, true, true]);
     });
 
     it('delivers every seq exactly once, in order, across the drop', () => {

@@ -161,10 +161,13 @@ watch(
 </template>
 
 <style scoped>
-/* The scroll port: its parent sizes it, and the rows are placed inside the sizer. */
+/* The scroll port bounds itself rather than relying on a sized parent: a parent with no definite
+   height would let it grow to its content and the virtualiser would mount every row. A host may
+   override the height through --fs-timeline-height; the rows are placed inside the sizer. */
 .event-timeline {
-  height: 100%;
+  height: var(--fs-timeline-height, min(60vh, 32rem));
   overflow-y: auto;
+  contain: strict;
 }
 
 .event-timeline__sizer {
