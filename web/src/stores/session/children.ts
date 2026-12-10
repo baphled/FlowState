@@ -23,7 +23,25 @@ export interface ChildrenOptions {
   token?: string;
 }
 
+/** The most children probed for a current command per load; later rows stay unknown. */
+export const MAX_COMMAND_PROBES = 50;
+
+/** The most command probes in flight at once. */
+export const COMMAND_PROBE_CONCURRENCY = 4;
+
+/** The longest tool name kept; a longer one is cut to this many characters. */
+export const COMMAND_NAME_MAX = 80;
+
+/**
+ * The commands map (W7a.3), keyed by child id. A string is the tool name of the child's latest
+ * `tool.call`; `null` is a probe that answered with none; `undefined` stored under a present key is
+ * a probe that failed (unknown). An absent key is not yet answered (pending) or beyond the probe
+ * cap; the view shows it as unknown too. `args` is never read into it.
+ */
+export type ChildCommands = ReadonlyMap<string, string | null | undefined>;
+
 const EMPTY: readonly Session[] = Object.freeze([]);
+const NO_COMMANDS: ChildCommands = new Map();
 
 const isAbort = (cause: unknown): boolean =>
   (cause as { name?: unknown } | null | undefined)?.name === 'AbortError';
@@ -70,19 +88,34 @@ function pageUrl(parent: string, after: string | undefined): string {
   return `/sessions?${params}`;
 }
 
+/** The tool name of a probe answer: the last event's `payload.tool` trimmed and cut, `null` for no event; throws when malformed. */
+function toolOf(body: unknown): string | null {
+  if (!Array.isArray(body)) throw new SessionsProtocolError('not an array');
+  const last: unknown = body.at(-1);
+  if (last === undefined) return null;
+  const tool = (last as { payload?: { tool?: unknown } } | null)?.payload?.tool;
+  const name = typeof tool === 'string' ? tool.trim() : '';
+  if (name === '') throw new SessionsProtocolError('no tool name');
+  return name.slice(0, COMMAND_NAME_MAX);
+}
+
 /**
  * The children store (W7a.1): every child session of one parent, read only through the
  * `parent_id` filter of `GET /sessions`, 200 per page after the last id, until a short page or
  * ten pages (then `truncated`). Rows are de-duplicated by id in server order. A blank parent id
  * is a `usage` failure with no request. A failed page keeps the rows already read and sets
  * `error`; `retry` resumes from the last cursor. A generation guard and an abort discard answers
- * for a superseded load or a reset.
+ * for a superseded load or a reset. Once the list is ready, the first 50 children are probed
+ * (W7a.3) with `GET /sessions/<child>/events?tail=1&type=tool.call`, at most 4 in flight, and the
+ * answers fill `commands` (see `ChildCommands`); a failed probe is unknown for that child only
+ * and never sets `error`. Probes run in the background and are discarded with the load.
  */
 export const useSessionChildrenStore = defineStore('session-children', () => {
   const list = shallowRef<readonly Session[]>(EMPTY);
   const status = ref<ChildrenStatus>('idle');
   const error = shallowRef<SessionsError | undefined>(undefined);
   const truncated = ref(false);
+  const commands = shallowRef<ChildCommands>(NO_COMMANDS);
 
   let parent: string | undefined;
   let token: string | undefined;
@@ -112,6 +145,43 @@ export const useSessionChildrenStore = defineStore('session-children', () => {
     ]);
     after = page.at(-1)?.id ?? after;
     pages += 1;
+  }
+
+  /** Records one probe answer unless `gen` is stale. */
+  function record(gen: number, id: string, value: string | null | undefined) {
+    if (gen !== generation) return;
+    commands.value = new Map(commands.value).set(id, value);
+  }
+
+  /** Probes one child's latest tool call; every failure but an abort is unknown. */
+  async function probe(gen: number, id: string, signal: AbortSignal) {
+    try {
+      const response = await fetch(
+        `/sessions/${encodeURIComponent(id)}/events?tail=1&type=tool.call`,
+        { signal, headers: bearer(token) },
+      );
+      if (!response.ok) return record(gen, id, undefined);
+      record(gen, id, toolOf(await response.json()));
+    } catch (cause) {
+      if (!isAbort(cause)) record(gen, id, undefined);
+    }
+  }
+
+  /** Probes the first rows not yet answered, four at a time. */
+  async function probeAll(gen: number, signal: AbortSignal): Promise<void> {
+    const queue = list.value
+      .slice(0, MAX_COMMAND_PROBES)
+      .map((row) => row.id)
+      .filter((id) => !commands.value.has(id));
+    const lane = async (): Promise<void> => {
+      for (let id = queue.shift(); id !== undefined; id = queue.shift()) {
+        if (gen !== generation) return;
+        await probe(gen, id, signal);
+      }
+    };
+    await Promise.all(
+      Array.from({ length: COMMAND_PROBE_CONCURRENCY }, () => lane()),
+    );
   }
 
   /** Reads one page; throws the typed failure. */
@@ -149,11 +219,13 @@ export const useSessionChildrenStore = defineStore('session-children', () => {
         absorb(page);
         if (page.length < CHILD_PAGE_SIZE) {
           status.value = 'ready';
+          void probeAll(gen, ctl.signal);
           return;
         }
       }
       truncated.value = true;
       status.value = 'ready';
+      void probeAll(gen, ctl.signal);
     } catch (cause) {
       if (gen !== generation || isAbort(cause)) return;
       status.value = 'error';
@@ -165,6 +237,7 @@ export const useSessionChildrenStore = defineStore('session-children', () => {
   function load(parentId: string, opts: ChildrenOptions = {}): Promise<void> {
     const gen = supersede();
     list.value = EMPTY;
+    commands.value = NO_COMMANDS;
     truncated.value = false;
     parent = parentId;
     token = opts.token;
@@ -183,6 +256,7 @@ export const useSessionChildrenStore = defineStore('session-children', () => {
   function reset(): void {
     supersede();
     list.value = EMPTY;
+    commands.value = NO_COMMANDS;
     truncated.value = false;
     status.value = 'idle';
     error.value = undefined;
@@ -192,5 +266,5 @@ export const useSessionChildrenStore = defineStore('session-children', () => {
     pages = 0;
   }
 
-  return { rows: list, status, error, truncated, load, retry, reset };
+  return { rows: list, status, error, truncated, commands, load, retry, reset };
 });
