@@ -6,7 +6,9 @@ import { expect, test, type Page } from '@playwright/test';
 import {
   CPU_RATE,
   SLOW_4G_LIGHTHOUSE,
+  detachedNodes,
   domCounters,
+  type DetachedNodes,
   streamTracker,
   throttle,
 } from '../fixture/cdp';
@@ -28,6 +30,7 @@ test.describe.configure({ mode: 'serial' });
 
 let stack: Stack;
 let sessionId = '';
+let detached: DetachedNodes | undefined;
 
 test.beforeAll(async () => {
   stack = await launch({ mode: 'success' });
@@ -87,8 +90,8 @@ test('no event stream is left open after leaving the session page', async ({
 test('DOM nodes and listeners do not grow over 50 route cycles', async ({
   page,
 }) => {
-  // A proxy for D7's detached-node gate: the heap-snapshot attribution of application-owned versus
-  // framework-owned detached nodes is deferred to a later W6a child.
+  // The detached-node gate (W6a.3) reads a heap snapshot after the cycles; the DOM counters stay
+  // as the cheap companion check.
   await page.goto(`${stack.serverURL}/ui/sessions`);
   await expect(page.locator(`a[href$="/sessions/${sessionId}"]`)).toBeVisible();
   const cycle = async (): Promise<void> => {
@@ -99,6 +102,11 @@ test('DOM nodes and listeners do not grow over 50 route cycles', async ({
   const before = await domCounters(page);
   for (let i = 0; i < MEASURED_CYCLES; i += 1) await cycle();
   const after = await domCounters(page);
+  detached = await detachedNodes(page);
+  expect(
+    detached.count,
+    `detached nodes: ${JSON.stringify(detached.byName)}`,
+  ).toBeLessThanOrEqual(5);
   expect(after.nodes - before.nodes).toBeLessThanOrEqual(5);
   expect(after.jsEventListeners - before.jsEventListeners).toBeLessThanOrEqual(
     0,
@@ -215,6 +223,7 @@ test('cold-load timings are recorded in the report', async ({ browser }) => {
     lcp: summary(column('lcp')),
     cls: summary(column('cls')),
     domContentLoaded: summary(column('domContentLoaded')),
+    detached,
   };
   await mkdir(REPORT_DIR, { recursive: true });
   await writeFile(
