@@ -698,6 +698,7 @@ class WorkflowPins(unittest.TestCase):
         self.assertIn('budget="$(python3 -B "$RUNNER_TEMP/pr_review_budget_base.py"', step)
         self.assertIn('echo "limit=$((budget + 1))" >> "$GITHUB_OUTPUT"', step)
         self.assertIn('l_max_size: ${{ steps.review_budget.outputs.limit }}', block)
+        self.assertIn('ignore_line_deletions: true', block)
         self.assertNotRegex(block, r'l_max_size: \d')
 
     def test_admission_liveness_runs_always_for_non_draft_prs_into_next(self):
