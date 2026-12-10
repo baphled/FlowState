@@ -66,6 +66,11 @@ real_failure = '\[FAIL\]|^--- FAIL|^FAIL\b|panic:|\.go:[0-9]+:[0-9]+: |^make: \*
 infrastructure = '(?i)runner has received a shutdown signal|lost communication|exceeded the maximum execution time|operation was canceled|TLS handshake timeout|connection reset|503 Service|Unable to resolve action'  # log lines that earn one rerun; (?i) is grep's -i
 repair_env = "FLOWSTATE_REPAIR_NEXT"   # the variable that lets a repair delivery start on a red branch
 repair_note = "next-red-repair.txt"    # under the delivery's folder: the red run it records
+commit_policy = ".commitlintrc.json"   # the commit subject policy, read from the base commit
+branch_pattern = '^(feature|fix|chore|docs|refactor|test|perf|revert)/[a-z0-9]+(-[a-z0-9]+)*(-[0-9]{8})?$'
+budgets = ".env.ci"                    # the size budgets, read from the base commit
+budget_prefix = "FLOWSTATE_PR_MAX"
+change_kinds = "feat=feature fix=fix chore=chore docs=docs refactor=refactor test=test perf=perf revert=revert"
 
 [services]
 publisher = "flowstate-admission.service"  # the admission publisher's user unit
@@ -164,56 +169,216 @@ phase = "pre-commit"
 blocking = true
 output = "tail:1"
 
+# commit-msg: the first line of the message, policy read from the base commit
 [[gates]]
-name = "code-contract"
-argv = ["make", "check-code-contract", "BASE_SHA=$FACTORY_BASE_SHA"]
+name = "commit-subject"
+argv = ["python3", "-I", "$FACTORY_PIPELINE/checks/subject.py", "--config", "$FACTORY_CHECKS_COMMIT_POLICY", "--at", "$FACTORY_BASE_SHA",
+        "--message-file", "$FACTORY_MSGFILE"]
+phase = "commit-msg"
+blocking = true
+
+# pre-commit: the live size of the working tree against the budget of the branch prefix
+[[gates]]
+name = "size-live"
+argv = ["bash", "-c", '''b=$(git symbolic-ref --short HEAD) || exit 2
+k=${b%%/*}; [ "$k" = feature ] && k=feat
+p=(--policy "$2" --at "$1" --prefix "$3" --kinds "$4" --title "$k: x" --branch "$b")
+lines=$(python3 -I "$0/budget.py" "${p[@]}") || exit $?
+files=$(python3 -I "$0/budget.py" "${p[@]}" --files) || exit $?
+exec python3 -I "$0/size.py" --base "$(git merge-base HEAD "$1")" --live --max-lines "$lines" --max-files "$files"
+''', "$FACTORY_PIPELINE/checks", "$FACTORY_BASE_SHA", "$FACTORY_CHECKS_BUDGETS", "$FACTORY_CHECKS_BUDGET_PREFIX",
+        "$FACTORY_CHECKS_CHANGE_KINDS"]
+phase = "pre-commit"
+blocking = true
+output = "tail:6"
+
+# pre-push: what the old hook checked, in its order
+[[gates]]
+name = "branch-protected"
+argv = ["bash", "-c", '''b=$(git symbolic-ref --quiet --short HEAD) || exit 1
+case "$b" in main|next) echo "pre-push: protected branch" >&2; exit 1;; esac''']
 phase = "pre-push"
 blocking = true
-output = "tail:9"
 
 [[gates]]
-name = "dependencies"                  # the documentation gate needs node_modules
-argv = ["bash", "-c", "[[ -d node_modules ]] || npm ci --no-audit --no-fund"]
+name = "ancestor"
+argv = ["bash", "-c", '''git merge-base --is-ancestor "$0" HEAD || { echo "pre-push: rebase on current next and requalify" >&2; exit 1; }''', "$FACTORY_BASE_SHA"]
 phase = "pre-push"
 blocking = true
-output = "quiet"
 
 [[gates]]
-name = "docs-report"                   # the documentation gate's summary lines, reported only
-argv = ["make", "check-documentation", "BASE_SHA=$FACTORY_BASE_SHA"]
+name = "branch-name"
+argv = ["python3", "-I", "$FACTORY_PIPELINE/checks/branch.py", "--pattern", "$FACTORY_CHECKS_BRANCH_PATTERN", "--current"]
 phase = "pre-push"
-blocking = false
-filter = "MD[0-9]+|Error|PASS"
+blocking = true
+
+[[gates]]
+name = "pr-size"
+argv = ["bash", "-c", '''b=$(git symbolic-ref --short HEAD) || exit 2
+t=$(git log --reverse --format=%s "$1..HEAD" | sed -n 1p)
+p=(--policy "$2" --at "$1" --prefix "$3" --kinds "$4" --title "$t" --branch "$b")
+lines=$(python3 -I "$0/budget.py" "${p[@]}") || exit $?
+files=$(python3 -I "$0/budget.py" "${p[@]}" --files) || exit $?
+exec python3 -I "$0/size.py" --base "$1" --head "$(git rev-parse HEAD)" --max-lines "$lines" --max-files "$files"
+''', "$FACTORY_PIPELINE/checks", "$FACTORY_BASE_SHA", "$FACTORY_CHECKS_BUDGETS", "$FACTORY_CHECKS_BUDGET_PREFIX",
+        "$FACTORY_CHECKS_CHANGE_KINDS"]
+phase = "pre-push"
+blocking = true
 output = "tail:6"
 
 [[gates]]
-name = "docs"                          # the documentation gate itself, on the committed tree
-argv = ["make", "check-documentation", "BASE_SHA=$FACTORY_BASE_SHA"]
+name = "code-contract"
+argv = ["python3", "-B", "scripts/check_code_contract.py", "--base", "$FACTORY_BASE_SHA"]
 phase = "pre-push"
 blocking = true
-output = "quiet"
+trusted = ["go.mod", "go.sum", "scripts/check_code_contract.py", "scripts/check_test_contract.py", "scripts/check_python_contract.py",
+           "scripts/contract_sources.py", "scripts/python_contract_ast.py", "scripts/test_layout.py", "scripts/code-contract",
+           "scripts/test-contract"]
+trusted_from = "base"
+env = { GOWORK = "off", GOFLAGS = "-buildvcs=false -mod=readonly" }
+output = "tail:9"
 
 [[gates]]
-name = "lint"                          # the CI-pinned linter on the repository's Go toolchain
-argv = ["bash", "-c", '''GOTOOLCHAIN=go$(sed -n 's/^go //p' go.mod) "$0" run --new-from-rev="$1" ./...''',
-       "$FACTORY_TOOLS/bin/golangci-lint", "$FACTORY_BASE_SHA"]
+name = "code-contract"
+argv = ["python3", "-B", "scripts/check_code_contract.py", "--base", "$FACTORY_BASE_SHA"]
+phase = "ci"
+job = "code-contract"
+blocking = true
+trusted = ["go.mod", "go.sum", "scripts/check_code_contract.py", "scripts/check_test_contract.py", "scripts/check_python_contract.py",
+           "scripts/contract_sources.py", "scripts/python_contract_ast.py", "scripts/test_layout.py", "scripts/code-contract",
+           "scripts/test-contract"]
+trusted_from = "base"
+env = { GOWORK = "off", GOFLAGS = "-buildvcs=false -mod=readonly" }
+
+[[gates]]
+name = "test-contract"
+argv = ["python3", "-B", "scripts/check_test_contract.py", "--base", "$FACTORY_BASE_SHA"]
 phase = "pre-push"
 blocking = true
-strip_colour = true
-filter = '^[a-z].*\.go:[0-9]+|issues'
-output = "head:12"
+trusted = ["go.mod", "go.sum", "scripts/check_code_contract.py", "scripts/check_test_contract.py", "scripts/check_python_contract.py",
+           "scripts/contract_sources.py", "scripts/python_contract_ast.py", "scripts/test_layout.py", "scripts/code-contract",
+           "scripts/test-contract"]
+trusted_from = "base"
+env = { GOWORK = "off", GOFLAGS = "-buildvcs=false -mod=readonly" }
+output = "tail:9"
 
 [[gates]]
-name = "security"                      # gosec: reported, not required (owner rule 2026-12-02)
-argv = ["python3", "-B", "scripts/security_gate.py", "--base", "$FACTORY_BASE_SHA", "--output", "$FACTORY_REPORT"]
+name = "test-contract"
+argv = ["python3", "-B", "scripts/check_test_contract.py", "--base", "$FACTORY_BASE_SHA"]
+phase = "ci"
+job = "test-contract"
+blocking = true
+trusted = ["go.mod", "go.sum", "scripts/check_code_contract.py", "scripts/check_test_contract.py", "scripts/check_python_contract.py",
+           "scripts/contract_sources.py", "scripts/python_contract_ast.py", "scripts/test_layout.py", "scripts/code-contract",
+           "scripts/test-contract"]
+trusted_from = "base"
+env = { GOWORK = "off", GOFLAGS = "-buildvcs=false -mod=readonly" }
+
+[[gates]]
+name = "python-contract"
+argv = ["python3", "-B", "-m", "scripts.check_python_contract", "--base", "$FACTORY_BASE_SHA"]
 phase = "pre-push"
-blocking = false
-timeout = 480
-log = "$FACTORY_SLUG-gosec.txt"
-filter = '^New findings|^NEW '
-output = "head:5"
-on_timeout = "gosec scan timed out after 8 minutes (advisory; reported, CI still scans)"
-on_error = "gosec scan error (exit {exit}; advisory, reported below)"
+blocking = true
+trusted = ["go.mod", "go.sum", "scripts/check_code_contract.py", "scripts/check_test_contract.py", "scripts/check_python_contract.py",
+           "scripts/contract_sources.py", "scripts/python_contract_ast.py", "scripts/test_layout.py", "scripts/code-contract",
+           "scripts/test-contract"]
+trusted_from = "base"
+env = { GOWORK = "off", GOFLAGS = "-buildvcs=false -mod=readonly" }
+output = "tail:9"
+
+[[gates]]
+name = "python-contract"
+argv = ["python3", "-B", "-m", "scripts.check_python_contract", "--base", "$FACTORY_BASE_SHA"]
+phase = "ci"
+job = "python-contract"
+blocking = true
+trusted = ["go.mod", "go.sum", "scripts/check_code_contract.py", "scripts/check_test_contract.py", "scripts/check_python_contract.py",
+           "scripts/contract_sources.py", "scripts/python_contract_ast.py", "scripts/test_layout.py", "scripts/code-contract",
+           "scripts/test-contract"]
+trusted_from = "base"
+env = { GOWORK = "off", GOFLAGS = "-buildvcs=false -mod=readonly" }
+
+[[gates]]
+name = "commit-subjects"
+argv = ["python3", "-I", "$FACTORY_PIPELINE/checks/subject.py", "--config", "$FACTORY_CHECKS_COMMIT_POLICY", "--at", "$FACTORY_BASE_SHA",
+        "--header", "$FACTORY_SUBJECT"]
+phase = "pre-push"
+each = "commit"
+blocking = true
+
+# (SW2.2 adds the gate "reconcile" here, after commit-subjects.)
+
+[[gates]]
+name = "preflight"
+argv = ["bash", "-c", '''[ "${FLOWSTATE_QUALIFIED_BASE:-}" = "$0" ] && { echo "preflight: ship.sh ran it"; exit 0; }
+exec make preflight BASE_SHA="$0"
+''', "$FACTORY_BASE_SHA"]
+phase = "pre-push"
+blocking = true
+output = "tail:8"
+
+[[gates]]
+name = "unit-review-handoff"
+argv = ["python3", "-B", "-m", "unittest", "discover", "-s", "scripts/tests", "-p", "test_review_handoff.py"]
+phase = "pre-push"
+blocking = true
+output = "tail:4"
+
+[[gates]]
+name = "unit-review-budget"
+argv = ["python3", "-B", "-m", "unittest", "discover", "-s", "scripts/tests", "-p", "test_pr_review_budget.py"]
+phase = "pre-push"
+blocking = true
+output = "tail:4"
+
+# ci: the jobs of the three workflows (SW3.2 calls them with gates.py run --phase ci --job NAME)
+[[gates]]
+name = "commit-subjects"
+argv = ["python3", "-I", "$FACTORY_PIPELINE/checks/subject.py", "--config", "$FACTORY_CHECKS_COMMIT_POLICY", "--at", "$FACTORY_BASE_SHA",
+        "--header", "$FACTORY_SUBJECT"]
+phase = "ci"
+job = "commit-subjects"
+each = "commit"
+blocking = true
+
+[[gates]]
+name = "pr-title"
+argv = ["python3", "-I", "$FACTORY_PIPELINE/checks/subject.py", "--config", "$FACTORY_CHECKS_COMMIT_POLICY", "--at", "$FACTORY_BASE_SHA",
+        "--header", "$FACTORY_PR_TITLE"]
+phase = "ci"
+job = "pr-title"
+blocking = true
+
+[[gates]]
+name = "branch-name"
+argv = ["python3", "-I", "$FACTORY_PIPELINE/checks/branch.py", "--pattern", "$FACTORY_CHECKS_BRANCH_PATTERN",
+        "--branch=$FACTORY_PR_BRANCH"]
+phase = "ci"
+job = "branch-name"
+blocking = true
+
+# the line budget alone, for the size label of pr-validation.yml
+[[gates]]
+name = "pr-limit"
+argv = ["python3", "-I", "$FACTORY_PIPELINE/checks/budget.py", "--policy", "$FACTORY_CHECKS_BUDGETS", "--at", "$FACTORY_BASE_SHA",
+        "--prefix", "$FACTORY_CHECKS_BUDGET_PREFIX", "--kinds", "$FACTORY_CHECKS_CHANGE_KINDS", "--title", "$FACTORY_PR_TITLE",
+        "--branch", "$FACTORY_PR_BRANCH"]
+phase = "ci"
+job = "pr-limit"
+blocking = true
+output = "full"
+
+[[gates]]
+name = "pr-budget"
+argv = ["bash", "-c", '''p=(--policy "$1" --at "$2" --prefix "$3" --kinds "$4" --title "$5" --branch "$6")
+lines=$(python3 -I "$0/budget.py" "${p[@]}") || exit $?
+files=$(python3 -I "$0/budget.py" "${p[@]}" --files) || exit $?
+exec python3 -I "$0/size.py" --base "$2" --head "$7" --max-lines "$lines" --max-files "$files"
+''', "$FACTORY_PIPELINE/checks", "$FACTORY_CHECKS_BUDGETS", "$FACTORY_BASE_SHA", "$FACTORY_CHECKS_BUDGET_PREFIX",
+        "$FACTORY_CHECKS_CHANGE_KINDS", "$FACTORY_PR_TITLE", "$FACTORY_PR_BRANCH", "$FACTORY_HEAD_SHA"]
+phase = "ci"
+job = "pr-budget"
+blocking = true
 
 [[gates]]
 name = "govulncheck"                   # only when the module files changed; CI enforces it
@@ -223,18 +388,6 @@ phase = "pre-push"
 blocking = false
 when_paths = ["go.mod", "go.sum"]
 on_error = "govulncheck failed (reported; CI enforces it)"
-
-[[gates]]
-name = "security"                      # precheck.sh: the same scan on the uncommitted tree
-argv = ["python3", "-B", "scripts/security_gate.py", "--base", "$FACTORY_BASE_SHA", "--output", "$FACTORY_REPORT"]
-phase = "precheck"
-blocking = false
-timeout = 480
-filter = '^New findings|^NEW '
-output = "head:5"
-error_output = "tail:3"                # a failed scan shows its last three lines, as precheck.sh did
-on_timeout = "== security: scan timed out after 8 minutes (advisory)"
-on_error = "== security: scan error exit {exit} (advisory)"
 
 [[gates]]
 name = "code-contract"
@@ -251,16 +404,82 @@ blocking = true
 output = "tail:4"
 
 [[gates]]
-name = "lint"                          # the whole tree, as make preflight does
-argv = ["bash", "-c", '''GOTOOLCHAIN=go$(sed -n 's/^go //p' go.mod) "$0" run ./...''', "$FACTORY_TOOLS/bin/golangci-lint"]
+name = "go-build-vet"
+argv = ["bash", "-c", '''export GOTOOLCHAIN=go$(sed -n 's/^go //p' go.mod)
+go build ./... && GOOS=windows go vet ./... && GOOS=darwin go vet ./...''']
+phase = "precheck"
+blocking = true
+output = "tail:6"
+
+[[gates]]
+name = "lint"
+argv = ["bash", "-c", '''GOTOOLCHAIN=go$(sed -n 's/^go //p' go.mod) "${GOLANGCI_BIN:-$0}" run ./...''', "$FACTORY_TOOLS/bin/golangci-lint"]
 phase = "precheck"
 blocking = true
 output = "tail:4"
 
 [[gates]]
-name = "lint-contract"                 # the contract config on the changed files
-argv = ["bash", "-c", '''c=$(mktemp -d) && python3 -B scripts/base_checkers.py config --base "$0" --dest "$c/g.yml" && GOTOOLCHAIN=go$(sed -n "s/^go //p" go.mod) "$1" run --config "$c/g.yml" --new-from-rev="$0" --whole-files; r=$?; rm -rf "$c"; exit $r''',
-       "$FACTORY_BASE_SHA", "$FACTORY_TOOLS/bin/golangci-lint"]
+name = "lint-probe"
+argv = ["bash", "-c", '''sh scripts/lint_probe.sh "${GOLANGCI_BIN:-$0}"''', "$FACTORY_TOOLS/bin/golangci-lint"]
 phase = "precheck"
 blocking = true
 output = "tail:4"
+
+# the contract config read from the base commit
+[[gates]]
+name = "lint-contract"
+argv = ["bash", "-c", '''cfg="$PWD/.golangci-contract.yml"; unset GIT_DIR GIT_WORK_TREE GIT_NO_REPLACE_OBJECTS
+cd "$FACTORY_CANDIDATE" || exit 2
+export GOTOOLCHAIN=go$(sed -n 's/^go //p' go.mod)
+exec "${GOLANGCI_BIN:-$1}" run --config "$cfg" --new-from-rev="$0" --whole-files
+''', "$FACTORY_BASE_SHA", "$FACTORY_TOOLS/bin/golangci-lint"]
+phase = "precheck"
+blocking = true
+trusted = [".golangci-contract.yml"]
+trusted_from = "base"
+output = "tail:4"
+
+[[gates]]
+name = "security"                      # advisory, as the owner rule of 2 December 2026 says; CI's scan is the control
+argv = ["bash", "-c", '''o=$(mktemp -d) || exit 2
+trap 'rm -rf "$o"' EXIT
+python3 -B scripts/security_gate.py --base "$0" --scanner "${GOSEC_BIN:-gosec}" --output "$o/reports"
+exit $?
+''', "$FACTORY_BASE_SHA"]
+phase = "precheck"
+blocking = false
+timeout = 480
+filter = '^New findings|^NEW '
+output = "head:5"
+error_output = "tail:3"
+on_timeout = "== security: scan timed out after 8 minutes (advisory)"
+on_error = "== security: scan error exit {exit} (advisory)"
+
+[[gates]]
+name = "node-modules"
+argv = ["sh", "scripts/ensure_node_modules.sh"]
+phase = "precheck"
+blocking = true
+output = "tail:4"
+
+[[gates]]
+name = "tool-pins"
+argv = ["python3", "-B", "-m", "unittest", "scripts.tests.test_admission_preflight.ToolPins",
+        "scripts.tests.test_admission_preflight.UnrecognisedToolInstall"]
+phase = "precheck"
+blocking = true
+output = "tail:4"
+
+[[gates]]
+name = "docs"
+argv = ["make", "-s", "check-documentation", "BASE_SHA=$FACTORY_BASE_SHA"]
+phase = "precheck"
+blocking = true
+output = "tail:4"
+
+[[gates]]
+name = "go-test"
+argv = ["bash", "-c", '''export GOTOOLCHAIN=go$(sed -n 's/^go //p' go.mod); go test -race -count=1 ./...''']
+phase = "precheck"
+blocking = true
+output = "tail:8"
