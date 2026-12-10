@@ -16,6 +16,12 @@ const (
 const (
 	headerNosniff  = "X-Content-Type-Options"
 	nosniffValue   = "nosniff"
+	headerVary     = "Vary"
+	varyEncoding   = "Accept-Encoding"
+	headerEncoding = "Content-Encoding"
+	headerAccept   = "Accept-Encoding"
+	gzipCoding     = "gzip"
+	anyCoding      = "*"
 	headerPolicy   = "Content-Security-Policy"
 	shellPolicy    = "default-src 'self'"
 	headerCache    = "Cache-Control"
@@ -44,10 +50,18 @@ const (
 	refusedMethodBody = `{"code":"usage","message":"method not allowed"}`
 )
 
+// minGzipSize is the smallest file compressed: below it the saving is
+// not worth a second representation.
+const minGzipSize = 1024
+
 // console is a console tree validated and read whole: the shell and, by
-// name, its content-hashed assets. newFromFS builds it once and nothing
-// mutates it afterwards, so it is safe for concurrent requests.
+// name, its content-hashed assets. gz holds an entry for every compressible
+// file (a text type of at least minGzipSize bytes), keyed by tree name; the
+// value is its gzip bytes, or nil when gzip was not smaller. newFromFS
+// builds it once and nothing mutates it afterwards, so it is safe for
+// concurrent requests.
 type console struct {
 	index []byte
 	files map[string][]byte
+	gz    map[string][]byte
 }
