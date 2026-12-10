@@ -57,6 +57,12 @@ type Ports struct {
 	// limit against its cap. An unknown id keeps session_not_found and a
 	// page past the last seq is empty, never nil.
 	EventsPage func(ctx context.Context, id string, afterSeq int64, limit int) ([]Event, error)
+	// EventsTail returns a session's last n committed events in seq order,
+	// only those of eventType when it is non-empty; the route validates n
+	// against its cap and the type against its name rule. Optional: an
+	// unwired port answers the tail query 400 usage. An unknown id keeps
+	// session_not_found, as EventsPage does.
+	EventsTail func(ctx context.Context, id, eventType string, n int) ([]Event, error)
 	// RunSession runs one bounded provider turn synchronously and
 	// returns the projected event log; the run preamble (crash
 	// recovery, resume, steering drain, budget) is owned by the

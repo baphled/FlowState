@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strconv"
 	"time"
 )
@@ -45,8 +46,22 @@ const eventsLimitCap = 1000
 // 400 usage before any port call, never clamped. An unwired EventsPage
 // (unreachable: servePorts always sets it) falls back to EventsAfter instead
 // of a nil-func panic.
+//
+// With tail=N (1..eventsLimitCap) the route answers the session's last N events
+// in seq order through EventsTail, optionally only those of type=<event type>;
+// tail is exclusive with after and limit, type needs tail, and every invalid
+// combination is 400 usage before any port call (parseTailQuery).
 func (s *Server) eventsHandler(id string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		tail, kind, tailGiven, problem := parseTailQuery(r)
+		if problem != "" {
+			s.writeErrorStatus(w, http.StatusBadRequest, "usage", problem)
+			return
+		}
+		if tailGiven {
+			s.writeTail(w, r, id, kind, tail)
+			return
+		}
 		after, problem := parseAfterCursor(r)
 		if problem != "" {
 			s.writeErrorStatus(w, http.StatusBadRequest, "usage", problem)
@@ -74,6 +89,25 @@ func (s *Server) eventsHandler(id string) http.HandlerFunc {
 		}
 		s.writeJSON(w, http.StatusOK, items)
 	}
+}
+
+// writeTail answers the tail query: the last n events (of kind when set) in
+// seq order from EventsTail. An unwired port is 400 usage, never a panic.
+func (s *Server) writeTail(w http.ResponseWriter, r *http.Request, id, kind string, n int) {
+	if s.ports.EventsTail == nil {
+		s.writeErrorStatus(w, http.StatusBadRequest, "usage", "tail is not available")
+		return
+	}
+	events, err := s.ports.EventsTail(r.Context(), id, kind, n)
+	if err != nil {
+		s.writeError(w, err)
+		return
+	}
+	items := make([]eventItem, len(events))
+	for i, e := range events {
+		items[i] = eventWire(e)
+	}
+	s.writeJSON(w, http.StatusOK, items)
 }
 
 // streamHandler answers GET /sessions/{id}/events/stream?after=N, or with
@@ -320,6 +354,55 @@ func parseLimitQuery(r *http.Request, maxLimit int) (limit int, given bool, prob
 		return 0, false, fmt.Sprintf("limit must be between 1 and %d", maxLimit)
 	}
 	return int(n), true, ""
+}
+
+// eventTypeName is the event type a tail may filter on: 1 to 64 characters
+// from a-z, 0-9, "." and "_" (the names the engine records, e.g. tool.call).
+var eventTypeName = regexp.MustCompile(`^[a-z0-9._]{1,64}$`)
+
+// parseTailQuery parses the optional tail=N (a base-10 integer 1..eventsLimitCap)
+// and type=<event type>. type is valid only with tail, and tail is exclusive
+// with after and limit; any other shape, a repeated or malformed value, is a
+// usage message naming the rule, never clamped. given reports whether tail
+// was present; "" means the query is valid.
+func parseTailQuery(r *http.Request) (n int, kind string, given bool, problem string) {
+	vals, qerr := url.ParseQuery(r.URL.RawQuery) // not URL.Query: sql-guard selector scan
+	if qerr != nil {
+		return 0, "", false, "invalid query string"
+	}
+	tails, types := vals["tail"], vals["type"]
+	if len(tails) == 0 {
+		if len(types) > 0 {
+			return 0, "", false, "type requires tail"
+		}
+		return 0, "", false, ""
+	}
+	if len(tails) > 1 {
+		return 0, "", false, "tail must be given once"
+	}
+	if _, has := vals["after"]; has {
+		return 0, "", false, "tail cannot be combined with after"
+	}
+	if _, has := vals["limit"]; has {
+		return 0, "", false, "tail cannot be combined with limit"
+	}
+	v, err := strconv.ParseInt(tails[0], 10, 64)
+	if err != nil {
+		return 0, "", false, "tail must be an integer"
+	}
+	if v < 1 || v > eventsLimitCap {
+		return 0, "", false, fmt.Sprintf("tail must be between 1 and %d", eventsLimitCap)
+	}
+	if len(types) > 1 {
+		return 0, "", false, "type must be given once"
+	}
+	if len(types) == 1 {
+		if !eventTypeName.MatchString(types[0]) {
+			return 0, "", false, "type must be 1 to 64 characters of a-z, 0-9, . and _"
+		}
+		kind = types[0]
+	}
+	return int(v), kind, true, ""
 }
 
 // parseLastEventID validates the Last-Event-ID header values: exactly one,

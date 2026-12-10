@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"fmt"
+	"slices"
 	"time"
 
 	"gorm.io/gorm"
@@ -43,6 +44,33 @@ func (s *Store) EventsPage(ctx context.Context, sessionID string, afterSeq int64
 	if err := s.eventsAfterQuery(ctx, sessionID, afterSeq).Limit(limit).Find(&rows).Error; err != nil {
 		return nil, fmt.Errorf("events after seq %d: %w", afterSeq, err)
 	}
+	return recordedEvents(rows), nil
+}
+
+// EventsTail returns the last n committed events for sessionID in seq
+// order, only those of eventType when it is non-empty: one indexed read,
+// seq descending with the limit in SQL (the (session_id, seq) primary key,
+// or the (session_id, type) index when typed), reversed afterwards so the
+// caller sees the same order as EventsPage. An unknown or empty session
+// yields a non-nil empty slice, as EventsPage does; n must be positive,
+// since the route validates 1..1000 and a bad value must never silently
+// change what a client asked for.
+func (s *Store) EventsTail(ctx context.Context, sessionID, eventType string, n int) ([]RecordedEvent, error) {
+	if err := s.checkOpen(); err != nil {
+		return nil, err
+	}
+	if n <= 0 {
+		return nil, fmt.Errorf("events tail count %d: must be positive", n)
+	}
+	q := s.gdb.WithContext(ctx).Where(map[string]any{"session_id": sessionID})
+	if eventType != "" {
+		q = q.Where(map[string]any{"type": eventType})
+	}
+	var rows []eventRow
+	if err := q.Order("seq DESC").Limit(n).Find(&rows).Error; err != nil {
+		return nil, fmt.Errorf("events tail %d: %w", n, err)
+	}
+	slices.Reverse(rows)
 	return recordedEvents(rows), nil
 }
 

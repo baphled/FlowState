@@ -106,6 +106,16 @@ func serveEventsPage(ctx context.Context, st *app.Store, id string, afterSeq int
 	return serveEvents(events), nil
 }
 
+// serveEventsTail wires the bounded tail onto app.SessionEventsTail with
+// serveEventsPage's existence check and row conversion.
+func serveEventsTail(ctx context.Context, st *app.Store, id, eventType string, n int) ([]server.Event, error) {
+	events, err := app.SessionEventsTail(ctx, st, id, eventType, n)
+	if err != nil {
+		return nil, err
+	}
+	return serveEvents(events), nil
+}
+
 // serveEvents converts committed event rows onto the server DTO; the
 // payload passes through as the stored canonical JSON. An empty input
 // yields a non-nil empty slice, which the route renders as [].
