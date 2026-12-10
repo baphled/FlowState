@@ -7,6 +7,9 @@ import type { SessionEvent } from '../api/sse';
 /** The most events the ring holds; provisional until W3e calibrates it. */
 export const EVENT_RING_CAP = 10_000;
 
+/** The ring is replaced at most once per this many milliseconds, however fast events arrive. */
+const FLUSH_MS = 16;
+
 // The retry policy: the first delay, its doubling factor, its ceiling, and the consecutive
 // failures (the first connection counts as one) after which the store gives up.
 const RETRY_BASE_MS = 500;
@@ -118,6 +121,35 @@ export const useEventsStore = defineStore('events', () => {
   let controller: AbortController | undefined;
   let backoff: ReturnType<typeof setTimeout> | undefined;
   let failures = 0;
+  // Arrived events not yet in the ring. Logically the last EVENT_RING_CAP of `pending` from
+  // `head`: older ones are skipped by moving `head` and compacted once the slack passes the cap,
+  // so a burst costs constant work per event.
+  let pending: SessionEvent[] = [];
+  let head = 0;
+  let flushTimer: ReturnType<typeof setTimeout> | undefined;
+
+  /** Drops the pending events and the flush timer without touching the ring. */
+  function discard(): void {
+    clearTimeout(flushTimer);
+    flushTimer = undefined;
+    pending = [];
+    head = 0;
+  }
+
+  /** Moves the pending events into the ring in one assignment; a no-op with nothing pending. */
+  function flush(): void {
+    clearTimeout(flushTimer);
+    flushTimer = undefined;
+    const held = head === 0 ? pending : pending.slice(head);
+    pending = [];
+    head = 0;
+    if (held.length === 0) return;
+    ring.value = Object.freeze(
+      held.length >= EVENT_RING_CAP
+        ? held.slice(-EVENT_RING_CAP)
+        : [...ring.value, ...held].slice(-EVENT_RING_CAP),
+    );
+  }
 
   /** The whole of every teardown: abort the connection and clear the backoff timer. */
   function abort(): void {
@@ -127,13 +159,22 @@ export const useEventsStore = defineStore('events', () => {
     controller = undefined;
   }
 
-  /** Holds one event unless its id repeats or rewinds the cursor; at the cap the oldest goes. */
+  /**
+   * Takes one event unless its id repeats or rewinds the cursor. The cursor moves at once; the
+   * ring catches up at the next flush, at most FLUSH_MS later, and at the cap the oldest goes.
+   */
   function append(id: number, event: SessionEvent): void {
     if (id <= (lastId.value ?? -1)) return;
     lastId.value = id;
-    ring.value = Object.freeze(
-      [...ring.value, Object.freeze(event)].slice(-EVENT_RING_CAP),
-    );
+    pending.push(Object.freeze(event));
+    if (pending.length - head > EVENT_RING_CAP) {
+      head += 1;
+      if (head >= EVENT_RING_CAP) {
+        pending = pending.slice(head);
+        head = 0;
+      }
+    }
+    flushTimer ??= setTimeout(flush, FLUSH_MS);
   }
 
   /**
@@ -159,6 +200,7 @@ export const useEventsStore = defineStore('events', () => {
    * classifies that.
    */
   async function connect(gen: number, id: string): Promise<Outcome> {
+    flush(); // a reconnect reads lastId: the ring must hold everything up to it
     const ctl = new AbortController();
     controller = ctl;
     status.value = failures === 0 ? 'connecting' : 'reconnecting';
@@ -202,6 +244,7 @@ export const useEventsStore = defineStore('events', () => {
     if (gen !== generation) return;
     const out = await connect(gen, id);
     if (gen !== generation) return;
+    flush(); // terminal, error, retry or drop: whatever arrived is in the ring before the state moves
     if (out.kind !== 'failed') {
       if (out.kind === 'terminal') status.value = 'closed';
       else if (out.kind === 'aborted') close();
@@ -241,7 +284,9 @@ export const useEventsStore = defineStore('events', () => {
    */
   function open(sessionId: string, opts?: { token?: string }): void {
     abort();
-    if (session !== sessionId) {
+    if (session === sessionId) flush();
+    else {
+      discard();
       ring.value = EMPTY;
       lastId.value = undefined;
     }
@@ -256,6 +301,7 @@ export const useEventsStore = defineStore('events', () => {
   function close(): void {
     generation++;
     abort();
+    flush();
     status.value = 'closed';
   }
 
