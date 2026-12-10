@@ -16,6 +16,8 @@ const FLOOD = { count: 100_000, perSecond: 2_000 };
 const RECONNECT_AT = 50_000;
 const HEAP_FIRST_AT = 10_000;
 const SAMPLES = 20;
+const FRAME_P95_MAX_MS = 29.2;
+const FRAME_OVER50_MAX = 0;
 const LISTITEM_CAP = 1_500;
 const HEAP_GROWTH_LIMIT = 0.1;
 const INGEST_TIMEOUT_MS = 240_000;
@@ -208,6 +210,8 @@ test('a 100k-event live ingest stays bounded, contiguous and exact', async ({
   );
 
   const events = tap.count;
+  const frameP95 = percentile(frameDeltas, 95);
+  const framesOver50ms = frameDeltas.filter((d) => d > 50).length;
   const report = JSON.parse(
     await readFile(REPORT_FILE, 'utf8').catch(() => '{}'),
   ) as Record<string, unknown>;
@@ -217,18 +221,31 @@ test('a 100k-event live ingest stays bounded, contiguous and exact', async ({
     rate: events / (durationMs / 1000),
     frame: {
       p50: percentile(frameDeltas, 50),
-      p95: percentile(frameDeltas, 95),
+      p95: frameP95,
       max: Math.max(...frameDeltas),
     },
-    framesOver50ms: frameDeltas.filter((d) => d > 50).length,
+    framesOver50ms,
     heapAt10k,
     series,
     heapAtEnd,
     streamRequests,
   };
+  report.gates = {
+    ...(report.gates as Record<string, unknown> | undefined),
+    frame: {
+      p95_threshold: FRAME_P95_MAX_MS,
+      over50_max: FRAME_OVER50_MAX,
+      p95: frameP95,
+      over50: framesOver50ms,
+      pass: frameP95 <= FRAME_P95_MAX_MS && framesOver50ms <= FRAME_OVER50_MAX,
+    },
+  };
   await mkdir(resolve(REPORT_FILE, '..'), { recursive: true });
   await writeFile(REPORT_FILE, `${JSON.stringify(report, null, 2)}\n`);
 
+  // Hard frame gates (W6a.6), asserted after the report is written.
+  expect(frameP95).toBeLessThanOrEqual(FRAME_P95_MAX_MS);
+  expect(framesOver50ms).toBe(FRAME_OVER50_MAX);
   expect(reconnected).toBe(true);
   expect(streamRequests).toBeGreaterThanOrEqual(2);
   expect(sampled).toHaveLength(SAMPLES);
