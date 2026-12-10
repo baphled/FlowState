@@ -683,3 +683,53 @@ var _ = Describe("ListSessionsPage", func() {
 		Expect(err).To(MatchError(session.ErrUsage))
 	})
 })
+
+// mustCompleteSession stores the completed status on sessionID; a setup failure panics.
+func mustCompleteSession(ctx context.Context, st *store.Store, sessionID string) {
+	if err := st.UpdateSessionStatus(ctx, sessionID, "completed"); err != nil {
+		panic(err)
+	}
+}
+
+// mustReopenSession reopens a completed session as a follow-up message does (status active).
+func mustReopenSession(ctx context.Context, st *store.Store, sessionID string) {
+	w, err := st.NewEventWriter(ctx, sessionID)
+	if err != nil {
+		panic(err)
+	}
+	defer func() { _ = w.Close() }()
+	if _, err := w.ReopenWith(ctx, session.ActorUser, "user.message", map[string]any{"text": "again"}); err != nil {
+		panic(err)
+	}
+}
+
+var _ = Describe("delegation parent terminal set", func() {
+	var ctx context.Context
+	var st *store.Store
+	var parentID string
+	BeforeEach(func() {
+		ctx = context.Background()
+		st = mustOpenStore()
+		parentID = mustCreateSession(ctx, st, "probe.ai").ID
+		mustCompleteSession(ctx, st, parentID)
+	})
+
+	It("refuses a child under a completed parent as usage", func() {
+		_, err := CreateChildSession(ctx, st, parentID, "probe.ai", "probe-model", DefaultHarness, "sha", "task")
+		Expect(err).To(MatchError(ErrUsage))
+	})
+
+	It("creates no child under a completed parent", func() {
+		_, _ = CreateChildSession(ctx, st, parentID, "probe.ai", "probe-model", DefaultHarness, "sha", "task")
+		rows, err := st.ListSessions(ctx, "")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(rows).To(HaveLen(1))
+	})
+
+	It("accepts a child under the reopened (active) parent", func() {
+		mustReopenSession(ctx, st, parentID)
+		child, err := CreateChildSession(ctx, st, parentID, "probe.ai", "probe-model", DefaultHarness, "sha", "task")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(child.ParentID).To(Equal(parentID))
+	})
+})
