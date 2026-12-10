@@ -2,6 +2,13 @@
 
 All notable changes to the FlowState project will be documented in this file.
 
+## [1.31.0](https://github.com/baphled/FlowState/compare/v1.30.0...v1.31.0) (2026-12-10)
+
+### Features
+
+* **app:** record a crash after a follow-up user.message ([#642](https://github.com/baphled/FlowState/issues/642)) ([ba5cbbd](https://github.com/baphled/FlowState/commit/ba5cbbd53c113f76d2e2c3b7df514eaede3d56e2))
+* **build:** qualify the console in a real browser ([#647](https://github.com/baphled/FlowState/issues/647)) ([760800c](https://github.com/baphled/FlowState/commit/760800c3245c160b8c42c6dcf6fceeade4407fbe))
+
 ## [1.30.0](https://github.com/baphled/FlowState/compare/v1.29.0...v1.30.0) (2026-12-09)
 
 ### Features
