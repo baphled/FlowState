@@ -4,7 +4,7 @@
 export FLOWSTATE_PR_MAX_LINES
 
 .PHONY: all build run test test-e2e fmt lint check clean help ai-commit check-ai-attribution list-ai-commits install-tools check-pr-size check-size-live install-hooks check-python-contract test-store test-app test-cli test-tool test-rest worktree-new worktree-remove
-.PHONY: web-install web-contract web-build web-typecheck web-lint web-lint-selftest web-test web-coverage web-test-contract web-test-contract-selftest web-size web-embed web-embed-check web-e2e web-perf
+.PHONY: web-install web-contract web-build web-typecheck web-lint web-lint-selftest web-test web-coverage web-test-contract web-test-contract-selftest web-size web-embed web-embed-check web-digest web-embed-verify web-e2e web-perf
 .PHONY: check-admission-commits check-admission merge-pr preflight preflight-guard
 .PHONY: reconcile check-reconciliation session-gate
 .PHONY: package-admission-runner install-admission-runner admission-runner-start admission-runner-stop admission-runner-status
@@ -401,6 +401,30 @@ web-embed-check: ## Prove the embedded console: index.html must be embedded and 
 	@test -f internal/webui/assets/index.html || \
 		{ echo "web-embed-check: internal/webui/assets/index.html is absent; run make web-build web-embed" >&2; exit 1; }
 	$(GOCMD) run github.com/onsi/ginkgo/v2/ginkgo --race --label-filter=embedded ./internal/webui ./internal/server
+
+# web-digest prints the asset-manifest digest of web/dist: one sha256 over the byte-sorted
+# `<sha256>  <relative path>` lines of every file (.keep excluded), so two clean builds that match
+# print the same value. web-embed-verify recomputes it over internal/webui/assets and fails unless it
+# equals DIGEST, index.html exists and every /ui/assets/ file index.html names is embedded.
+# WEB_MANIFEST_DIGEST takes the directory as $(1); sha256sum is on every release runner.
+define WEB_MANIFEST_DIGEST
+cd $(1) && find . -type f ! -name .keep -exec sha256sum {} + | sed 's# \./# #' | LC_ALL=C sort | sha256sum | cut -d' ' -f1
+endef
+
+web-digest: ## Print the asset-manifest sha256 of every file under web/dist
+	@test -d web/dist || { echo "web-digest: web/dist is missing; run make web-build" >&2; exit 1; }
+	@$(call WEB_MANIFEST_DIGEST,web/dist)
+
+web-embed-verify: ## Fail unless the embedded console is complete and its manifest digest equals DIGEST
+	@test -n "$(DIGEST)" || { echo "web-embed-verify: DIGEST is empty; pass DIGEST=<make web-digest output>" >&2; exit 1; }
+	@html=internal/webui/assets/index.html; \
+	test -f "$$html" || { echo "web-embed-verify: $$html is absent" >&2; exit 1; }; \
+	for ref in $$(grep -oE '/ui/assets/[^"'"'"' )>]+' "$$html" | sort -u); do \
+		test -f "internal/webui/assets/assets/$${ref#/ui/assets/}" || { echo "web-embed-verify: $$ref is referenced by index.html but not embedded" >&2; exit 1; }; \
+	done; \
+	got=$$($(call WEB_MANIFEST_DIGEST,internal/webui/assets)) || exit 1; \
+	test "$$got" = "$(DIGEST)" || { echo "web-embed-verify: embedded digest $$got differs from built digest $(DIGEST)" >&2; exit 1; }; \
+	echo "web-embed-verify: embedded console matches digest $$got"
 
 #
 # Dependencies
