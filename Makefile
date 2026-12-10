@@ -43,9 +43,6 @@ release: ## Cut a release from the integration tip ([BOUNDARY=<sha>] [DRY_RUN=1]
 release-restore: ## Restore main protection from a release record (RECORD=<dir>)
 	FACTORY_HOME="$(FACTORY_RELEASE_HOME)" python3 -B "$(FACTORY_RELEASE)" --worktree "$(CURDIR)" --restore "$(RECORD)"
 
-check-release: ## Run the release automation test suites
-	python3 -B -m unittest discover -s scripts/tests -p 'test_release_*.py' -v
-
 merge-pr: ## Squash-merge an admitted PR carrying exactly one Project-Metadata trailer (PR=N [BASE=next] [DRY_RUN=1])
 	bash scripts/merge_pr.sh --pr "$(PR)" $(if $(BASE),--base "$(BASE)") $(if $(DRY_RUN),--dry-run)
 
