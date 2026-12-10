@@ -186,9 +186,9 @@ has not completed; green admission unit tests or Build cannot supply it.
 ## Release to main
 
 A release is cut by the release tool, never by hand: `make release` ([BOUNDARY=<sha>] [DRY_RUN=1]), with
-`make release-restore RECORD=<dir>` as the recovery fallback and `make check-release` for its test suites. The
+`make release-restore RECORD=<dir>` as the recovery fallback and the factory's own test suites for it. The
 tool backs up and lifts `main`'s branch protection, merges `next` into `main` with `git merge --no-ff`, pushes
 with `--no-verify` (the one authorised hook exemption, since the pre-push hook rejects `main`), waits for the
 Release workflow, and always restores the protection, comparing the read-back and failing (exit 6) on any
 mismatch. semantic-release alone owns the version, tag, GitHub release, `CHANGELOG.md`, `VERSION` and the
-`chore(release)` commit. The `scripts/release_*.py` modules and their tests are in the protected set.
+`chore(release)` commit. The release code lives in the software factory, not in this repository.
