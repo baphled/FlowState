@@ -17,10 +17,12 @@ import { launch, type Stack } from '../fixture/launcher';
 // Real-browser qualification (PLAN-WEB-001 W6a.1): one real binary, one never-run session whose
 // event stream stays open. Two count gates are HARD (no stream left open after leaving the session
 // page; no DOM node or listener growth over route cycles) and the cold-load timings are only
-// REPORTED (D7: informational until a baseline of at least ten CI runs exists). No model call is
+// REPORTED, except CLS p95 which is a hard gate at 0.05 (W6a.4; D7 baseline). No model call is
 // made, so the fake provider's counters must stay at zero.
 
 const COLD_SAMPLES = 30;
+const CLS_THRESHOLD = 0.05;
+const DCL_WARN_MS = 2275;
 const WARM_CYCLES = 2;
 const MEASURED_CYCLES = 50;
 const POLL = { timeout: 10_000 };
@@ -198,6 +200,17 @@ test('cold-load timings are recorded in the report', async ({ browser }) => {
     process.env.GITHUB_SHA ??
     execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
   const column = (k: keyof Sample): number[] => samples.map((s) => s[k]);
+  const clsP95 = summary(column('cls')).p95;
+  const dclP95 = summary(column('domContentLoaded')).p95;
+  const gates = {
+    cls: {
+      threshold: CLS_THRESHOLD,
+      p95: clsP95,
+      pass: clsP95 <= CLS_THRESHOLD,
+    },
+    dcl: { warn_above: DCL_WARN_MS, p95: dclP95, warned: dclP95 > DCL_WARN_MS },
+    lcp: { status: 'informational', until: 'p95 <= 1300 ms over ten runs' },
+  };
   const report = {
     informational: true,
     environment: {
@@ -223,6 +236,7 @@ test('cold-load timings are recorded in the report', async ({ browser }) => {
     lcp: summary(column('lcp')),
     cls: summary(column('cls')),
     domContentLoaded: summary(column('domContentLoaded')),
+    gates,
     detached,
   };
   await mkdir(REPORT_DIR, { recursive: true });
@@ -231,6 +245,20 @@ test('cold-load timings are recorded in the report', async ({ browser }) => {
     `${JSON.stringify(report, null, 2)}\n`,
   );
 
+  // CLS is the only hard timing gate (D7); LCP and DOMContentLoaded never fail the run.
+  if (clsP95 > 0) {
+    test.info().annotations.push({
+      type: 'warning',
+      description: `CLS p95 ${clsP95} is above 0 (hard limit ${CLS_THRESHOLD})`,
+    });
+  }
+  if (dclP95 > DCL_WARN_MS) {
+    test.info().annotations.push({
+      type: 'warning',
+      description: `DOMContentLoaded p95 ${dclP95} ms is above ${DCL_WARN_MS} ms`,
+    });
+  }
+  expect(clsP95).toBeLessThanOrEqual(CLS_THRESHOLD);
   expect(report.samples.lcp).toHaveLength(COLD_SAMPLES);
   expect(report.samples.cls).toHaveLength(COLD_SAMPLES);
   expect(stack.provider.requests()).toBe(0);
