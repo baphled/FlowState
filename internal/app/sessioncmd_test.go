@@ -553,6 +553,39 @@ var _ = Describe("Session events page", func() {
 	})
 })
 
+var _ = Describe("Session events tail", func() {
+	It("returns the last events in seq order through the store", func() {
+		st, id := eventsPageStore()
+		events, err := SessionEventsTail(context.Background(), st, id, "", 3)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(seqs(events)).To(Equal([]int64{8, 9, 10}))
+	})
+
+	It("answers ErrUnknownSession for an unknown session", func() {
+		st, _ := eventsPageStore()
+		_, err := SessionEventsTail(context.Background(), st, "01a1f000-0000-4000-8000-00000000dead", "", 5)
+		Expect(err).To(MatchError(store.ErrUnknownSession))
+	})
+
+	It("maps an unknown session onto session_not_found, never an empty tail", func() {
+		st, _ := eventsPageStore()
+		_, err := SessionEventsTail(context.Background(), st, "01a1f000-0000-4000-8000-00000000dead", "", 5)
+		Expect(ErrorCode(err)).To(Equal(CodeSessionMissing))
+	})
+
+	It("answers an unknown session before a non-positive n is judged", func() {
+		st, _ := eventsPageStore()
+		_, err := SessionEventsTail(context.Background(), st, "01a1f000-0000-4000-8000-00000000dead", "", 0)
+		Expect(err).To(MatchError(store.ErrUnknownSession))
+	})
+
+	It("classes a non-positive n as internal, adding no sentinel", func() {
+		st, id := eventsPageStore()
+		_, err := SessionEventsTail(context.Background(), st, id, "", 0)
+		Expect(ErrorCode(err)).To(Equal(CodeInternal))
+	})
+})
+
 var _ = Describe("CreateChildSession under a done context", func() {
 	var (
 		st  *store.Store

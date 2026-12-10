@@ -182,6 +182,8 @@ func servePorts(st *app.Store, fl *flags) server.Ports {
 			return serveEventsAfter(ctx, st, id, afterSeq)
 		}, EventsPage: func(ctx context.Context, id string, afterSeq int64, limit int) ([]server.Event, error) {
 			return serveEventsPage(ctx, st, id, afterSeq, limit)
+		}, EventsTail: func(ctx context.Context, id, eventType string, n int) ([]server.Event, error) {
+			return serveEventsTail(ctx, st, id, eventType, n)
 		}, SessionStatus: func(ctx context.Context, id string) (string, error) {
 			return serveSessionStatus(ctx, st, id)
 		}, RunSession: func(ctx context.Context, id string, opts server.RunOptions) ([]server.Event, error) {

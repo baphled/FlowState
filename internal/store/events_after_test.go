@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"fmt"
+	"slices"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -140,6 +141,95 @@ var _ = Describe("EventsPage", func() {
 			panic(err)
 		}
 		_, err := s.EventsPage(context.Background(), id, -1, 5)
+		Expect(err).To(MatchError(ErrClosed))
+	})
+})
+
+// tailStore seeds one session with n events whose types are "assistant.delta"
+// except at the seqs in calls, which are "tool.call".
+func tailStore(n int, calls ...int) (*Store, string) {
+	s := newTestStore()
+	id := mustSession(s)
+	w, err := s.NewEventWriter(context.Background(), id)
+	Expect(err).NotTo(HaveOccurred())
+	DeferCleanup(func() { _ = w.Close() })
+	for i := 0; i < n; i++ {
+		kind := "assistant.delta"
+		if slices.Contains(calls, i) {
+			kind = "tool.call"
+		}
+		_, err := w.Append(context.Background(), "engine", kind, map[string]any{"i": i})
+		Expect(err).NotTo(HaveOccurred())
+	}
+	return s, id
+}
+
+var _ = Describe("EventsTail", func() {
+	It("returns the last five of 25 events in ascending seq order", func() {
+		s, id := tailStore(25)
+		events, err := s.EventsTail(context.Background(), id, "", 5)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(pageSeqs(events)).To(Equal(rangeSeqs(20, 25)))
+	})
+
+	It("returns all 25 events when n exceeds them", func() {
+		s, id := tailStore(25)
+		events, err := s.EventsTail(context.Background(), id, "", 100)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(pageSeqs(events)).To(Equal(rangeSeqs(0, 25)))
+	})
+
+	It("returns the latest tool call alone for a typed tail of one", func() {
+		s, id := tailStore(25, 3, 9)
+		events, err := s.EventsTail(context.Background(), id, "tool.call", 1)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(pageSeqs(events)).To(Equal([]int64{9}))
+	})
+
+	It("returns every tool call in seq order for a typed tail of five", func() {
+		s, id := tailStore(25, 3, 9)
+		events, err := s.EventsTail(context.Background(), id, "tool.call", 5)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(pageSeqs(events)).To(Equal([]int64{3, 9}))
+	})
+
+	It("carries the same fields EventsAfter does for the same rows", func() {
+		s, id := tailStore(25)
+		tail, err := s.EventsTail(context.Background(), id, "", 100)
+		Expect(err).NotTo(HaveOccurred())
+		all, err := s.EventsAfter(context.Background(), id, -1)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(tail).To(Equal(all))
+	})
+
+	DescribeTable("refuses a non-positive n without reading",
+		func(n int) {
+			s, id := tailStore(3)
+			_, err := s.EventsTail(context.Background(), id, "", n)
+			Expect(err).To(HaveOccurred())
+		},
+		Entry("zero", 0),
+		Entry("negative", -1),
+	)
+
+	It("answers a session with no events with a non-nil empty slice", func() {
+		s, id := tailStore(0)
+		events, err := s.EventsTail(context.Background(), id, "", 5)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(events).To(Equal([]RecordedEvent{}))
+	})
+
+	It("answers an unknown session with a non-nil empty slice", func() {
+		s, _ := tailStore(3)
+		events, err := s.EventsTail(context.Background(), "no-such-session", "", 5)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(events).To(Equal([]RecordedEvent{}))
+	})
+
+	It("answers ErrClosed on a closed store", func() {
+		s, id := tailStore(3)
+		_ = s.Close()
+		_, err := s.EventsTail(context.Background(), id, "", 5)
 		Expect(err).To(MatchError(ErrClosed))
 	})
 })

@@ -306,6 +306,145 @@ var _ = Describe("Events snapshot limit", func() {
 	})
 })
 
+// tailCall records one EventsTail call.
+type tailCall struct {
+	kind string
+	n    int
+}
+
+// tailServer wires a fake EventsTail over the 11-event log that serves the
+// last n events (of kind when set; every fake event is turn.start) and records
+// each call, plus counts of the two other event ports.
+func tailServer() (*Server, *[]tailCall, *eventCalls) {
+	f := &fakePorts{streamEvents: pagedEvents()}
+	p, calls, others := f.ports(), &[]tailCall{}, &eventCalls{}
+	after := p.EventsAfter
+	p.EventsAfter = func(ctx context.Context, id string, seq int64) ([]Event, error) {
+		others.after++
+		return after(ctx, id, seq)
+	}
+	p.EventsPage = func(context.Context, string, int64, int) ([]Event, error) {
+		others.page++
+		return nil, nil
+	}
+	p.EventsTail = func(_ context.Context, _, kind string, n int) ([]Event, error) {
+		*calls = append(*calls, tailCall{kind, n})
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		if f.streamErr != nil {
+			return nil, f.streamErr
+		}
+		return slices.Clone(f.streamEvents[max(len(f.streamEvents)-n, 0):]), nil
+	}
+	return New(p), calls, others
+}
+
+var _ = Describe("Events tail", func() {
+	It("answers the last events in order", func() {
+		s, _, _ := tailServer()
+		rec := doRequest(s, http.MethodGet, "/sessions/"+streamID+"/events?tail=3", "")
+		Expect(seqsOf(rec.Body.String())).To(Equal(allSeqs[8:]))
+	})
+
+	It("calls EventsTail with the count and an empty type", func() {
+		s, calls, _ := tailServer()
+		doRequest(s, http.MethodGet, "/sessions/"+streamID+"/events?tail=3", "")
+		Expect(*calls).To(Equal([]tailCall{{"", 3}}))
+	})
+
+	It("passes the type filter", func() {
+		s, calls, _ := tailServer()
+		doRequest(s, http.MethodGet, "/sessions/"+streamID+"/events?tail=1&type=tool.call", "")
+		Expect(*calls).To(Equal([]tailCall{{"tool.call", 1}}))
+	})
+
+	It("accepts the cap", func() {
+		s, calls, _ := tailServer()
+		doRequest(s, http.MethodGet, "/sessions/"+streamID+"/events?tail=1000", "")
+		Expect(*calls).To(Equal([]tailCall{{"", 1000}}))
+	})
+
+	It("validates the answer against the session-events schema", func() {
+		s, _, _ := tailServer()
+		Expect(schemaError("session-events", doRequest(s, http.MethodGet, "/sessions/"+streamID+"/events?tail=3", "").Body.String())).To(Succeed())
+	})
+
+	It("reads through the tail port alone", func() {
+		s, _, others := tailServer()
+		doRequest(s, http.MethodGet, "/sessions/"+streamID+"/events?tail=3", "")
+		Expect(*others).To(Equal(eventCalls{}))
+	})
+
+	DescribeTable("refuses an invalid query with 400 usage",
+		func(query string) {
+			s, _, _ := tailServer()
+			rec := doRequest(s, http.MethodGet, "/sessions/"+streamID+"/events"+query, "")
+			Expect(rec.Code).To(Equal(http.StatusBadRequest))
+		},
+		Entry("tail=0", "?tail=0"),
+		Entry("tail=-1", "?tail=-1"),
+		Entry("tail=x", "?tail=x"),
+		Entry("tail empty", "?tail="),
+		Entry("tail=1001", "?tail=1001"),
+		Entry("tail given twice", "?tail=1&tail=2"),
+		Entry("tail with after", "?tail=3&after=1"),
+		Entry("tail with limit", "?tail=3&limit=2"),
+		Entry("type without tail", "?type=tool.call"),
+		Entry("a type with a space", "?tail=1&type=Bad%20Type"),
+		Entry("an empty type", "?tail=1&type="),
+		Entry("a 65 character type", "?tail=1&type="+strings.Repeat("a", 65)),
+		Entry("type given twice", "?tail=1&type=a&type=b"),
+	)
+
+	DescribeTable("makes no port call for an invalid query",
+		func(query string) {
+			s, calls, others := tailServer()
+			doRequest(s, http.MethodGet, "/sessions/"+streamID+"/events"+query, "")
+			Expect([]int{len(*calls), others.after, others.page}).To(Equal([]int{0, 0, 0}))
+		},
+		Entry("tail=0", "?tail=0"),
+		Entry("tail=-1", "?tail=-1"),
+		Entry("tail=x", "?tail=x"),
+		Entry("tail=1001", "?tail=1001"),
+		Entry("tail with after", "?tail=3&after=1"),
+		Entry("tail with limit", "?tail=3&limit=2"),
+		Entry("type without tail", "?type=tool.call"),
+		Entry("a type with a space", "?tail=1&type=Bad%20Type"),
+	)
+
+	It("accepts a 64 character type", func() {
+		s, calls, _ := tailServer()
+		doRequest(s, http.MethodGet, "/sessions/"+streamID+"/events?tail=1&type="+strings.Repeat("a", 64), "")
+		Expect(*calls).To(HaveLen(1))
+	})
+
+	It("answers 400 usage when EventsTail is not wired, without panicking", func() {
+		s, f := streamServer()
+		f.streamEvents = pagedEvents()
+		rec := doRequest(s, http.MethodGet, "/sessions/"+streamID+"/events?tail=3", "")
+		Expect(rec.Code).To(Equal(http.StatusBadRequest))
+	})
+
+	It("maps an EventsTail error onto the plain route's answer", func() {
+		s, _, _ := tailServer()
+		s.ports.EventsTail = func(context.Context, string, string, int) ([]Event, error) { return nil, errFakeMissing }
+		rec := doRequest(s, http.MethodGet, "/sessions/"+streamID+"/events?tail=3", "")
+		Expect(rec.Code).To(Equal(http.StatusNotFound))
+	})
+
+	It("leaves a request without tail on the unbounded port", func() {
+		s, _, others := tailServer()
+		doRequest(s, http.MethodGet, "/sessions/"+streamID+"/events?after=-1", "")
+		Expect(*others).To(Equal(eventCalls{after: 1}))
+	})
+
+	It("leaves a request with limit on the page port", func() {
+		s, _, others := tailServer()
+		doRequest(s, http.MethodGet, "/sessions/"+streamID+"/events?limit=5", "")
+		Expect(*others).To(Equal(eventCalls{page: 1}))
+	})
+})
+
 var _ = Describe("Events SSE stream", func() {
 	It("emits the seeded events in order as id-framed SSE frames", func() {
 		s, f := streamServer()
