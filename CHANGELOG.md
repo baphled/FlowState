@@ -2,6 +2,16 @@
 
 All notable changes to the FlowState project will be documented in this file.
 
+## [1.33.0](https://github.com/baphled/FlowState/compare/v1.32.0...v1.33.0) (2026-12-10)
+
+### Features
+
+* **build:** make cumulative layout shift a hard perf gate ([#658](https://github.com/baphled/FlowState/issues/658)) ([74cb56a](https://github.com/baphled/FlowState/commit/74cb56a718a67336d787fb884f25cef88b71cf2d))
+
+### Bug Fixes
+
+* **build:** release the jobs store's aborted controllers and gate detached nodes ([#657](https://github.com/baphled/FlowState/issues/657)) ([383952e](https://github.com/baphled/FlowState/commit/383952eb01483248bc759ba5c5d49b2cf3faf202))
+
 ## [1.32.0](https://github.com/baphled/FlowState/compare/v1.31.0...v1.32.0) (2026-12-10)
 
 ### Features
