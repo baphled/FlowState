@@ -99,3 +99,57 @@ export function streamTracker(page: Page): StreamTracker {
     open: () => [...seen.values()].filter((s) => s.state === 'started'),
   };
 }
+
+/** Collects garbage twice, then reads the renderer's used JS heap in bytes. */
+export async function heapUsed(page: Page): Promise<number> {
+  const session = await page.context().newCDPSession(page);
+  try {
+    await session.send('HeapProfiler.enable');
+    await session.send('HeapProfiler.collectGarbage');
+    await session.send('HeapProfiler.collectGarbage');
+    const usage = await session.send('Runtime.getHeapUsage');
+    return usage.usedSize;
+  } finally {
+    await session.detach();
+  }
+}
+
+/** What `frameSampler` returns. */
+export interface FrameSampler {
+  /** Starts the in-page requestAnimationFrame loop; a second start restarts the recording. */
+  start(): Promise<void>;
+  /** Stops the loop and returns the frame-to-frame deltas in milliseconds, in order. */
+  stop(): Promise<number[]>;
+}
+
+/** Records the page's frame deltas with an in-page requestAnimationFrame loop. */
+export function frameSampler(page: Page): FrameSampler {
+  return {
+    start: () =>
+      page.evaluate(() => {
+        const w = window as unknown as {
+          __frames?: { deltas: number[]; running: boolean };
+        };
+        if (w.__frames) w.__frames.running = false;
+        const state = { deltas: [] as number[], running: true };
+        w.__frames = state;
+        let last = performance.now();
+        const tick = (now: number): void => {
+          if (!state.running) return;
+          state.deltas.push(now - last);
+          last = now;
+          requestAnimationFrame(tick);
+        };
+        requestAnimationFrame(tick);
+      }),
+    stop: () =>
+      page.evaluate(() => {
+        const w = window as unknown as {
+          __frames?: { deltas: number[]; running: boolean };
+        };
+        if (!w.__frames) return [];
+        w.__frames.running = false;
+        return w.__frames.deltas;
+      }),
+  };
+}
