@@ -6,7 +6,7 @@ Split vertically along contracts; every intermediate PR must remain tested and u
 
 ## Hard review budget
 
-- Added plus deleted text lines are capped by `FLOWSTATE_PR_MAX_LINES` in the
+- Added text lines are capped (deleted lines are free) by `FLOWSTATE_PR_MAX_LINES` in the
   protected target branch's [`.env.ci`](../.env.ci) (currently 600), with
   per-kind overrides selected from the commit type: `FEAT` carries 1200 so a
   complete feature surface (schema, tests and wiring in one reviewed unit)
@@ -20,8 +20,8 @@ Split vertically along contracts; every intermediate PR must remain tested and u
   documentation set is bounded by its line and byte caps rather than its path
   count. Every other kind uses the default; completeness never excuses
   unrelated files.
-- Tests, documentation, dependency files, generated files and deletions all count.
-- Moves count as deletion plus addition; changed text/binary bytes share a 128 KiB cap.
+- Tests, documentation, dependency files and generated files all count; deletions do not.
+- A move counts as its additions; added text/binary bytes share a 128 KiB cap.
 - A changed blob larger than 1 MiB fails closed. No label, title, environment flag,
   generated marker or inline waiver raises these limits.
 
