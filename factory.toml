@@ -31,6 +31,7 @@ pack = "Dev"                            # under tree: the sealed governance pack
 pack_manifest = "SHA256SUMS.txt"        # inside pack: its seal
 pack_exempt = [".paper"]                # file name suffixes the manifest does not list
 active = "Metadata/ACTIVE.json"         # under tree: names the sealed pack's digest
+read_roots = ["/FlowState/Dev", "/FlowState/Knowledge/Plans", "/FlowState/Metadata"]
 required_reads = ["/FlowState/Dev/00-AGENT-READ-FIRST.md", "/FlowState/Dev/AGENTS.md",
                   "/FlowState/Dev/governance/OWNER-DECISIONS-AND-OPEN-QUESTIONS.md", "/FlowState/Metadata/ACTIVE.json"]
 repair_hint = "repair the pack under /FlowState/Dev/governance/CHANGE-LEDGER.md (backup, ledger row, validate, reseal, update ACTIVE)"
@@ -42,6 +43,9 @@ agent_review_type = "flowstate-agent-review-v1"
 review_execution_type = "flowstate-review-execution-v1"
 plan_approval_type = "flowstate-plan-approval-v1"
 activation_type = "flowstate-activation-v1"
+signature_domain = "FLOWSTATE-REVIEW-V1"    # the review signature's domain
+packet_type = "flowstate-work-packet-v1"     # the work-packet record's type
+metadata_trailer = "Project-Metadata"        # the commit trailer that names the evidence
 delivery_type = "flowstate-packet-delivery-v1"
 admission_file = "admission.json"       # under a delivery's folder in attempts
 packet_file = "packet.json"
@@ -56,6 +60,7 @@ required = ["Lint & Format", "Test (ubuntu-latest)", "Build"]
 admission_context = "flowstate/merge-admission"  # the status the admission publisher writes
 admission_result = "Merge Admission Result"  # the check that mirrors it (never a real failure)
 workflow = ".github/workflows/ci-next.yml"  # the integration branch's push workflow
+admission_bot_logins = ["flowstate-merge-admission[bot]"]  # whose admission status counts
 red_job_prefix = "Test ("             # its jobs whose failure stops new deliveries
 real_failure = '\[FAIL\]|^--- FAIL|^FAIL\b|panic:|\.go:[0-9]+:[0-9]+: |^make: \*\*\*|DATA RACE'  # log lines that mean a real failure
 infrastructure = '(?i)runner has received a shutdown signal|lost communication|exceeded the maximum execution time|operation was canceled|TLS handshake timeout|connection reset|503 Service|Unable to resolve action'  # log lines that earn one rerun; (?i) is grep's -i
@@ -148,6 +153,10 @@ install_text = 'install the App on baphled/FlowState</a> — choose “Only sele
 # The gates, as ship.sh (pre-commit, then pre-push) and precheck.sh (precheck) run them. A gate that needs a value
 # the worktree computes names bash -c with a fixed script; $0, $1... are its arguments, as precheck.sh passes them.
 # {exit} is the exit status.
+[admission]                                   # the software factory's admission publisher
+policy = "reconcile.json"                     # the policy file it reads from the integration tip
+gate_cache = "~/.cache/flowstate/reconcile"   # the reconcile gate's cache
+
 [[gates]]
 name = "test-contract"
 argv = ["python3", "-B", "scripts/check_test_contract.py", "--base", "$FACTORY_BASE_SHA", "--worktree"]
