@@ -2,6 +2,12 @@
 
 All notable changes to the FlowState project will be documented in this file.
 
+## [1.39.0](https://github.com/baphled/FlowState/compare/v1.38.0...v1.39.0) (2026-12-10)
+
+### Features
+
+* **server:** show each child agent's current command ([#671](https://github.com/baphled/FlowState/issues/671)) ([b8d20a8](https://github.com/baphled/FlowState/commit/b8d20a813c55fc196f40eb12819a7661139829d7))
+
 ## [1.38.0](https://github.com/baphled/FlowState/compare/v1.37.0...v1.38.0) (2026-12-10)
 
 ### Features
