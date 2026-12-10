@@ -2,6 +2,17 @@
 
 All notable changes to the FlowState project will be documented in this file.
 
+## [1.32.0](https://github.com/baphled/FlowState/compare/v1.31.0...v1.32.0) (2026-12-10)
+
+### Features
+
+* **build:** qualify 100,000 live events in a real browser ([#655](https://github.com/baphled/FlowState/issues/655)) ([c7dfa80](https://github.com/baphled/FlowState/commit/c7dfa805a39d1a4b8b11953987e902f120ced289))
+
+### Bug Fixes
+
+* **build:** batch event ring appends so a busy session keeps up ([#653](https://github.com/baphled/FlowState/issues/653)) ([a690a14](https://github.com/baphled/FlowState/commit/a690a148831430ad7d44b1507967f449db4b88f9))
+* **build:** bound the timeline scroll port so it virtualises ([#654](https://github.com/baphled/FlowState/issues/654)) ([39f484d](https://github.com/baphled/FlowState/commit/39f484dfdce2b4a498e9672b8226ff413824f4ef))
+
 ## [1.31.0](https://github.com/baphled/FlowState/compare/v1.30.0...v1.31.0) (2026-12-10)
 
 ### Features
