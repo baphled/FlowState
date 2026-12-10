@@ -1,4 +1,9 @@
-import { createServer, type IncomingMessage, type Server } from 'node:http';
+import {
+  createServer,
+  type IncomingMessage,
+  type Server,
+  type ServerResponse,
+} from 'node:http';
 import type { AddressInfo } from 'node:net';
 
 // TEST-ONLY. A local stand-in for the z.ai OpenAI-compatible coding endpoint. The built binary
@@ -26,7 +31,16 @@ export const FAILURE = {
 export const REPLY_DELTAS = ['Hello', ' from', ' the fixture'] as const;
 export const REPLY_TEXT = REPLY_DELTAS.join('');
 
-export type Mode = 'success' | 'failure';
+export type Mode = 'success' | 'failure' | 'flood';
+
+/** The flood mode's shape: `count` single-character chunks paced at `perSecond`. */
+export interface FloodOptions {
+  readonly count?: number;
+  readonly perSecond?: number;
+}
+
+/** The interval between flood batches, in milliseconds. */
+const FLOOD_TICK_MS = 10;
 
 export interface FakeProvider {
   /** The value for ZAI_BASE_URL: loopback only. */
@@ -52,8 +66,65 @@ const drain = (req: IncomingMessage): Promise<void> =>
     req.on('error', resolve);
   });
 
+/** Settles on the first of `drain` or `close`, removing the other listener, so a reader that leaves mid-wait cannot hang it. */
+function waitDrainOrClose(res: ServerResponse): Promise<void> {
+  return new Promise((resolve) => {
+    const done = (): void => {
+      res.off('drain', done);
+      res.off('close', done);
+      resolve();
+    };
+    res.once('drain', done);
+    res.once('close', done);
+  });
+}
+
+/**
+ * Writes `count` single-character content chunks in batches every FLOOD_TICK_MS, holding the
+ * running total to the paced rate (so a late tick catches up), awaiting `drain` whenever the
+ * socket reports back-pressure, then the stop chunk with usage and [DONE]. A closed client ends it.
+ */
+async function streamFlood(
+  res: ServerResponse,
+  count: number,
+  perSecond: number,
+): Promise<void> {
+  const started = Date.now();
+  let sent = 0;
+  // A client that left before this point (destroyed) or leaves at any later point (close) ends the
+  // flood; the back-pressure wait below also settles on close, so it can never outlive the reader.
+  let closed = res.destroyed || res.writableEnded;
+  res.once('close', () => {
+    closed = true;
+  });
+  while (sent < count && !closed) {
+    await new Promise((r) => setTimeout(r, FLOOD_TICK_MS));
+    const due = Math.min(
+      count,
+      Math.floor(((Date.now() - started) * perSecond) / 1000),
+    );
+    let batch = '';
+    for (; sent < due; sent += 1) batch += chunk({ content: 'x' }, null);
+    if (batch !== '' && !res.write(batch) && !closed)
+      await waitDrainOrClose(res);
+  }
+  if (closed) return;
+  res.write(
+    chunk({}, 'stop', {
+      prompt_tokens: 7,
+      completion_tokens: count,
+      total_tokens: 7 + count,
+    }),
+  );
+  res.end('data: [DONE]\n\n');
+}
+
 /** Starts the fake bound to 127.0.0.1 only, on an OS-chosen port. */
-export async function startFakeProvider(mode: Mode): Promise<FakeProvider> {
+export async function startFakeProvider(
+  mode: Mode,
+  flood: FloodOptions = {},
+): Promise<FakeProvider> {
+  const { count = 100_000, perSecond = 2_000 } = flood;
   let total = 0;
   let forbidden = 0;
   const server: Server = createServer((req, res) => {
@@ -80,6 +151,10 @@ export async function startFakeProvider(mode: Mode): Promise<FakeProvider> {
         return;
       }
       res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      if (mode === 'flood') {
+        void streamFlood(res, count, perSecond);
+        return;
+      }
       for (const text of REPLY_DELTAS)
         res.write(chunk({ content: text }, null));
       res.write(
