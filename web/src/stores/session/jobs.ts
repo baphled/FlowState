@@ -110,7 +110,7 @@ const stale = (settled: Settled): boolean =>
   typeof settled === 'object' &&
   (settled.kind === 'notFound' || settled.kind === 'conflict');
 
-/** One action's state and request: `begin` starts a call (aborting the one in flight, whose answer is dropped) and returns its generation; `clear` returns to `idle`, dropping the call in flight. */
+/** One action's state and request: the held controller is dropped right after each abort and when its call settles, because an aborted controller's reason captures the unmount stack and would keep the unmounted page reachable. `begin` starts a call (aborting the one in flight, whose answer is dropped) and returns its generation; `clear` returns to `idle`, dropping the call in flight. */
 function lane() {
   const status = ref<JobActionStatus>('idle');
   const error = shallowRef<JobsError | undefined>(undefined);
@@ -122,6 +122,7 @@ function lane() {
     begin(): number {
       const gen = ++generation;
       controller?.abort();
+      controller = undefined;
       error.value = undefined;
       status.value = 'loading';
       return gen;
@@ -129,6 +130,7 @@ function lane() {
     clear(): void {
       ++generation;
       controller?.abort();
+      controller = undefined;
       error.value = undefined;
       status.value = 'idle';
     },
@@ -160,6 +162,8 @@ function lane() {
         if (gen !== generation || isAbort(cause)) return 'discarded';
         status.value = 'error';
         return (error.value = typed(cause));
+      } finally {
+        if (controller === ctl) controller = undefined;
       }
     },
   };
