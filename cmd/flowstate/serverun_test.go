@@ -234,6 +234,64 @@ var _ = Describe("Serve events page wiring", func() {
 	})
 })
 
+// bootTailSession boots serve with one session of 12 events (seq 0..11) and
+// returns the base URL, the session id and the stop function.
+func bootTailSession() (string, string, func() int) {
+	var id string
+	db := filepath.Join(GinkgoT().TempDir(), "tail.db")
+	base, stop := serveBootAt(db, func(st *app.Store) {
+		sess, err := app.CreateSession(context.Background(), st, "z.ai", "glm-5.3", app.DefaultHarness, "3f7a", "tail")
+		must(err)
+		id = sess.ID
+		w, werr := st.NewEventWriter(context.Background(), id)
+		must(werr)
+		for i := 0; i < 11; i++ {
+			_, err = w.Append(context.Background(), "engine", "assistant.delta", map[string]any{"i": i})
+			must(err)
+		}
+		must(w.Close())
+	})
+	return base, id, stop
+}
+
+// answerOf reads a response as its status line and body.
+func answerOf(res *http.Response) [2]string {
+	data, err := io.ReadAll(res.Body)
+	must(err)
+	return [2]string{res.Status, string(data)}
+}
+
+var _ = Describe("Serve events tail wiring", func() {
+	It("answers the last four of 12 events from the served binary", func() {
+		base, id, stop := bootTailSession()
+		defer func() { mustExit(stop()) }()
+		var events []server.Event
+		serveJSON(serveReq(http.MethodGet, base+"/sessions/"+id+"/events?tail=4", ""), &events)
+		Expect(eventSeqs(events)).To(Equal([]int64{8, 9, 10, 11}))
+	})
+
+	It("answers an unknown id on the tail route as the paged read does", func() {
+		base, _, stop := bootTailSession()
+		defer func() { mustExit(stop()) }()
+		unknown := base + "/sessions/01a1f000-0000-4000-8000-00000000dead/events"
+		tail, page := serveReq(http.MethodGet, unknown+"?tail=4", ""), serveReq(http.MethodGet, unknown+"?limit=4", "")
+		Expect(answerOf(tail)).To(Equal(answerOf(page)))
+	})
+
+	It("wires the typed tail through the port", func() {
+		ports, id := pagePorts()
+		events, err := ports.EventsTail(context.Background(), id, "turn.start", 5)
+		must(err)
+		Expect(eventSeqs(events)).To(Equal([]int64{0}))
+	})
+
+	It("keeps an unknown id on session_not_found through the tail port", func() {
+		ports, _ := pagePorts()
+		_, err := ports.EventsTail(context.Background(), "01a1f000-0000-4000-8000-00000000dead", "", 5)
+		Expect(ports.ErrCode(err)).To(Equal("session_not_found"))
+	})
+})
+
 var _ = Describe("Serve run wiring", func() {
 	It("runs one turn synchronously and answers the projected events", func() {
 		base, id, stop := bootSeededSession()

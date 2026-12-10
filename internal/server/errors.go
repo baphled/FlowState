@@ -157,6 +157,9 @@ func cancelAware(p Ports) Ports {
 	if p.EventsPage != nil { // nil stays nil: the snapshot route's EventsAfter fallback, not a gap to wrap
 		p.EventsPage = guardFour(p.EventsPage)
 	}
+	if p.EventsTail != nil { // nil stays nil: the route answers 400 usage for an unwired tail
+		p.EventsTail = guardFour(p.EventsTail)
+	}
 	// The job ports are not wrapped either: they run on a detached context (writeContext), and a nil
 	// one stays nil for the job routes' unwired-port 500 instead of becoming a closure that panics.
 	return p

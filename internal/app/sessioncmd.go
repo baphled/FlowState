@@ -157,6 +157,17 @@ func SessionEventsPage(ctx context.Context, st *Store, id string, afterSeq int64
 	return st.EventsPage(ctx, id, afterSeq, limit)
 }
 
+// SessionEventsTail returns a session's last n committed events in seq
+// order (only those of eventType when it is non-empty), bounded in SQL by
+// the store. Like SessionEventsPage it first checks the session exists, so
+// an unknown id surfaces session_not_found, never an empty tail, whatever n.
+func SessionEventsTail(ctx context.Context, st *Store, id, eventType string, n int) ([]store.RecordedEvent, error) {
+	if _, err := st.GetSession(ctx, id); err != nil {
+		return nil, err
+	}
+	return st.EventsTail(ctx, id, eventType, n)
+}
+
 // ListSessions composes the session listing for the CLI surface.
 func ListSessions(ctx context.Context, st *Store, status string) ([]store.Session, error) {
 	return session.List(ctx, st, status)
