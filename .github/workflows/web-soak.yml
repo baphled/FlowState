@@ -1,0 +1,47 @@
+name: Web soak (nightly)
+
+# PLAN-WEB-001 W6a.7: a one-hour mixed-use soak of the served console in Chromium; it fails when the
+# heap grows steadily or detached DOM nodes accumulate. It never runs on pull requests or pushes.
+# GitHub runs scheduled workflows from the default branch, so this starts once a release carries it.
+on:
+  schedule:
+    - cron: "0 2 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  soak:
+    name: Web Soak
+    runs-on: ubuntu-26.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: go.mod
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Install web console dependencies
+        run: make web-install
+
+      - name: Install Playwright Chromium
+        run: cd web && npx playwright install --with-deps chromium
+
+      - name: Soak the console in real Chromium
+        run: make web-soak
+
+      - name: Upload the web soak report
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: web-soak-report
+          path: web/test-results/soak/report.json
+          retention-days: 30

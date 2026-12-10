@@ -16,7 +16,7 @@ export default defineConfig({
   projects: [
     {
       name: 'chromium',
-      testIgnore: 'perf/**',
+      testIgnore: ['perf/**', 'soak/**'],
       use: { browserName: 'chromium' },
     },
     // The real-browser qualification harness (make web-perf): serial, never part of make web-e2e.
@@ -25,9 +25,20 @@ export default defineConfig({
     {
       name: 'perf',
       testMatch: 'perf/**/*.spec.ts',
+      testIgnore: 'soak/**',
       fullyParallel: false,
       retries: 0,
       timeout: 300_000,
+      use: { browserName: 'chromium' },
+    },
+    // The nightly one-hour soak (make web-soak, W6a.7): one serial run, never part of web-e2e or
+    // web-perf. The spec sets its own timeout from SOAK_MINUTES (minutes + 20, covering seeding and the ~12 minute warm-up); this 90 minute project value is the fallback; make web-soak passes --workers=1.
+    {
+      name: 'soak',
+      testMatch: 'soak/**/*.spec.ts',
+      fullyParallel: false,
+      retries: 0,
+      timeout: 90 * 60_000,
       use: { browserName: 'chromium' },
     },
   ],

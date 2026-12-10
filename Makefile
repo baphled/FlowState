@@ -4,7 +4,7 @@
 export FLOWSTATE_PR_MAX_LINES
 
 .PHONY: all build run test test-e2e fmt lint check clean help ai-commit check-ai-attribution list-ai-commits install-tools check-pr-size check-size-live install-hooks check-python-contract test-store test-app test-cli test-tool test-rest worktree-new worktree-remove
-.PHONY: web-install web-contract web-build web-typecheck web-lint web-lint-selftest web-test web-coverage web-test-contract web-test-contract-selftest web-size web-embed web-embed-check web-digest web-embed-verify web-e2e web-perf
+.PHONY: web-install web-contract web-build web-typecheck web-lint web-lint-selftest web-test web-coverage web-test-contract web-test-contract-selftest web-size web-embed web-embed-check web-digest web-embed-verify web-e2e web-perf web-soak
 .PHONY: check-admission-commits check-admission merge-pr preflight preflight-guard
 .PHONY: reconcile check-reconciliation session-gate
 .PHONY: package-admission-runner install-admission-runner admission-runner-start admission-runner-stop admission-runner-status
@@ -550,3 +550,15 @@ web-perf: ## Run the real-browser qualification harness (perf project) against t
 	$(MAKE) web-embed
 	$(MAKE) build
 	cd web && FLOWSTATE_E2E_BIN="$(CURDIR)/$(BUILD_DIR)/$(BINARY_NAME)" ./node_modules/.bin/playwright test --project=perf --workers=1
+
+# web-soak is the nightly soak (PLAN-WEB-001 W6a.7): the soak Playwright project against the same
+# embedded binary, serial. SOAK_MINUTES (default 60, at least 2) sets its length; it writes
+# web/test-results/soak/report.json. It never runs under web-e2e or web-perf.
+web-soak: ## Run the nightly soak (soak project, SOAK_MINUTES, default 60) against the built binary; writes web/test-results/soak/report.json
+	@bad=$$(grep -rnE '\b(test|describe)(\.[A-Za-z]+)*\.(only|skip|fixme|todo)\b' --include='*.spec.ts' web/e2e); \
+	test -z "$$bad" || { echo "web-soak: focused or skipped e2e tests are forbidden:" >&2; printf '%s\n' "$$bad" >&2; exit 1; }
+	@test -x web/node_modules/.bin/playwright || { echo "web-soak: web/node_modules/.bin/playwright is missing; run make web-install" >&2; exit 1; }
+	$(MAKE) web-build
+	$(MAKE) web-embed
+	$(MAKE) build
+	cd web && FLOWSTATE_E2E_BIN="$(CURDIR)/$(BUILD_DIR)/$(BINARY_NAME)" ./node_modules/.bin/playwright test --project=soak --workers=1
