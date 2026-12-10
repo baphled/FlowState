@@ -2,6 +2,12 @@
 
 All notable changes to the FlowState project will be documented in this file.
 
+## [1.37.0](https://github.com/baphled/FlowState/compare/v1.36.0...v1.37.0) (2026-12-10)
+
+### Features
+
+* **build:** gate the console on real-browser accessibility ([#668](https://github.com/baphled/FlowState/issues/668)) ([d2eb648](https://github.com/baphled/FlowState/commit/d2eb648e74d4f8bc43e3af09b7c7253e2e26f3eb))
+
 ## [1.36.0](https://github.com/baphled/FlowState/compare/v1.35.0...v1.36.0) (2026-12-10)
 
 ### Features
