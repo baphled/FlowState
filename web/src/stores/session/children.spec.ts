@@ -45,6 +45,14 @@ type Recorded = {
 /** A fetch stand-in logging every request and answering each from the queue. */
 function fakeServer() {
   const requests: Recorded[] = [];
+  const probes: Recorded[] = [];
+  /** Answers a command probe; by default it hangs until aborted. */
+  let probe = (_url: string, signal: AbortSignal): Promise<Response> =>
+    new Promise<Response>((_, reject) =>
+      signal.addEventListener('abort', () =>
+        reject(new DOMException('aborted', 'AbortError')),
+      ),
+    );
   const late = new Map<number, (response: Response) => void>();
   const queue: Reply[] = [];
   const fetch = vi.fn((input: URL | RequestInfo, init: RequestInit = {}) => {
@@ -53,6 +61,10 @@ function fakeServer() {
       headers[key] = value;
     });
     const signal = init.signal as AbortSignal;
+    if (String(input).includes('/events?')) {
+      probes.push({ url: String(input), headers, signal });
+      return probe(String(input), signal);
+    }
     requests.push({ url: String(input), headers, signal });
     const i = requests.length - 1;
     const reply: Reply = queue.shift() ?? { hang: true };
@@ -75,7 +87,11 @@ function fakeServer() {
   const answer = (i: number, status: number, text: string): void => {
     late.get(i)?.(new Response(text, { status }));
   };
-  return { fetch, requests, queue, answer };
+  /** Replaces the probe answerer. */
+  const onProbe = (fn: typeof probe): void => {
+    probe = fn;
+  };
+  return { fetch, requests, probes, queue, answer, onProbe };
 }
 
 describe('session children store', () => {
@@ -375,6 +391,155 @@ describe('session children store', () => {
       expect((server.requests[0] as Recorded).headers.authorization).toBe(
         undefined,
       );
+    });
+  });
+
+  /** A tool.call tail answer for a tool and arguments. */
+  const call = (tool: string, args: unknown = {}): Response =>
+    new Response(
+      JSON.stringify([{ type: 'tool.call', payload: { tool, args } }]),
+    );
+  const probedId = (i: number): string =>
+    (server.probes[i]?.url ?? '').split('/')[2] ?? '';
+  const settle = (): Promise<void> => new Promise((r) => setTimeout(r, 0));
+
+  describe('Given a parent with 60 children', () => {
+    let inFlight = 0;
+    let peak = 0;
+    let release: (() => void)[] = [];
+    beforeEach(async () => {
+      inFlight = 0;
+      peak = 0;
+      release = [];
+      server.queue.push({ body: body(ids(0, 60)) });
+      server.onProbe(
+        () =>
+          new Promise<Response>((resolve) => {
+            inFlight += 1;
+            peak = Math.max(peak, inFlight);
+            release.push(() => {
+              inFlight -= 1;
+              resolve(call('t'));
+            });
+          }),
+      );
+      await useSessionChildrenStore().load('p', { token: 'tok' });
+      for (let n = 0; n < 80; n++) {
+        await settle();
+        release.splice(0).forEach((fn) => fn());
+      }
+    });
+
+    it('probes exactly the first 50 children', () => {
+      expect(server.probes.map((_, i) => probedId(i))).toEqual(ids(0, 50));
+    });
+
+    it('asks for the latest tool call only', () => {
+      expect(
+        new Set(server.probes.map((r) => new URL(r.url, 'http://x').search)),
+      ).toEqual(new Set(['?tail=1&type=tool.call']));
+    });
+
+    it('never has more than 4 probes in flight', () => {
+      expect(peak).toBe(4);
+    });
+
+    it('sends the token through the bearer header', () => {
+      expect(server.probes[0]?.headers.authorization).toBe('Bearer tok');
+    });
+  });
+
+  describe('Given probe answers', () => {
+    const load = async (): Promise<
+      ReturnType<typeof useSessionChildrenStore>
+    > => {
+      server.queue.push({ body: body(['a', 'b', 'c']) });
+      const store = useSessionChildrenStore();
+      await store.load('p');
+      await settle();
+      await settle();
+      return store;
+    };
+
+    it('records the tool of an answered event', async () => {
+      server.onProbe(() => Promise.resolve(call('shell')));
+      expect((await load()).commands.get('a')).toBe('shell');
+    });
+
+    it('cuts a tool name to 80 characters', async () => {
+      server.onProbe(() => Promise.resolve(call(` ${'x'.repeat(100)} `)));
+      expect((await load()).commands.get('a')).toBe('x'.repeat(80));
+    });
+
+    it('records null for a child with no tool call', async () => {
+      server.onProbe(() => Promise.resolve(new Response('[]')));
+      expect((await load()).commands.get('a')).toBe(null);
+    });
+
+    it('records unknown (a present undefined) for a 500 and keeps the others', async () => {
+      server.onProbe((u) =>
+        Promise.resolve(
+          u.includes('/b/') ? new Response('x', { status: 500 }) : call('t'),
+        ),
+      );
+      const store = await load();
+      expect([
+        store.commands.has('b'),
+        store.commands.get('b'),
+        store.commands.get('c'),
+      ]).toEqual([true, undefined, 't']);
+    });
+
+    it('records unknown for a body that is not JSON', async () => {
+      server.onProbe(() => Promise.resolve(new Response('nope')));
+      expect((await load()).commands.has('a')).toBe(true);
+    });
+
+    it('leaves the panel status ready after a failed probe', async () => {
+      server.onProbe(() => Promise.reject(new TypeError('down')));
+      expect((await load()).status).toBe('ready');
+    });
+
+    it('never stores the arguments', async () => {
+      server.onProbe(() =>
+        Promise.resolve(call('shell', { key: 'SECRET-ARG' })),
+      );
+      expect(JSON.stringify([...(await load()).commands])).not.toContain(
+        'SECRET-ARG',
+      );
+    });
+  });
+
+  describe('Given a late probe answer for a previous parent', () => {
+    it('leaves the map untouched', async () => {
+      server.queue.push({ body: body(['a']) });
+      let resolveProbe: (r: Response) => void = () => undefined;
+      server.onProbe(
+        () =>
+          new Promise<Response>((resolve) => {
+            resolveProbe = resolve;
+          }),
+      );
+      const store = useSessionChildrenStore();
+      await store.load('p');
+      await settle();
+      server.queue.push({ body: body([]) });
+      await store.load('q');
+      resolveProbe(call('stale'));
+      await settle();
+      expect(store.commands.size).toBe(0);
+    });
+  });
+
+  describe('Given a reset after answers', () => {
+    it('clears the commands', async () => {
+      server.queue.push({ body: body(['a']) });
+      server.onProbe(() => Promise.resolve(call('t')));
+      const store = useSessionChildrenStore();
+      await store.load('p');
+      await settle();
+      store.reset();
+      expect(store.commands.size).toBe(0);
     });
   });
 });
