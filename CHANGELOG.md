@@ -2,6 +2,13 @@
 
 All notable changes to the FlowState project will be documented in this file.
 
+## [1.34.0](https://github.com/baphled/FlowState/compare/v1.33.0...v1.34.0) (2026-12-10)
+
+### Features
+
+* **build:** report where cold-load lcp time goes ([#659](https://github.com/baphled/FlowState/issues/659)) ([69d2612](https://github.com/baphled/FlowState/commit/69d26120a469e200e2b4e2d9722bc97730ee1d9c))
+* **server:** serve the web console gzip-compressed ([#660](https://github.com/baphled/FlowState/issues/660)) ([d512eb0](https://github.com/baphled/FlowState/commit/d512eb03aa3a9353f17142c14a2c02f606b4a547))
+
 ## [1.33.0](https://github.com/baphled/FlowState/compare/v1.32.0...v1.33.0) (2026-12-10)
 
 ### Features
