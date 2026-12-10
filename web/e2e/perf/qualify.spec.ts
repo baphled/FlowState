@@ -23,6 +23,8 @@ import { launch, type Stack } from '../fixture/launcher';
 const COLD_SAMPLES = 30;
 const CLS_THRESHOLD = 0.05;
 const DCL_WARN_MS = 2275;
+const LCP_THRESHOLD = 1500;
+const LCP_WARN_MS = 1300;
 const WARM_CYCLES = 2;
 const MEASURED_CYCLES = 50;
 const POLL = { timeout: 10_000 };
@@ -300,6 +302,7 @@ test('cold-load timings are recorded in the report', async ({ browser }) => {
     samples.map((s) => s[k]);
   const clsP95 = summary(column('cls')).p95;
   const dclP95 = summary(column('domContentLoaded')).p95;
+  const lcpP95 = summary(column('lcp')).p95;
   const ended = (b: Breakdown, ext: string): number =>
     Math.max(
       ...b.resources
@@ -332,7 +335,14 @@ test('cold-load timings are recorded in the report', async ({ browser }) => {
       pass: clsP95 <= CLS_THRESHOLD,
     },
     dcl: { warn_above: DCL_WARN_MS, p95: dclP95, warned: dclP95 > DCL_WARN_MS },
-    lcp: { status: 'informational', until: 'p95 <= 1300 ms over ten runs' },
+    lcp: {
+      threshold: LCP_THRESHOLD,
+      warn_above: LCP_WARN_MS,
+      p95: lcpP95,
+      pass: lcpP95 <= LCP_THRESHOLD,
+      baseline: 'baseline2.json',
+      decision: 'decision-baseline-addendum-1.json',
+    },
   };
   const report = {
     informational: true,
@@ -369,7 +379,7 @@ test('cold-load timings are recorded in the report', async ({ browser }) => {
     `${JSON.stringify(report, null, 2)}\n`,
   );
 
-  // CLS is the only hard timing gate (D7); LCP and DOMContentLoaded never fail the run.
+  // CLS and LCP are the hard timing gates (D7; W6a.6); DOMContentLoaded never fails the run.
   if (clsP95 > 0) {
     test.info().annotations.push({
       type: 'warning',
@@ -382,7 +392,14 @@ test('cold-load timings are recorded in the report', async ({ browser }) => {
       description: `DOMContentLoaded p95 ${dclP95} ms is above ${DCL_WARN_MS} ms`,
     });
   }
+  if (lcpP95 > LCP_WARN_MS) {
+    test.info().annotations.push({
+      type: 'warning',
+      description: `LCP p95 ${lcpP95} ms is above ${LCP_WARN_MS} ms (hard limit ${LCP_THRESHOLD})`,
+    });
+  }
   expect(clsP95).toBeLessThanOrEqual(CLS_THRESHOLD);
+  expect(lcpP95).toBeLessThanOrEqual(LCP_THRESHOLD);
   expect(report.samples.lcp).toHaveLength(COLD_SAMPLES);
   expect(report.samples.cls).toHaveLength(COLD_SAMPLES);
   expect(stack.provider.requests()).toBe(0);
