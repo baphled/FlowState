@@ -2,6 +2,19 @@
 
 All notable changes to the FlowState project will be documented in this file.
 
+## [1.40.0](https://github.com/baphled/FlowState/compare/v1.39.0...v1.40.0) (2026-12-11)
+
+### Features
+
+* **app:** run a follow-up message as a new turn of a session ([#678](https://github.com/baphled/FlowState/issues/678)) ([002b5d2](https://github.com/baphled/FlowState/commit/002b5d2f16ea1b6aa9efb11b45e4f3764ef1a596))
+* **server:** send a follow-up message from the session page ([#680](https://github.com/baphled/FlowState/issues/680)) ([b4be623](https://github.com/baphled/FlowState/commit/b4be6231a62c06b71a29d24dc0589f1120df7f08))
+
+### Bug Fixes
+
+* **app:** cancel a session's live job when no job id is given ([#681](https://github.com/baphled/FlowState/issues/681)) ([6f62845](https://github.com/baphled/FlowState/commit/6f62845a0ecb14350a34a3a3652c734e398eb42c))
+* **config:** accept evidence_type and plan in the reconcile policy ([#676](https://github.com/baphled/FlowState/issues/676)) ([dc4ed40](https://github.com/baphled/FlowState/commit/dc4ed40d49d7cc96fbd4159d1676d4d17a925a53))
+* **security:** bump go to 1.26.12 for net/http advisories ([#677](https://github.com/baphled/FlowState/issues/677)) ([4c7584b](https://github.com/baphled/FlowState/commit/4c7584bda89b04047021b6f5d4f9fae361be3a4e))
+
 ## [1.39.0](https://github.com/baphled/FlowState/compare/v1.38.0...v1.39.0) (2026-12-10)
 
 ### Features
