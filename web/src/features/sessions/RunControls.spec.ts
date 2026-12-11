@@ -1,4 +1,4 @@
-import { mount, type VueWrapper } from '@vue/test-utils';
+import { flushPromises, mount, type VueWrapper } from '@vue/test-utils';
 import {
   afterEach,
   beforeEach,
@@ -246,6 +246,7 @@ describe('RunControls', () => {
     it.each([
       ['an active job', RUNNING, { active: JOB }, true],
       ...TERMINAL.map((status) => [status, status, {}, true] as const),
+      ['a paused session', 'paused', {}, false],
       ['no job and a running session', RUNNING, {}, false],
     ] as const)(
       'the Run button disabled is %s with %s',
@@ -255,6 +256,159 @@ describe('RunControls', () => {
         expect(button(view, 'run').disabled).toBe(disabled);
       },
     );
+  });
+
+  describe('Given the follow-up rule (W9)', () => {
+    /** Mounts `status` (child when `parentId` is set) and types `text` when given. */
+    async function composing(
+      status: string,
+      parentId: string,
+      text = '',
+    ): Promise<VueWrapper> {
+      wrapper = mount(RunControls, {
+        props: { sessionId: 's1', sessionStatus: status, parentId },
+        attachTo: document.body,
+      });
+      if (text !== '') await wrapper.find('#run-message').setValue(text);
+      return wrapper;
+    }
+    const message = (view: VueWrapper): HTMLTextAreaElement =>
+      view.find('#run-message').element as HTMLTextAreaElement;
+
+    it.each([
+      ['a completed root with no message', 'completed', '', '', true],
+      ['a completed root with a message', 'completed', '', 'more', false],
+      ['a completed child with a message', 'completed', 'par', 'more', true],
+      ['a cancelled root with a message', 'cancelled', '', 'more', true],
+      ['a failed root with a message', 'failed', '', 'more', true],
+      ['an active child with no message', 'active', 'par', '', false],
+    ])('the Run button disabled is %s', async (_, status, par, text, off) => {
+      const view = await composing(status, par, text);
+      expect(button(view, 'run').disabled).toBe(off);
+    });
+    it('keeps Run enabled for an active root with a message', async () => {
+      const view = await composing('active', '', 'more');
+      expect(button(view, 'run').disabled).toBe(false);
+    });
+    it('disables the message box of an active child', async () => {
+      const view = await composing('active', 'par');
+      expect(message(view).disabled).toBe(true);
+    });
+    it('leaves the message box of an active root enabled', async () => {
+      const view = await composing('active', '');
+      expect(message(view).disabled).toBe(false);
+    });
+    it('ties the box to its hint by aria-describedby for a completed root', async () => {
+      const view = await composing('completed', '');
+      const id = message(view).getAttribute('aria-describedby') ?? '';
+      expect(view.find(`[id="${id}"]`).exists()).toBe(true);
+    });
+    it('ties the box to its hint by aria-describedby for an active child', async () => {
+      const view = await composing('active', 'par');
+      const id = message(view).getAttribute('aria-describedby') ?? '';
+      expect(view.find(`[id="${id}"]`).exists()).toBe(true);
+    });
+    it('describes the box by nothing for an active root', async () => {
+      const view = await composing('active', '');
+      expect(message(view).hasAttribute('aria-describedby')).toBe(false);
+    });
+    it('posts the message of an active root as a follow-up', async () => {
+      const view = await composing('active', '', 'more');
+      activate(button(view, 'run'));
+      expect(store.run.mock.calls).toEqual([
+        ['s1', { message: 'more' }, { token: undefined }],
+      ]);
+    });
+    it('posts a completed root follow-up in exactly one request', async () => {
+      const view = await composing('completed', '', 'more');
+      store.run.mockImplementation(() => {
+        store.runStatus = 'loading';
+        return new Promise(() => {});
+      });
+      activate(button(view, 'run'));
+      activate(button(view, 'run'));
+      expect(store.run).toHaveBeenCalledTimes(1);
+    });
+    it('sends no message from an active child', async () => {
+      const view = await composing('active', 'par');
+      activate(button(view, 'run'));
+      expect(store.run.mock.calls).toEqual([
+        ['s1', { message: '' }, { token: undefined }],
+      ]);
+    });
+    it('sends nothing from a completed root with no message', async () => {
+      const view = await composing('completed', '');
+      activate(button(view, 'run'));
+      expect(store.run).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('Given a run the store accepts (W9)', () => {
+    /** A run that settles ready, as the store after the 202 and its reload. */
+    function accepting(): void {
+      store.run.mockImplementation(() => {
+        store.runStatus = 'ready';
+        return Promise.resolve();
+      });
+    }
+    /** Types `text`, activates Run and lets the run settle. */
+    async function sent(view: VueWrapper, text: string): Promise<void> {
+      await view.find('#run-message').setValue(text);
+      activate(button(view, 'run'));
+      await flushPromises();
+    }
+    it('emits runAccepted once', async () => {
+      accepting();
+      const view = attach('s1', 'active');
+      await sent(view, 'more');
+      expect(view.emitted('runAccepted')).toEqual([[]]);
+    });
+    it('clears the message', async () => {
+      accepting();
+      const view = attach('s1', 'active');
+      await sent(view, 'more');
+      expect(
+        (view.find('#run-message').element as HTMLTextAreaElement).value,
+      ).toBe('');
+    });
+  });
+
+  describe('Given a run the store refuses (W9)', () => {
+    const REFUSALS = [404, 409, 401, 0] as const;
+    /** A run that fails with `status` (0 a network failure) and keeps the store's error. */
+    function refusing(status: number): JobsHttpError | Error {
+      const failure =
+        status === 0
+          ? new Error('offline')
+          : new JobsHttpError(status, 'c', `no ${status}`);
+      store.run.mockImplementation(() => {
+        Object.assign(store, fields('run', 'error', failure as JobsHttpError));
+        return Promise.resolve();
+      });
+      return failure;
+    }
+    async function sent(status: number): Promise<VueWrapper> {
+      refusing(status);
+      const view = attach('s1', 'active');
+      await view.find('#run-message').setValue('more');
+      activate(button(view, 'run'));
+      await flushPromises();
+      return view;
+    }
+    it.each(REFUSALS)('keeps the typed text after %i', async (status) => {
+      const view = await sent(status);
+      expect(
+        (view.find('#run-message').element as HTMLTextAreaElement).value,
+      ).toBe('more');
+    });
+    it.each(REFUSALS)('shows one alert after %i', async (status) => {
+      const view = await sent(status);
+      expect(view.findAll('[role="alert"]')).toHaveLength(1);
+    });
+    it.each(REFUSALS)('emits no runAccepted after %i', async (status) => {
+      const view = await sent(status);
+      expect(view.emitted('runAccepted')).toBeUndefined();
+    });
   });
 
   describe('Given a failed request', () => {
@@ -314,6 +468,21 @@ describe('RunControls', () => {
       ['an active job', { active: JOB, jobs: [JOB] }],
       ['a failed run', fields('run', 'error', AWAY)],
     ];
+    const FOLLOW_UPS: [string, string, string][] = [
+      ['a completed root', 'completed', ''],
+      ['an active child', 'active', 'par'],
+      ['a cancelled root', 'cancelled', ''],
+    ];
+    it.each(FOLLOW_UPS)(
+      'yields no violation with %s',
+      async (_, status, par) => {
+        wrapper = mount(RunControls, {
+          props: { sessionId: 's1', sessionStatus: status, parentId: par },
+          attachTo: document.body,
+        });
+        expect(await axeViolations(wrapper.element)).toEqual([]);
+      },
+    );
     it.each(STATES)('yields no violation with %s', async (_, patch) => {
       const view = attach();
       await settle(patch);
