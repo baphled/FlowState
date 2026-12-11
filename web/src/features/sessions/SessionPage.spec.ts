@@ -32,6 +32,7 @@ import SessionActions from './SessionActions.vue';
 import SessionDetail from './SessionDetail.vue';
 import SessionPage from './SessionPage.vue';
 import SessionTimeline from './SessionTimeline.vue';
+import SwarmControls from '../swarm/SwarmControls.vue';
 
 // The W4a.8 oracle: one Given per clause and one expectation per spec, each a child component's
 // prop, a store call, a document order, a button attribute or an axe result, never a rendered-text
@@ -43,6 +44,8 @@ import SessionTimeline from './SessionTimeline.vue';
 // dependency) by REACTIVE fixtures exposing the surfaces the children read, so a change made
 // through a proxy re-renders the page as a store change would, and the actions are spies.
 // `ChildSessions` (W7a.1) is STUBBED likewise (ChildSessions.spec owns it): the page is proved through its props and the parent link.
+// `SwarmControls` (W7b) is STUBBED likewise, except in the one clause that proves a refused swarm start shows one alert, where it
+// and RunControls mount for real over a stubbed fetch.
 // `RunControls` (W4b.1) is STUBBED (its store and lifecycle are RunControls.spec's): the page is proved through its props and `jobEnded`.
 
 /** The detail surface the fixture provides, as the page and `SessionDetail` consume it. */
@@ -177,17 +180,25 @@ describe('SessionPage', () => {
     token,
     path = `/sessions/${ID}`,
     shell = false,
+    real = false,
   }: {
     token?: string;
     path?: string;
     shell?: boolean;
+    real?: boolean;
   } = {}): Promise<VueWrapper> {
     router = createRouter({ history: createMemoryHistory(), routes });
     await router.push(path);
     await router.isReady();
     const global = {
-      plugins: [router],
-      stubs: { RunControls: true, ChildSessions: true },
+      plugins: real ? [router, createPinia()] : [router],
+      stubs: (real
+        ? { ChildSessions: true }
+        : {
+            RunControls: true,
+            ChildSessions: true,
+            SwarmControls: true,
+          }) as Record<string, boolean>,
     };
     wrapper = shell
       ? mount(App, {
@@ -414,6 +425,94 @@ describe('SessionPage', () => {
       ready({ ...session(ID), parent_id: 'par' });
       const view = await attach();
       expect(view.findComponent(RunControls).props('parentId')).toBe('par');
+    });
+  });
+
+  describe('Given a root session (W7b)', () => {
+    beforeEach(() => {
+      ready({ ...session(ID), status: 'active' });
+    });
+
+    it('mounts SwarmControls with the route id, the status and the token', async () => {
+      const view = await attach({ token: TOKEN });
+      const swarm = view.findComponent(SwarmControls);
+      expect([
+        swarm.props('sessionId'),
+        swarm.props('sessionStatus'),
+        swarm.props('token'),
+      ]).toEqual([ID, 'active', TOKEN]);
+    });
+
+    it('reloads the detail when SwarmControls reports an accepted run', async () => {
+      const view = await attach();
+      view.findComponent(SwarmControls).vm.$emit('runAccepted');
+      expect(detail.loadDetail).toHaveBeenCalledTimes(2);
+    });
+
+    it.each([
+      ['RunControls', RunControls, 'runAccepted'],
+      ['SwarmControls', SwarmControls, 'runAccepted'],
+      ['RunControls', RunControls, 'jobEnded'],
+    ] as const)(
+      'remounts the children panel on %s %s',
+      async (_name, component, event) => {
+        const view = await attach();
+        const before = view.findComponent(ChildSessions).element;
+        view.findComponent(component).vm.$emit(event);
+        await nextTick();
+        expect(view.findComponent(ChildSessions).element).not.toBe(before);
+      },
+    );
+
+    it('keeps the children panel mounted as it was with no event', async () => {
+      const view = await attach();
+      const before = view.findComponent(ChildSessions).element;
+      await nextTick();
+      expect(view.findComponent(ChildSessions).element).toBe(before);
+    });
+  });
+
+  describe('Given a child session (W7b)', () => {
+    it('mounts no SwarmControls', async () => {
+      ready({ ...session(ID), status: 'active', parent_id: 'par' });
+      const view = await attach();
+      expect(view.findComponent(SwarmControls).exists()).toBe(false);
+    });
+  });
+
+  describe('Given RunControls and SwarmControls mounted together and a swarm start refused with 409', () => {
+    afterEach(() => vi.unstubAllGlobals());
+
+    it('shows exactly one alert on the page', async () => {
+      ready({ ...session(ID), status: 'active' });
+      const answers: Record<string, Response> = {
+        'GET /sessions/abc/jobs': new Response('[]'),
+        'POST /swarm/validate': new Response('{"name":"n","valid":true}'),
+        'POST /sessions/abc/jobs': new Response(
+          '{"code":"session_busy","message":"busy"}',
+          { status: 409 },
+        ),
+      };
+      vi.stubGlobal(
+        'fetch',
+        vi.fn((input: RequestInfo | URL, init: RequestInit = {}) =>
+          Promise.resolve(
+            (
+              answers[`${init.method ?? 'GET'} ${String(input)}`] ??
+              new Response('[]')
+            ).clone(),
+          ),
+        ),
+      );
+      const view = await attach({ real: true });
+      await view.find('#swarm-path').setValue('/m/a.yaml');
+      await view.find('#swarm-budget').setValue('5');
+      activate(view.find('[data-control="swarm"] button').element);
+      await flushPromises();
+      const buttons = view.findAll('[data-control="swarm"] button');
+      activate(buttons[1]?.element as Element);
+      await flushPromises();
+      expect(view.findAll('[role="alert"]')).toHaveLength(1);
     });
   });
 

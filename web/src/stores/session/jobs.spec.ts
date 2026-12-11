@@ -317,6 +317,48 @@ describe('session jobs store', () => {
     });
   });
 
+  describe('Given a swarm run (W7b)', () => {
+    const SWARM = { path: '/m/a.yaml', budget: 7 };
+    const cmd = (i: number): unknown =>
+      JSON.parse(
+        String(server.requests.filter((r) => r.method === 'POST')[i]?.body),
+      ).command_id;
+    it('sends only command_id and swarm with the path and budget', async () => {
+      await ran(ok('run'), 'run', 's1', {}, { swarm: SWARM });
+      expect(sent(0)).toEqual({
+        command_id: expect.any(String),
+        swarm: SWARM,
+      });
+    });
+    it('never sends a message with the swarm', async () => {
+      await ran(ok('run'), 'run', 's1', {}, { message: 'hi', swarm: SWARM });
+      expect(Object.keys(sent(0)).sort()).toEqual(['command_id', 'swarm']);
+    });
+    it('retries the same swarm after a network failure with the same command_id', async () => {
+      await ran(
+        [{ reject: new TypeError('down') }],
+        'run',
+        's1',
+        {},
+        {
+          swarm: SWARM,
+        },
+      );
+      server.queue.push(...ok('run'));
+      await useSessionJobsStore().run('s1', { swarm: SWARM });
+      expect(cmd(1)).toBe(cmd(0));
+    });
+    it.each([
+      ['path', { path: '/m/b.yaml', budget: 7 }],
+      ['budget', { path: '/m/a.yaml', budget: 8 }],
+    ])('mints a new command_id for a changed %s', async (_n, changed) => {
+      await ran([failure(503)], 'run', 's1', {}, { swarm: SWARM });
+      server.queue.push(...ok('run'));
+      await useSessionJobsStore().run('s1', { swarm: changed });
+      expect(cmd(1)).not.toBe(cmd(0));
+    });
+  });
+
   describe('Given a run whose outcome is unknown', () => {
     /** The command_id of the i-th POST (the reloads between them are skipped). */
     const cmd = (i: number): unknown =>
