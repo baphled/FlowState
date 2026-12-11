@@ -6,6 +6,9 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -35,6 +38,9 @@ func digestOf(body string) string {
 	}
 	return digest
 }
+
+// swarmAbs is an absolute path of the host ending in name, for a swarm command whose file is never read.
+func swarmAbs(name string) string { return filepath.Join(os.TempDir(), "swarms", name) }
 
 // fakeJobLog is a JobLogReader over records grouped by session, as the session logs are; err fails every read.
 type fakeJobLog struct {
@@ -74,6 +80,13 @@ var _ = Describe("JobCommand", func() {
 		Entry("a negative budget", JobCommand{CommandID: "c1", Budget: -1}),
 		Entry("a negative max_tokens", JobCommand{CommandID: "c1", MaxTokens: -1}),
 		Entry("a max_turns over the limit", JobCommand{CommandID: "c1", MaxTurns: MaxTurnsLimit + 1}),
+		Entry("a swarm with a message", JobCommand{CommandID: "c1", Message: "hi", Swarm: &SwarmJobCommand{Path: swarmAbs("m.yaml"), Budget: 5}}),
+		Entry("a swarm with a limit of the command's own", JobCommand{CommandID: "c1", MaxTurns: 2, Swarm: &SwarmJobCommand{Path: swarmAbs("m.yaml"), Budget: 5}}),
+		Entry("a swarm with a zero budget", JobCommand{CommandID: "c1", Swarm: &SwarmJobCommand{Path: swarmAbs("m.yaml")}}),
+		Entry("a swarm with a negative budget", JobCommand{CommandID: "c1", Swarm: &SwarmJobCommand{Path: swarmAbs("m.yaml"), Budget: -1}}),
+		Entry("a swarm with no path", JobCommand{CommandID: "c1", Swarm: &SwarmJobCommand{Budget: 5}}),
+		Entry("a swarm with a relative path", JobCommand{CommandID: "c1", Swarm: &SwarmJobCommand{Path: "m.yaml", Budget: 5}}),
+		Entry("a swarm with a path over 4096 bytes", JobCommand{CommandID: "c1", Swarm: &SwarmJobCommand{Path: swarmAbs(strings.Repeat("p", MaxSwarmPathBytes)), Budget: 5}}),
 	)
 	DescribeTable("accepts the bounds",
 		func(cmd JobCommand) { Expect(cmd.Validate()).NotTo(HaveOccurred()) },
@@ -82,6 +95,13 @@ var _ = Describe("JobCommand", func() {
 		Entry("a message at the bound", JobCommand{CommandID: "c1", Message: strings.Repeat("é", MaxJobMessageChars)}),
 		Entry("the largest max_turns", JobCommand{CommandID: "c1", MaxTurns: MaxTurnsLimit}),
 	)
+	It("accepts a swarm command", func() {
+		Expect(JobCommand{CommandID: "c1", Swarm: &SwarmJobCommand{Path: swarmAbs("m.yaml"), Budget: 5}}.Validate()).To(Succeed())
+	})
+	It("accepts a swarm path of 4096 bytes", func() {
+		path := swarmAbs(strings.Repeat("p", MaxSwarmPathBytes-len(swarmAbs("p"))+1))
+		Expect(JobCommand{CommandID: "c1", Swarm: &SwarmJobCommand{Path: path, Budget: 5}}.Validate()).To(Succeed())
+	})
 	It("takes no digest for an invalid command", func() {
 		digest, _ := JobCommand{}.Digest()
 		Expect(digest).To(BeEmpty())
@@ -110,6 +130,31 @@ var _ = Describe("JobCommand", func() {
 			Entry("budget", `{"command_id":"c1","budget":6,"message":"hi"}`),
 			Entry("max_tokens", `{"command_id":"c1","budget":5,"message":"hi","max_tokens":9}`),
 			Entry("max_turns", `{"command_id":"c1","budget":5,"message":"hi","max_turns":9}`),
+		)
+		// Computed from the base implementation's canonical text: a command without a swarm digests as it did before
+		// R1i, so a retry of a job accepted before the upgrade still finds that job.
+		DescribeTable("of a command without a swarm equals the digest the base implementation took",
+			func(cmd JobCommand, want string) { Expect(cmd.Digest()).To(Equal(want)) },
+			Entry("with a command_id only", JobCommand{CommandID: "c1"}, "902fc41c726e88bac14583e68b88bf847720d4c36e8a523a1fb5345ffc18bfb5"),
+			Entry("with a budget and a message", jobCommand(), "10abcb2c39694f3e6d8ff34be2125e0533a62b562869106d6dc6959badfb56d4"),
+			Entry("with every limit", JobCommand{CommandID: "c1", Message: "hi", Budget: 5, MaxTokens: 7, MaxTurns: 3},
+				"0d625a28c620af5bf3ce6860cb1abbee47ba0482244624793a2025e40a0bfecf"),
+			Entry("with a multi-line non-ASCII message", JobCommand{CommandID: "c9", MaxTurns: 1000, Message: "héllo\nwörld"},
+				"a4aa34aca781ede36252cd1987b20744af2dd86d1fbde09f7aaa782cf5031a87"),
+		)
+		It("of a swarm command is the hex SHA-256 of the canonical text with the swarm lines", func() {
+			cmd := JobCommand{CommandID: "c1", Swarm: &SwarmJobCommand{Path: swarmAbs("m.yaml"), Budget: 5}}
+			sum := sha256.Sum256([]byte(fmt.Sprintf("%sswarm_path=%q\nswarm_budget=5\nmessage:", jobDigestDomain, swarmAbs("m.yaml"))))
+			Expect(cmd.Digest()).To(Equal(hex.EncodeToString(sum[:])))
+		})
+		DescribeTable("of a swarm command differs from the base command's, and changes with",
+			func(other JobCommand) {
+				base := JobCommand{CommandID: "c1", Swarm: &SwarmJobCommand{Path: swarmAbs("m.yaml"), Budget: 5}}
+				Expect(other.Digest()).NotTo(Equal(must(base.Digest())))
+			},
+			Entry("no swarm", JobCommand{CommandID: "c1"}),
+			Entry("its path", JobCommand{CommandID: "c1", Swarm: &SwarmJobCommand{Path: swarmAbs("n.yaml"), Budget: 5}}),
+			Entry("its budget", JobCommand{CommandID: "c1", Swarm: &SwarmJobCommand{Path: swarmAbs("m.yaml"), Budget: 6}}),
 		)
 		It("is not taken for a body with an unknown field", func() {
 			Expect(digestOf(`{"command_id":"c1","job_id":"j1"}`)).To(BeEmpty())

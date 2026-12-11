@@ -58,6 +58,9 @@ var _ = Describe("SessionJobLog", func() {
 		Entry("paused, on session.paused", []logged{{session.ActorEngine, "session.paused", `{"reason":"hook_stop"}`}}, JobPaused),
 		Entry("cancelled, on session.cancelled", []logged{{session.ActorEngine, session.TypeSessionCancelled, `{"status":"cancelled"}`}}, JobCancelled),
 		Entry("interrupted, on session.interrupted", []logged{{session.ActorEngine, TypeSessionInterrupted, `{"reason":"process_lost"}`}}, JobInterrupted),
+		Entry("completed, on swarm.job.completed", []logged{{session.ActorEngine, TypeSwarmJobCompleted, `{"job_id":"j1","child_ids":[],"accepted":false}`}}, JobCompleted),
+		Entry("failed, on swarm.job.failed", []logged{{session.ActorEngine, TypeSwarmJobFailed, `{"job_id":"j1","child_ids":[]}`}}, JobFailed),
+		Entry("cancelled, on swarm.job.cancelled", []logged{{session.ActorEngine, TypeSwarmJobCancelled, `{"job_id":"j1","child_ids":[]}`}}, JobCancelled),
 		Entry("failed, on a terminal provider.error", []logged{{session.ActorEngine, TypeProviderError, fatalLog}}, JobFailed),
 		Entry("still accepted, on a provider.error that is not terminal", []logged{{session.ActorEngine, TypeProviderError, overflowLog}}, JobAccepted),
 	)

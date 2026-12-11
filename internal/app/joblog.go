@@ -61,8 +61,12 @@ func acceptedJob(e store.RecordedEvent) (Job, bool) {
 // job accepted, to be reconciled, not completed.
 func closedJobState(e store.RecordedEvent) JobState {
 	switch e.Type {
-	case session.TypeSessionCancelled:
+	case session.TypeSessionCancelled, TypeSwarmJobCancelled:
 		return JobCancelled
+	case TypeSwarmJobCompleted:
+		return JobCompleted
+	case TypeSwarmJobFailed:
+		return JobFailed
 	case TypeSessionInterrupted:
 		return JobInterrupted
 	case "session.paused":
