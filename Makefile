@@ -2,6 +2,9 @@
 -include .env.ci
 -include .env
 export FLOWSTATE_PR_MAX_LINES
+# A caller inside git (a hook or a gate) may set GIT_INDEX_FILE; test fixtures that run git would write into that
+# index instead of their own, so no recipe inherits it (PLAN-CI-004).
+unexport GIT_INDEX_FILE
 
 .PHONY: all build run test test-e2e fmt lint check clean help ai-commit check-ai-attribution list-ai-commits install-tools check-pr-size check-size-live install-hooks check-python-contract test-store test-app test-cli test-tool test-rest worktree-new worktree-remove
 .PHONY: web-install web-contract web-build web-typecheck web-lint web-lint-selftest web-test web-coverage web-test-contract web-test-contract-selftest web-size web-embed web-embed-check web-digest web-embed-verify web-e2e web-perf web-soak
