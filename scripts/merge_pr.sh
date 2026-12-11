@@ -3,28 +3,51 @@
 # Implements rules/MERGE_ADMISSION.md 'Squash merge trailer policy': repo squash
 # defaults (PR_TITLE + BLANK) produce a trailer-less tip, so every squash merge
 # must pass an explicit --subject/--body built from the admitted PR head commit.
-# The flowstate/merge-admission success on the head must name, in its description,
-# the tip of the base branch the runner evaluated the head against, and that tip
-# must still be the live tip of the base when the merge is run: a success that
-# stands on a moved tip is refused for every head, with no exemption path
-# (PLAN-SDLC-001 WIRING2.2, the trusted-transition rule). The script runs no gate
-# code and cannot check who published the status; branch protection pins the
-# context to the runner's App, which covers that.
+# The admission status the profile names (checks.admission_context in the
+# factory.toml beside this script) must be SUCCESS on the head, and its
+# description must name the tip of the base branch the publisher evaluated the
+# head against; that tip must still be the live tip of the base when the merge
+# is run: a success that stands on a moved tip is refused for every head, with
+# no exemption path (PLAN-SDLC-001 WIRING2.2, the trusted-transition rule). The
+# script runs no gate code and cannot check who published the status; branch
+# protection pins the context to the publisher's App, which covers that.
 # Usage: scripts/merge_pr.sh --pr <number> [--base <branch>] [--dry-run]
 set -euo pipefail
 
-readonly ADMISSION_CONTEXT='flowstate/merge-admission'
+readonly PROFILE="$(dirname "${BASH_SOURCE[0]}")/../factory.toml"
 readonly TIP_RE='\(tip ([0-9a-f]{40})\)$'
 readonly BASE_RE='^[A-Za-z0-9][A-Za-z0-9._/-]*$'
 readonly SHA_RE='^[0-9a-f]{40}$'
 readonly TRAILER_RE='^Project-Metadata: dropbox:/FlowState/Metadata/attempts/[^/]+/[^/]+\.json$'
 readonly SUBJECT_RE='^(feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert)(\([a-zA-Z0-9_-]+\))?!?: .+'
 
+# The admission context is the profile's: read once, from the profile beside the
+# script (never from the working directory, never from the environment, so no
+# stray value can redirect the admission check). A profile that is missing,
+# unreadable or names no context prints nothing here; the check after `usage`
+# turns that into a usage error, before any gh call.
+admission_context() {
+    # Any failure (no file, malformed, no such key, a value of the wrong shape) is
+    # the Python error's own exit: nothing is printed here and the caller refuses.
+    python3 -I - "$PROFILE" 2>/dev/null <<'CONTEXT'
+import sys, tomllib
+
+with open(sys.argv[1], "rb") as handle:
+    value = tomllib.load(handle)["checks"]["admission_context"]
+if not (isinstance(value, str) and value.strip() == value and value):
+    sys.exit(1)
+sys.stdout.write(value)
+CONTEXT
+}
+
 die() { echo "merge_pr: $*" >&2; exit 1; }
 usage() {
     echo 'Usage: scripts/merge_pr.sh --pr <number> [--base <branch>] [--dry-run]' >&2
     exit "${1:-0}"
 }
+ADMISSION_CONTEXT=$(admission_context) || true
+[[ -n $ADMISSION_CONTEXT ]] || { echo "merge_pr: $PROFILE names no checks.admission_context" >&2; usage 2; }
+readonly ADMISSION_CONTEXT
 # An interrupt during the checks ends the script before any merge, whatever the
 # foreground gh call does with the signal.
 trap 'die "interrupted"' INT
@@ -68,7 +91,7 @@ repo=${GH_REPO:-$(git remote get-url origin \
 [[ $repo =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] \
     || die "cannot resolve repository (set GH_REPO=OWNER/REPO); got '$repo'"
 
-# Step 2: flowstate/merge-admission commit status must be SUCCESS on the head
+# Step 2: the admission status must be SUCCESS on the head
 # (its newest status of the context), and its description must name the tip the
 # runner evaluated the head against: `... (tip <40-hex>)` on one line (WIRING2.1).
 # A success published before that carries no tip and is refused until the
