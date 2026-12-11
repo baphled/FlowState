@@ -12,6 +12,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import textwrap
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -229,9 +230,9 @@ sys.exit(int(os.environ.get("GATE_EXIT", 0)))
 @needs_admission
 class GateBeforeReadiness(unittest.TestCase):
     """`ready_preflight` runs the reconciliation gate first (WIRING1.2): the hook's verb, the packet through `packet_id`."""
-    ARGS = ['--base', PARENT, '--head', HEAD, '--phase', 'ready', '--pr', '225']
-
     def setUp(self):
+        # Built here, not in the class body: the body runs at import, outside the skip (PLAN-FACTORY-004 SW3.4).
+        self.ARGS = ['--base', PARENT, '--head', HEAD, '--phase', 'ready', '--pr', '225']
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.addCleanup(os.chdir, os.getcwd())
         os.chdir(self.root)
@@ -315,6 +316,42 @@ class GateBeforeReadiness(unittest.TestCase):
         with patch.dict(os.environ, {'GH_FAIL': '1', 'GITHUB_TOKEN': ''}), self.assertRaisesRegex(AdmissionError, admission_preflight.NO_TOKEN):
             admission_preflight.gate('preflight', PACKET, HEAD)
         self.assertEqual(self.calls(), [])
+
+
+
+class ImportWithoutCryptography(unittest.TestCase):
+    """Without `cryptography` (a developer machine, never CI) the module still imports and only its admission
+    classes skip: a pre-push gate runs this file with a bare `python3` (PLAN-FACTORY-004 SW3.4)."""
+
+    CHILD = textwrap.dedent('''
+        import importlib.abc, os, sys, unittest
+
+        class Refuse(importlib.abc.MetaPathFinder):
+            def find_spec(self, name, path=None, target=None):
+                if name == 'cryptography' or name.startswith('cryptography.'):
+                    raise ModuleNotFoundError("No module named 'cryptography'", name='cryptography')
+                return None
+
+        sys.meta_path.insert(0, Refuse())
+        os.environ.pop('CI', None)
+        from scripts.tests import test_admission_preflight as module
+        suite = unittest.TestSuite(unittest.defaultTestLoader.loadTestsFromTestCase(getattr(module, name))
+                                   for name in ('Readiness', 'LiveEvidence', 'GateBeforeReadiness'))
+        result = unittest.TextTestRunner(stream=open(os.devnull, 'w')).run(suite)
+        print(result.testsRun, len(result.skipped), len(result.failures) + len(result.errors))
+    ''')
+
+    def test_the_admission_classes_skip_and_nothing_fails(self):
+        env = {key: value for key, value in os.environ.items() if key != 'CI'}
+        done = subprocess.run([sys.executable, '-B', '-c', self.CHILD], cwd=self.root(), env=env,
+                              capture_output=True, text=True, timeout=120)
+        run, skipped, failed = (done.stdout.split() + ['?', '?', '?'])[:3]
+        self.assertEqual((done.returncode, failed, run == skipped and run not in ('0', '?')), (0, '0', True),
+                         done.stdout + done.stderr)
+
+    @staticmethod
+    def root():
+        return Path(__file__).resolve().parents[2]
 
 
 class ToolPins(unittest.TestCase):
