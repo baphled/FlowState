@@ -57,8 +57,9 @@ writer, GitHub comment publisher, durable lease or hosted coordinator.
 
 ## Pre-push
 
-Run `make install-hooks` in each worktree. The tracked `.githooks/pre-push` hook
-refreshes `origin/next`, rejects protected branches and non-descendant commits,
+Run `make install-hooks` once. It installs the software factory's three hook stubs
+for every worktree. The `pre-push` stub refreshes `origin/next` and runs the gates in
+`factory.toml`: it rejects protected branches and non-descendant commits,
 reads the trusted target `.env.ci` budget, then runs size and changed-source
 contract checks and the local CI preflight (`make preflight`, see
 `rules/CI_QUALITY.md`) before remote CI. This is not a substitute for required exact-head
