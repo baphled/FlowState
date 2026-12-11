@@ -403,6 +403,18 @@ func (r *JobRegistry) retire(sessionID string, live *liveJob) {
 // InUse returns the cap slots held: the jobs accepted whose runner has not yet returned.
 func (r *JobRegistry) InUse() int { r.mu.Lock(); defer r.mu.Unlock(); return r.inUse }
 
+// LiveJob is the ID of the job the registry is running on sessionID, and false when it runs none: before a
+// command is accepted, and once the job's runner has retired it.
+func (r *JobRegistry) LiveJob(sessionID string) (jobID string, ok bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	live := r.live[sessionID]
+	if live == nil {
+		return "", false
+	}
+	return live.job.JobID, true
+}
+
 // Cancel ends the live job jobID of sessionID. The signal is the job's own context, cancelled with the reason
 // `cancelled`: the run's own path writes session.cancelled through a fresh writer once the loop's has closed,
 // never two at once. It returns once the job's end is recorded and its lease and slot are given back, or when ctx

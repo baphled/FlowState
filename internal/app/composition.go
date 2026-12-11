@@ -70,9 +70,14 @@ var ErrReservationSettle = errors.New("reservation_settle_failed")
 // settled; if settling fails the cancelled session is still returned
 // together with an error wrapping ErrReservationSettle, so a caller
 // can report the failure without treating the session as uncancelled
-// (a second cancel would only answer session_terminal).
+// (a second cancel would only answer session_terminal). A session whose
+// event writer another run holds is store.ErrSessionBusy (session_busy):
+// nothing is cancelled and the session stays as it was.
 func CancelSession(ctx context.Context, st *store.Store, id string) (*store.Session, error) {
 	sess, err := session.Close(ctx, st, id)
+	if errors.Is(err, store.ErrWriterExists) {
+		return nil, fmt.Errorf("%w: session %s is held by a running writer: %w", store.ErrSessionBusy, id, err)
+	}
 	if err != nil {
 		return sess, err
 	}

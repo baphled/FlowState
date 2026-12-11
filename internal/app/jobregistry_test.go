@@ -1004,6 +1004,59 @@ func scriptedStreams(first [][]provider.StreamEvent) func() provider.Streamer {
 	}
 }
 
+var _ = Describe("JobRegistry.LiveJob (PLAN-RUN-001 R1h)", func() {
+	var (
+		st      *store.Store
+		sess    *store.Session
+		reg     *JobRegistry
+		release chan struct{}
+		letGo   func()
+		entered chan struct{}
+	)
+	BeforeEach(func() {
+		st = must(store.OpenMemory())
+		DeferCleanup(func() { _ = st.Close() })
+		sess = jobSeed(st)
+		release, entered = make(chan struct{}), make(chan struct{}, 1)
+		letGo = sync.OnceFunc(func() { close(release) })
+		reg = jobs(st, JobRegistryConfig{}, func() provider.Streamer { return &heldStream{in: entered, release: release} })
+		DeferCleanup(letGo) // before the registry's Shutdown, so a held run still ends
+	})
+	It("reports no live job before a command is accepted", func() {
+		_, ok := reg.LiveJob(sess.ID)
+		Expect(ok).To(BeFalse())
+	})
+	Context("while a job runs", func() {
+		var job Job
+		BeforeEach(func() {
+			job = must(reg.Accept(jobBG, sess.ID, JobCommand{CommandID: "c1"}))
+			select {
+			case <-entered:
+			case <-time.After(10 * time.Second):
+				panic("the job never reached its stream")
+			}
+		})
+		It("reports the job's id", func() {
+			id, _ := reg.LiveJob(sess.ID)
+			Expect(id).To(Equal(job.JobID))
+		})
+		It("reports ok", func() {
+			_, ok := reg.LiveJob(sess.ID)
+			Expect(ok).To(BeTrue())
+		})
+		It("reports no live job for another session", func() {
+			_, ok := reg.LiveJob("another")
+			Expect(ok).To(BeFalse())
+		})
+		It("reports no live job once the job ended", func() {
+			letGo()
+			check(reg.wait(jobBG))
+			_, ok := reg.LiveJob(sess.ID)
+			Expect(ok).To(BeFalse())
+		})
+	})
+})
+
 var _ = Describe("JobRegistry follow-up (PLAN-RUN-001 R1d)", func() {
 	var (
 		st   *store.Store
