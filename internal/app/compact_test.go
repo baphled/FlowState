@@ -858,3 +858,17 @@ var _ = Describe("crash recovery of a leftover lease row", func() {
 		})
 	}
 })
+
+var _ = Describe("the compaction span of a follow-up user.message (PLAN-RUN-001 D9)", func() {
+	span := func(payload string) []string {
+		log := []store.RecordedEvent{{Type: session.TypeTurnStart, PayloadJSON: `{"task":"first"}`},
+			{Type: TypeUserMessage, PayloadJSON: payload}}
+		return spanEntries(log, log)
+	}
+	It("reads a marked message as it reads one without the marker", func() {
+		Expect(span(`{"content":"again","follow_up":true}`)).To(Equal(span(`{"content":"again"}`)))
+	})
+	It("writes the marked message as a user entry", func() {
+		Expect(span(`{"content":"again","follow_up":true}`)).To(Equal([]string{"[User]: first\n", "[User]: again\n"}))
+	})
+})

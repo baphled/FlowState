@@ -259,3 +259,32 @@ var _ = Describe("rebuildHistory of a skill.reminder (ADR-013 packet 5c)", func(
 			To(Equal([]provider.Message{userMsg("task")}))
 	})
 })
+
+var _ = Describe("rebuildHistory of a follow-up user.message (PLAN-RUN-001 D9)", func() {
+	echo := func() store.RecordedEvent { return logEvent(TypeUserMessage, map[string]any{"content": "task"}) }
+	followUp := func(content string) store.RecordedEvent {
+		return logEvent(TypeUserMessage, map[string]any{"content": content, "follow_up": true})
+	}
+	It("replays a follow-up equal to the first task", func() {
+		Expect(rebuildHistory([]store.RecordedEvent{taskEvent("task"), saidEvent("answer"), followUp("task")})).
+			To(Equal([]provider.Message{userMsg("task"), assistantMsg("answer"), userMsg("task")}))
+	})
+	It("replays a follow-up that differs from the first task", func() {
+		Expect(rebuildHistory([]store.RecordedEvent{taskEvent("task"), saidEvent("answer"), followUp("more")})).
+			To(Equal([]provider.Message{userMsg("task"), assistantMsg("answer"), userMsg("more")}))
+	})
+	It("still drops the echo of the first task, which carries no marker", func() {
+		Expect(rebuildHistory([]store.RecordedEvent{taskEvent("task"), echo(), saidEvent("answer"), followUp("more")})).
+			To(Equal([]provider.Message{userMsg("task"), assistantMsg("answer"), userMsg("more")}))
+	})
+	It("still drops an echo whose follow_up is false", func() {
+		Expect(rebuildHistory([]store.RecordedEvent{taskEvent("task"),
+			logEvent(TypeUserMessage, map[string]any{"content": "task", "follow_up": false}), saidEvent("answer"), followUp("more")})).
+			To(Equal([]provider.Message{userMsg("task"), assistantMsg("answer"), userMsg("more")}))
+	})
+	It("still drops an echo whose follow_up is not a boolean", func() {
+		Expect(rebuildHistory([]store.RecordedEvent{taskEvent("task"),
+			logEvent(TypeUserMessage, map[string]any{"content": "task", "follow_up": "true"}), saidEvent("answer"), followUp("more")})).
+			To(Equal([]provider.Message{userMsg("task"), assistantMsg("answer"), userMsg("more")}))
+	})
+})
