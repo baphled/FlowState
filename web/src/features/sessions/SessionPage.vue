@@ -19,6 +19,11 @@
  * `ChildSessions` (W7a.1) mounts beneath the run controls with the same id and token, and a child
  * session's page (`parent_id` non-empty) opens with a `data-parent-link` to its parent's page.
  *
+ * `SwarmControls` (W7b) mounts beneath the run controls for a root session only (a swarm creates
+ * children, so a child shows none), with the same id, status and token. Its `runAccepted` is handled as
+ * RunControls', and every `runAccepted` and `jobEnded`, from either control, bumps `childrenKey`, the
+ * key of `ChildSessions`, so the children panel reloads and shows the children a swarm created.
+ *
  * The page root is a plain element, not a `main`: `SessionDetail` carries the page's landmark and
  * heading, and the timeline and the controls keep the same landmark context they were audited in.
  */
@@ -30,6 +35,7 @@ import ChildSessions from './ChildSessions.vue';
 import RunControls from './RunControls.vue';
 import SessionDetail from './SessionDetail.vue';
 import SessionTimeline from './SessionTimeline.vue';
+import SwarmControls from '../swarm/SwarmControls.vue';
 
 /** The props of SessionPage. */
 interface Props {
@@ -53,10 +59,20 @@ const parentId = computed(() => detail.detail?.parent_id ?? '');
 /** Bumped when a run or follow-up was accepted: the timeline re-opens its stream from its last id on each change. */
 const resume = ref(0);
 
-/** Reloads the detail after an accepted run (so `active` shows) and tells the timeline to resume. */
+/** Bumped on every accepted run and every ended job, from either control: it re-keys ChildSessions so its panel reloads. */
+const childrenKey = ref(0);
+
+/** Reloads the detail after an accepted run (so `active` shows), tells the timeline to resume and reloads the children. */
 function accepted(): void {
   reload();
   resume.value += 1;
+  childrenKey.value += 1;
+}
+
+/** Reloads the detail and the children once a job ended. */
+function ended(): void {
+  reload();
+  childrenKey.value += 1;
 }
 
 /** Reloads the route's session once the controls closed it or its active job ended, so the status refreshes and close and run disable. */
@@ -88,9 +104,16 @@ function reload(): void {
       :session-status="sessionStatus"
       :token="token"
       :parent-id="parentId"
-      @job-ended="reload"
+      @job-ended="ended"
       @run-accepted="accepted"
     />
-    <ChildSessions :session-id="id" :token="token" />
+    <SwarmControls
+      v-if="parentId === ''"
+      :session-id="id"
+      :session-status="sessionStatus"
+      :token="token"
+      @run-accepted="accepted"
+    />
+    <ChildSessions :key="childrenKey" :session-id="id" :token="token" />
   </div>
 </template>

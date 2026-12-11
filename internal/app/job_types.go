@@ -22,6 +22,17 @@ const TypeSessionInterrupted = "session.interrupted"
 // ReasonProcessLost is the session.interrupted reason of a job whose run was lost before it recorded an end.
 const ReasonProcessLost = "process_lost"
 
+// The events that end a swarm job (PLAN-RUN-001 R1i). Each payload is {job_id, child_ids}; completed adds accepted.
+// None is session.cancelled or turn.end: a swarm job's own end never ends its parent session.
+const (
+	// TypeSwarmJobCompleted ends a swarm job whose swarm ran; accepted is false when its gates rejected it.
+	TypeSwarmJobCompleted = "swarm.job.completed"
+	// TypeSwarmJobFailed ends a swarm job whose runner returned an error.
+	TypeSwarmJobFailed = "swarm.job.failed"
+	// TypeSwarmJobCancelled ends a swarm job an explicit cancel stopped.
+	TypeSwarmJobCancelled = "swarm.job.cancelled"
+)
+
 // JobCommand is one typed durable run request: the body of POST /sessions/{id}/jobs as the transport strictly
 // decodes it. A missing optional member is the zero value, so absent and zero are one value to Validate and
 // Digest. command_id and message are stored in the session's event log and must render as text, never markup.
@@ -33,6 +44,16 @@ type JobCommand struct {
 	Budget    int64  `json:"budget"`
 	MaxTokens int64  `json:"max_tokens"`
 	MaxTurns  int64  `json:"max_turns"`
+	// Swarm, when set, makes the command a swarm job: the manifest swarm runs on the parent session instead of the
+	// exec loop. It is exclusive with Message and with the three limits, which the swarm's own budget replaces.
+	Swarm *SwarmJobCommand `json:"swarm,omitempty"`
+}
+
+// SwarmJobCommand names the manifest a swarm job runs: an absolute host path, as POST /swarm/run takes, and the
+// parent's budget pool, split evenly across the manifest's packets.
+type SwarmJobCommand struct {
+	Path   string `json:"path"`
+	Budget int64  `json:"budget"`
 }
 
 // JobState is a job's state as the session's event log records it.

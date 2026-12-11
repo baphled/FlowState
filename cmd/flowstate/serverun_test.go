@@ -1624,3 +1624,162 @@ var _ = Describe("Serve run through the failover seam", func() {
 		})
 	})
 })
+
+// swarmManifest writes a two-packet manifest whose one gate runs gate, and returns its absolute path.
+func swarmManifest(gate string) string {
+	path := filepath.Join(GinkgoT().TempDir(), "swarm.yaml")
+	body := `name: serve-swarm
+scope: example.serve
+coordinator: coordinator
+packets:
+  - id: read
+    scope: example.serve.read
+    role: reader
+    task: "Read README.md."
+    source_sha256: 4f95c5442045828a47c409ef37572ccb809942d96bd4b7c67745090dccfdaaa5
+  - id: review
+    scope: example.serve.review
+    role: reviewer
+    task: "Review README.md."
+    source_sha256: 022a5a735ed3446b3077b7beb71d1f24e2ec6b939dc520f0f46c0c2ecfffd188
+    prerequisites: [read]
+gates:
+  - name: gate
+    description: the swarm gate
+    command: ` + gate + "\n"
+	must(os.WriteFile(path, []byte(body), 0o600))
+	return path
+}
+
+// swarmJobBody is the start body of a swarm job on the manifest at path.
+func swarmJobBody(path string) string {
+	quoted, err := json.Marshal(path)
+	must(err)
+	return `{"command_id":"swarm-1","swarm":{"path":` + string(quoted) + `,"budget":100}}`
+}
+
+// childrenOf counts the sessions the session list shows as children of id.
+func childrenOf(base, id string) int {
+	var rows []struct {
+		ParentID string `json:"parent_id"`
+	}
+	res := serveReq(http.MethodGet, base+"/sessions", "")
+	defer func() { _ = res.Body.Close() }()
+	serveJSON(res, &rows)
+	n := 0
+	for _, row := range rows {
+		if row.ParentID == id {
+			n++
+		}
+	}
+	return n
+}
+
+// awaitSwarm polls ready every 50 ms and panics when it is still false after 20 s: a setup that never arrived.
+func awaitSwarm(ready func() bool) {
+	deadline := time.After(20 * time.Second)
+	for !ready() {
+		select {
+		case <-deadline:
+			panic("the swarm job did not reach the awaited state")
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+}
+
+// sessionStatus reads the status of session id through its inspect route.
+func sessionStatus(base, id string) string {
+	var row struct {
+		Status string `json:"status"`
+	}
+	res := serveReq(http.MethodGet, base+"/sessions/"+id, "")
+	defer func() { _ = res.Body.Close() }()
+	serveJSON(res, &row)
+	return row.Status
+}
+
+var _ = Describe("Serve swarm job wiring (PLAN-RUN-001 R1i)", func() {
+	var base, id, db string
+	BeforeEach(func() {
+		var halt func() int
+		base, id, db, halt = bootSeededProviderSession("z.ai")
+		DeferCleanup(func() { mustExit(halt()) })
+	})
+
+	Context("a swarm job whose gates pass", func() {
+		var status int
+		var job struct {
+			JobID string `json:"job_id"`
+			State string `json:"state"`
+		}
+		BeforeEach(func() {
+			res := serveJSONReq(http.MethodPost, base+"/sessions/"+id+"/jobs", swarmJobBody(swarmManifest("'true'")))
+			status = res.StatusCode
+			serveJSON(res, &job)
+			awaitSwarm(func() bool { return jobState(base, id) == "completed" })
+		})
+		It("answers 202", func() { Expect(status).To(Equal(http.StatusAccepted)) })
+		It("answers the job accepted", func() { Expect(job.State).To(Equal("accepted")) })
+		It("ends the job completed", func() { Expect(jobState(base, id)).To(Equal("completed")) })
+		It("lists two children under the parent", func() { Expect(childrenOf(base, id)).To(Equal(2)) })
+		It("leaves the parent active", func() { Expect(sessionStatus(base, id)).To(Equal("active")) })
+		It("records one swarm.job.completed", func() { Expect(eventCount(db, id, "swarm.job.completed")).To(Equal(1)) })
+		It("records no turn.end", func() { Expect(eventCount(db, id, "turn.end")).To(BeZero()) })
+	})
+
+	Context("a swarm job whose gate sleeps, cancelled by its job id", func() {
+		var status int
+		var row struct {
+			Status string `json:"status"`
+		}
+		BeforeEach(func() {
+			var job struct {
+				JobID string `json:"job_id"`
+			}
+			serveJSON(serveJSONReq(http.MethodPost, base+"/sessions/"+id+"/jobs", swarmJobBody(swarmManifest("'sleep 60'"))), &job)
+			awaitSwarm(func() bool { return childrenOf(base, id) == 2 })
+			res := serveJSONReq(http.MethodPost, base+"/sessions/"+id+"/cancel", `{"job_id":"`+job.JobID+`"}`)
+			status = res.StatusCode
+			serveJSON(res, &row)
+		})
+		It("answers 200", func() { Expect(status).To(Equal(http.StatusOK)) })
+		It("ends the job cancelled", func() { Expect(jobState(base, id)).To(Equal("cancelled")) })
+		It("answers the session active", func() { Expect(row.Status).To(Equal("active")) })
+		It("records one swarm.job.cancelled", func() { Expect(eventCount(db, id, "swarm.job.cancelled")).To(Equal(1)) })
+		It("records no session.cancelled", func() { Expect(eventCount(db, id, "session.cancelled")).To(BeZero()) })
+	})
+
+	Context("a swarm job whose gate sleeps, cancelled with no job id", func() {
+		var status int
+		var row struct {
+			Status string `json:"status"`
+		}
+		BeforeEach(func() {
+			serveJSONReq(http.MethodPost, base+"/sessions/"+id+"/jobs", swarmJobBody(swarmManifest("'sleep 60'")))
+			awaitSwarm(func() bool { return childrenOf(base, id) == 2 })
+			res := serveJSONReq(http.MethodPost, base+"/sessions/"+id+"/cancel", "")
+			status = res.StatusCode
+			serveJSON(res, &row)
+		})
+		It("answers 200", func() { Expect(status).To(Equal(http.StatusOK)) })
+		It("answers the session cancelled", func() { Expect(row.Status).To(Equal("cancelled")) })
+		It("ends the job cancelled", func() { Expect(jobState(base, id)).To(Equal("cancelled")) })
+		It("records one swarm.job.cancelled", func() { Expect(eventCount(db, id, "swarm.job.cancelled")).To(Equal(1)) })
+		It("records one session.cancelled", func() { Expect(eventCount(db, id, "session.cancelled")).To(Equal(1)) })
+	})
+
+	Context("a swarm job refused", func() {
+		DescribeTable("as 400 usage",
+			func(body func() string) {
+				res := serveJSONReq(http.MethodPost, base+"/sessions/"+id+"/jobs", body())
+				Expect(res.StatusCode).To(Equal(http.StatusBadRequest))
+			},
+			Entry("for a relative path", func() string { return `{"command_id":"c","swarm":{"path":"swarm.yaml","budget":1}}` }),
+			Entry("for an invalid manifest", func() string {
+				bad := filepath.Join(GinkgoT().TempDir(), "bad.yaml")
+				must(os.WriteFile(bad, []byte("name: x\n"), 0o600))
+				return swarmJobBody(bad)
+			}),
+		)
+	})
+})

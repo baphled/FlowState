@@ -96,7 +96,8 @@ func (s *Server) startJobHandler(id string) http.HandlerFunc {
 			return
 		}
 		var cmd JobCommand
-		if !s.decodeObject(w, data, &cmd, badJobBody, "command_id", "message", "budget", "max_tokens", "max_turns") {
+		if !s.decodeObject(w, data, &cmd, badJobBody, "command_id", "message", "budget", "max_tokens", "max_turns", "swarm") ||
+			!s.checkSwarmMember(w, data, cmd) {
 			return
 		}
 		if s.ports.StartJob == nil { // the request is valid: the wiring is what is missing
@@ -110,6 +111,24 @@ func (s *Server) startJobHandler(id string) http.HandlerFunc {
 		}
 		s.writeJSON(w, http.StatusAccepted, jobWire(job))
 	}
+}
+
+// checkSwarmMember holds the swarm member of a start body to the contract the top-level members already meet: its
+// own members are exactly path and budget, spelled as written, once and never null, and it is exclusive with a
+// message member, an empty one included, as the schema has it. A body that is not is 400 usage and reaches no port; ok is false once that answer is written.
+func (s *Server) checkSwarmMember(w http.ResponseWriter, data []byte, cmd JobCommand) bool {
+	if cmd.Swarm == nil {
+		return true
+	}
+	var raw struct {
+		Swarm   json.RawMessage `json:"swarm"`
+		Message json.RawMessage `json:"message"`
+	}
+	if json.Unmarshal(data, &raw) != nil || checkObject(raw.Swarm, []string{"path", "budget"}) != nil || len(raw.Message) > 0 {
+		s.writeErrorStatus(w, http.StatusBadRequest, "usage", badJobBody)
+		return false
+	}
+	return true
 }
 
 // cancelTarget reads the POST /sessions/{id}/cancel body and names the

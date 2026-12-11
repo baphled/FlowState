@@ -319,6 +319,14 @@ type JobCommand struct {
 	Budget    int64  `json:"budget"`
 	MaxTokens int64  `json:"max_tokens"`
 	MaxTurns  int64  `json:"max_turns"`
+	// Swarm, when set, runs the manifest swarm as the job; it is exclusive with Message.
+	Swarm *SwarmJobCommand `json:"swarm,omitempty"`
+}
+
+// SwarmJobCommand is the swarm member of a job command: an absolute manifest path and the parent's budget pool.
+type SwarmJobCommand struct {
+	Path   string `json:"path"`
+	Budget int64  `json:"budget"`
 }
 
 // Job is the job DTO mirroring the session-job wire shape: JobID is

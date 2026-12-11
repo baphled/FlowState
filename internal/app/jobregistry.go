@@ -46,7 +46,7 @@ func NewJobRegistry(cfg JobRegistryConfig) *JobRegistry {
 	}
 	root, cancel := context.WithCancelCause(context.Background())
 	spawn := func() (context.Context, context.CancelCauseFunc) { return context.WithCancelCause(root) }
-	return &JobRegistry{st: cfg.Store, dbPath: cfg.DBPath, loop: cfg.Loop, streamer: cfg.Streamer, log: log,
+	return &JobRegistry{st: cfg.Store, dbPath: cfg.DBPath, loop: cfg.Loop, streamer: cfg.Streamer, swarm: cfg.Swarm, log: log,
 		appender: appender, limit: limit, cancel: cancel, spawn: spawn, gate: make(chan struct{}, 1),
 		live: make(map[string]*liveJob)}
 }
@@ -64,6 +64,11 @@ func NewJobRegistry(cfg JobRegistryConfig) *JobRegistry {
 // on an active, paused or completed root session, and after job.accepted exactly one user.message is recorded
 // (a completed session is reopened by the same write) before the job runs one turn.
 //
+// A command with a swarm is a swarm job (PLAN-RUN-001 R1i): the same order, on an active root session only (a
+// child, a paused or a terminal parent is ErrTerminal), no streamer, and its manifest file is checked
+// (CheckSwarmFile) before the gate and the lease, so a bad one appends nothing. The job runs the swarm runner
+// instead of the loop and ends with one swarm.job.* event; the parent session stays active.
+//
 // Every refusal releases what it took, so a retry finds the lease and the slot free. The job runs on a context
 // of the registry, never of ctx, which only bounds this call.
 func (r *JobRegistry) Accept(ctx context.Context, sessionID string, cmd JobCommand) (Job, error) {
@@ -72,6 +77,14 @@ func (r *JobRegistry) Accept(ctx context.Context, sessionID string, cmd JobComma
 	}
 	if err := r.loopRefusal(); err != nil {
 		return Job{}, err
+	}
+	if cmd.Swarm != nil {
+		if r.swarm == nil {
+			return Job{}, fmt.Errorf("%w: no swarm runner is configured", ErrExecLoopConfig)
+		}
+		if err := CheckSwarmFile(cmd.Swarm.Path); err != nil {
+			return Job{}, err
+		}
 	}
 	return r.acceptNew(ctx, sessionID, cmd)
 }
@@ -109,23 +122,27 @@ func (r *JobRegistry) acceptSerialised(ctx context.Context, sessionID string, cm
 	if err != nil || repeat {
 		return prior, err
 	}
-	followUp := cmd.Message != ""
-	load := r.loadRunnable
-	if followUp {
-		load = r.loadFollowUpSession
+	load, reload := r.loadRunnable, (func(context.Context, string) (*store.Session, error))(nil)
+	switch {
+	case cmd.Swarm != nil:
+		load, reload = r.loadSwarmParent, r.loadSwarmParent
+	case cmd.Message != "":
+		load, reload = r.loadFollowUpSession, r.loadFollowUpSession
 	}
 	sess, err := load(ctx, sessionID)
 	if err != nil {
 		return Job{}, err
 	}
-	streamer, err := r.streamer(ctx, sess, cmd)
-	if err != nil || streamer == nil {
-		if err == nil {
-			err = fmt.Errorf("%w: no streamer for session %s", ErrExecLoopConfig, sessionID)
+	var streamer provider.Streamer // a swarm job streams nothing
+	if cmd.Swarm == nil {
+		if streamer, err = r.streamer(ctx, sess, cmd); err != nil || streamer == nil {
+			if err == nil {
+				err = fmt.Errorf("%w: no streamer for session %s", ErrExecLoopConfig, sessionID)
+			}
+			return Job{}, err
 		}
-		return Job{}, err
 	}
-	lease, sess, err := r.acquireLease(ctx, sess, followUp)
+	lease, sess, err := r.acquireLease(ctx, sess, reload)
 	if err != nil {
 		return Job{}, leaseRefused(err)
 	}
@@ -202,11 +219,30 @@ func (r *JobRegistry) loadFollowUpSession(ctx context.Context, sessionID string)
 	return sess, nil
 }
 
-// acquireLease takes the session's run lease. A follow-up takes it here, not through AcquireSessionRunLease, which
-// refuses a completed session under the lease: the follow-up re-reads the session under the lease itself and
-// applies its own status rule. A refused lease is *SessionJobBusy, and none is held after any error.
-func (r *JobRegistry) acquireLease(ctx context.Context, sess *store.Session, followUp bool) (*store.RunLease, *store.Session, error) {
-	if !followUp {
+// loadSwarmParent is the session a swarm job can run on: loaded by ID and refused with ErrTerminal unless it is
+// an active root, before any lease is taken; the check is repeated under the lease. A swarm creates children, so
+// a child, a paused session and a terminal one are refused.
+func (r *JobRegistry) loadSwarmParent(ctx context.Context, sessionID string) (*store.Session, error) {
+	sess, err := r.st.GetSession(ctx, sessionID)
+	if err != nil {
+		return nil, err
+	}
+	switch {
+	case sess.ParentID != "":
+		return nil, fmt.Errorf("%w: session %s is a child session", ErrTerminal, sessionID)
+	case sess.Status != "active":
+		return nil, fmt.Errorf("%w: session %s is %s", ErrTerminal, sessionID, sess.Status)
+	}
+	return sess, nil
+}
+
+// acquireLease takes the session's run lease. A follow-up or a swarm job takes it here, not through
+// AcquireSessionRunLease, which refuses a completed session under the lease: it re-reads the session under the
+// lease with reload, its own status rule; a nil reload is the plain run's. A refused lease is *SessionJobBusy,
+// and none is held after any error.
+func (r *JobRegistry) acquireLease(ctx context.Context, sess *store.Session,
+	reload func(context.Context, string) (*store.Session, error)) (*store.RunLease, *store.Session, error) {
+	if reload == nil {
 		return AcquireSessionRunLease(ctx, r.st, sess)
 	}
 	owner, err := session.NewID()
@@ -217,7 +253,7 @@ func (r *JobRegistry) acquireLease(ctx context.Context, sess *store.Session, fol
 	if err != nil {
 		return nil, nil, leaseRefused(fmt.Errorf("run lease: %w", err))
 	}
-	fresh, err := r.loadFollowUpSession(ctx, sess.ID)
+	fresh, err := reload(ctx, sess.ID)
 	if err != nil {
 		_ = lease.Release(context.WithoutCancel(ctx))
 		return nil, nil, err
@@ -328,6 +364,11 @@ func (r *JobRegistry) run(ctx context.Context, live *liveJob, lease *store.RunLe
 	defer close(live.done)
 	defer r.retire(sess.ID, live)
 	defer func() { _ = lease.Release(cctx) }()
+	if cmd.Swarm != nil {
+		res, err := r.swarm(ctx, r.st, sess, cmd.Swarm.Path, cmd.Swarm.Budget)
+		_ = r.settleSwarm(cctx, lease, sess.ID, live.job.JobID, ctx, res, err)
+		return
+	}
 	_, err := RunSessionExecLoop(ctx, r.st, r.dbPath, sess, streamer, r.loopRequest(cmd, lease))
 	if err != nil {
 		_ = r.settle(cctx, lease, sess.ID, context.Cause(ctx))
@@ -364,6 +405,45 @@ func (r *JobRegistry) settle(ctx context.Context, lease ExecLease, sessionID str
 	default:
 		return r.interruptOpenJob(ctx, sessionID, ReasonLoopFailed)
 	}
+}
+
+// settleSwarm records the end of a swarm job with exactly one event, and none when the job's end is already
+// recorded or the lease is no longer held (the next command's reconcile then records it lost). The runner's
+// answer decides: no error is completed accepted, ErrSwarmNotAccepted is completed not accepted, a runner that
+// stopped on a cancelled ctx is interrupted by a shutdown (D6 b2) and cancelled otherwise, and any other error is
+// failed. The parent session is never touched: only an explicit session cancel ends it. jctx is the job's context,
+// whose cause tells a shutdown from a cancel; ctx must be detached from it.
+func (r *JobRegistry) settleSwarm(ctx context.Context, lease ExecLease, sessionID, jobID string, jctx context.Context,
+	res SwarmExecResult, runErr error) error {
+	jobs, err := r.log.Jobs(ctx, sessionID)
+	if err != nil || !openJob(jobs) {
+		return err
+	}
+	if err := lease.Fence(ctx); err != nil {
+		return fmt.Errorf("swarm job on session %s: its lease is no longer held: %w", sessionID, err)
+	}
+	childIDs := make([]string, len(res.Children))
+	for i, c := range res.Children {
+		childIDs[i] = c.Session.ID
+	}
+	payload := map[string]any{"job_id": jobID, "child_ids": childIDs}
+	eventType := TypeSwarmJobCompleted
+	switch {
+	case runErr == nil:
+		payload["accepted"] = true
+	case errors.Is(runErr, ErrSwarmNotAccepted):
+		payload["accepted"] = false
+	case jctx.Err() != nil && errors.Is(context.Cause(jctx), ErrJobShutdown):
+		return r.interruptOpenJob(ctx, sessionID, ReasonShutdown)
+	case jctx.Err() != nil:
+		eventType = TypeSwarmJobCancelled
+	default:
+		eventType = TypeSwarmJobFailed
+	}
+	if _, err := r.appender.Append(ctx, sessionID, session.ActorEngine, eventType, payload); err != nil {
+		return fmt.Errorf("record %s: %w", eventType, err)
+	}
+	return nil
 }
 
 // interruptOpenJob appends session.interrupted, with reason, for the session's open job, when it has one. It
@@ -417,7 +497,7 @@ func (r *JobRegistry) LiveJob(sessionID string) (jobID string, ok bool) {
 
 // Cancel ends the live job jobID of sessionID. The signal is the job's own context, cancelled with the reason
 // `cancelled`: the run's own path writes session.cancelled through a fresh writer once the loop's has closed,
-// never two at once. It returns once the job's end is recorded and its lease and slot are given back, or when ctx
+// never two at once; a swarm job writes swarm.job.cancelled and leaves its session active. It returns once the job's end is recorded and its lease and slot are given back, or when ctx
 // is done, with ctx.Err(); the job still ends. Any other job ID is a no-op answered ErrJobNotFound, and nothing
 // is touched: a job of another session, an unknown ID and a job of this session that is not running are alike.
 // While the registry is shutting down a live job is left to that and answered ErrJobRegistryClosed.

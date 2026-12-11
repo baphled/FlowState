@@ -9,9 +9,10 @@ export interface JobsOptions {
   token?: string;
 }
 
-/** What `run` posts: an optional `message`, sent only when non-empty (absent or empty is a plain run). */
+/** What `run` posts: an optional `message`, sent only when non-empty (absent or empty is a plain run), or a `swarm` (W7b: the absolute manifest `path` and a positive `budget`), which is sent as `{command_id, swarm}` and never with a message. */
 export interface RunInput {
   message?: string;
+  swarm?: { path: string; budget: number };
 }
 
 /** The status of one action in the StateView vocabulary: `idle` from creation and after `reset`, `loading` while its request is in flight (for run and cancel, until the reload that follows has settled too), `error` for a failed one, `ready` once it succeeded. */
@@ -174,13 +175,21 @@ function lane() {
  * controls. `load(id)` reads `GET /sessions/{id}/jobs` (session-jobs, a bare array oldest first)
  * and clears the list when the id changes; a failed load keeps the jobs held. `run(id, {message})`
  * posts to `POST /sessions/{id}/jobs` EXACTLY `{command_id}` or `{command_id, message}`, with a
- * fresh `crypto.randomUUID()` idempotency key per attempt and the message only when non-empty;
+ * `crypto.randomUUID()` idempotency key and the message only when non-empty;
  * `cancel(id, jobId)` posts `{job_id}` as application/json to `POST /sessions/{id}/cancel`. Run
  * succeeds ONLY on 202 and the others on 200: any other status is read only as its error, a
  * success status that is not the pinned one being a protocol failure. Run and cancel end with one
  * reload of the jobs (also after a `notFound` or `conflict` refusal, which leaves the jobs held
  * stale) and stay `loading` until it settled. Each action has its own status and typed error; the
- * token goes only in the Bearer header; nothing is logged. Every call supersedes the previous one
+ * token goes only in the Bearer header; nothing is logged.
+ *
+ * Retry (W4b.2): the store keeps ONE pending command `{sessionId, message, command_id}` while a
+ * run's outcome is unknown: a network failure, any 5xx, a 202 whose body is not JSON or not a valid
+ * job of this session, or any other 2xx. The next run of the same session AND message (or swarm) reuses that
+ * `command_id`, so the server returns the first job instead of starting a second. A definitive
+ * answer (a valid 202, any 4xx, so a 409 `command_conflict` on a reuse surfaces as the typed
+ * conflict), a different message, swarm (path or budget) or session, or `reset()` clears it; a superseded or reset call
+ * keeps nothing. Two different runs never share a `command_id`. Every call supersedes the previous one
  * of its action, a load for another id (and `reset()`) drops every call in flight for the
  * previous one, and a superseded or aborted outcome is discarded: never an error, never written.
  */
@@ -190,6 +199,9 @@ export const useSessionJobsStore = defineStore('session-jobs', () => {
   const runLane = lane();
   const cancelLane = lane();
   let session: string | undefined;
+  /** The run whose outcome is unknown, kept so a retry of the same message reuses its command id. */
+  let pending:
+    { sessionId: string; key: string; commandId: string } | undefined;
 
   /** Ends a run or cancel: the jobs are reloaded once it succeeded or was refused as stale, and the action is `ready` only once that reload settled. */
   async function finish(
@@ -212,6 +224,7 @@ export const useSessionJobsStore = defineStore('session-jobs', () => {
     want: number,
     opts: JobsOptions,
     land: (body: unknown) => void = () => {},
+    settle: (settled: Settled) => void = () => {},
   ): Promise<void> {
     const gen = own.begin();
     return own
@@ -226,7 +239,10 @@ export const useSessionJobsStore = defineStore('session-jobs', () => {
         want,
         land,
       )
-      .then((settled) => finish(own, gen, settled, id, opts));
+      .then((settled) => {
+        settle(settled);
+        return finish(own, gen, settled, id, opts);
+      });
   }
 
   /** Loads the jobs of the session `id`, replacing them; the list is cleared when the id changes, which also drops every call in flight for the previous one. Resolves once this request has settled or been discarded; it never rejects. */
@@ -260,21 +276,50 @@ export const useSessionJobsStore = defineStore('session-jobs', () => {
   /** Starts a durable run of the session `id` with an optional `message`, then reloads its jobs. Resolves once the run and that reload have settled or been discarded; it never rejects. */
   function run(
     id: string,
-    { message }: RunInput = {},
+    { message, swarm }: RunInput = {},
     opts: JobsOptions = {},
   ): Promise<void> {
-    const body: SessionJobRequest = { command_id: crypto.randomUUID() };
-    if (message) body.message = message;
-    return post(runLane, id, 'jobs', body, 202, opts, (accepted) => {
-      const next = job(accepted, id);
-      // Held before the reload, so a failed reload still shows the accepted job (no duplicate run).
-      if (session !== undefined && session !== id) return;
-      session = id;
-      held.value = Object.freeze([
-        ...held.value.filter((item) => item.job_id !== next.job_id),
-        next,
-      ]);
-    });
+    const text = swarm ? '' : (message ?? '');
+    // What identifies the command's payload: a retry of the same one reuses its command id.
+    const key = swarm
+      ? JSON.stringify([swarm.path, swarm.budget])
+      : `m:${text}`;
+    const retry =
+      pending?.sessionId === id && pending.key === key ? pending : undefined;
+    // A different session or message is a definitive change: the old command is forgotten.
+    if (retry === undefined) pending = undefined;
+    const commandId = retry?.commandId ?? crypto.randomUUID();
+    const body: SessionJobRequest = { command_id: commandId };
+    if (swarm) body.swarm = { path: swarm.path, budget: swarm.budget };
+    else if (text) body.message = text;
+    return post(
+      runLane,
+      id,
+      'jobs',
+      body,
+      202,
+      opts,
+      (accepted) => {
+        const next = job(accepted, id);
+        // Held before the reload, so a failed reload still shows the accepted job (no duplicate run).
+        if (session !== undefined && session !== id) return;
+        session = id;
+        held.value = Object.freeze([
+          ...held.value.filter((item) => item.job_id !== next.job_id),
+          next,
+        ]);
+      },
+      (settled) => {
+        // A superseded or reset call keeps nothing; a definitive answer (a valid 202 or a 4xx) clears.
+        if (settled === 'discarded') return;
+        const unknown =
+          typeof settled === 'object' &&
+          (settled.kind === 'network' ||
+            settled.kind === 'protocol' ||
+            settled.kind === 'server');
+        pending = unknown ? { sessionId: id, key, commandId } : undefined;
+      },
+    );
   }
 
   /** Cancels the job `jobId` of the session `id`, then reloads its jobs. The session row cancel answers is not read: the reload is what the controls show. Resolves once the cancel and that reload have settled or been discarded; it never rejects. */
@@ -289,6 +334,7 @@ export const useSessionJobsStore = defineStore('session-jobs', () => {
   /** Forgets the session: every call in flight is aborted and can no longer land, the jobs are dropped and each action returns to `idle`, so a revisit starts with no jobs. */
   function reset(): void {
     session = undefined;
+    pending = undefined;
     held.value = EMPTY;
     loadLane.clear();
     runLane.clear();
