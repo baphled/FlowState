@@ -287,7 +287,7 @@ var _ = Describe("exec.run child environment allowlist", func() {
 		Entry("go sees HOME", "go", "HOME", "/home/someone"),
 		Entry("go sees GOCACHE", "go", "GOCACHE", "/cache/go-build"),
 		Entry("go sees GOMODCACHE", "go", "GOMODCACHE", "/cache/mod"),
-		Entry("go sees GOTOOLCHAIN", "go", "GOTOOLCHAIN", "go1.26.11"),
+		Entry("go sees GOTOOLCHAIN", "go", "GOTOOLCHAIN", "go1.26.12"),
 		Entry("go sees a GOPROXY without userinfo", "go", "GOPROXY", "https://proxy.golang.org,direct"),
 		Entry("make sees HOME", "make", "HOME", "/home/someone"),
 		Entry("make sees GOCACHE", "make", "GOCACHE", "/cache/go-build"),
