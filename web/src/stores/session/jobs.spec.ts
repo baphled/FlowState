@@ -317,6 +317,109 @@ describe('session jobs store', () => {
     });
   });
 
+  describe('Given a run whose outcome is unknown', () => {
+    /** The command_id of the i-th POST (the reloads between them are skipped). */
+    const cmd = (i: number): unknown =>
+      JSON.parse(
+        String(server.requests.filter((r) => r.method === 'POST')[i]?.body),
+      ).command_id;
+    const UNKNOWN: [string, Reply][] = [
+      ['a network failure', { reject: new TypeError('down') }],
+      ['a 503', failure(503)],
+      ['a 202 that is not JSON', { status: 202, body: 'not json' }],
+      [
+        'a 202 of another session',
+        { status: 202, body: JSON.stringify(job('j1', 'accepted', 's2')) },
+      ],
+      ['a 200', { status: 200, body: ACCEPTED }],
+    ];
+    it.each(UNKNOWN)(
+      'retries with the same command_id after %s',
+      async (_n, reply) => {
+        await ran([reply], 'run');
+        server.queue.push(...ok('run'));
+        await useSessionJobsStore().run('s1');
+        expect(cmd(1)).toBe(cmd(0));
+      },
+    );
+    it('retries with the same message after a failure', async () => {
+      await ran([failure(503)], 'run', 's1', {}, { message: 'hi' });
+      server.queue.push(...ok('run'));
+      await useSessionJobsStore().run('s1', { message: 'hi' });
+      expect(cmd(1)).toBe(cmd(0));
+    });
+    it.each([
+      ['a 202', ok('run')],
+      ['a 409', [failure(409, 'command_conflict'), NONE]],
+      ['a 404', [failure(404), NONE]],
+      ['a 400', [failure(400)]],
+    ] as [string, Reply[]][])(
+      'posts a new command_id after %s',
+      async (_n, first) => {
+        await ran([failure(503)], 'run');
+        server.queue.push(...first);
+        const s = useSessionJobsStore();
+        await s.run('s1');
+        server.queue.push(...ok('run'));
+        await s.run('s1');
+        expect(cmd(2)).not.toBe(cmd(1));
+      },
+    );
+    it('uses the first command_id on a reuse answered by a 409', async () => {
+      await ran([failure(503)], 'run');
+      server.queue.push(failure(409, 'command_conflict'), NONE);
+      const s = useSessionJobsStore();
+      await s.run('s1');
+      expect([cmd(1), s.runError?.kind]).toEqual([cmd(0), 'conflict']);
+    });
+    it('posts a new command_id for a different message', async () => {
+      await ran([failure(503)], 'run', 's1', {}, { message: 'a' });
+      server.queue.push(...ok('run'));
+      await useSessionJobsStore().run('s1', { message: 'b' });
+      expect(cmd(1)).not.toBe(cmd(0));
+    });
+    it('posts a new command_id for a different session', async () => {
+      await ran([failure(503)], 'run');
+      server.queue.push(
+        { status: 202, body: JSON.stringify(job('j9', 'accepted', 's2')) },
+        list(),
+      );
+      await useSessionJobsStore().run('s2');
+      expect(cmd(1)).not.toBe(cmd(0));
+    });
+    it('drops the pending command on reset', async () => {
+      const s = await ran([failure(503)], 'run');
+      s.reset();
+      server.queue.push(...ok('run'));
+      await s.run('s1');
+      expect(cmd(1)).not.toBe(cmd(0));
+    });
+    it('keeps nothing from a superseded call', async () => {
+      const s = useSessionJobsStore();
+      server.queue.push({ late: true });
+      const first = s.run('s1');
+      server.queue.push(failure(503));
+      await s.run('s1');
+      server.answer(0, 503, '');
+      await first;
+      // The second (kept) 503 is the pending one; the superseded first changed nothing.
+      server.queue.push(...ok('run'));
+      await s.run('s1');
+      expect(cmd(2)).toBe(cmd(1));
+    });
+    it('keeps nothing from a call reset in flight', async () => {
+      const s = useSessionJobsStore();
+      server.queue.push({ late: true });
+      const first = s.run('s1');
+      s.reset();
+      server.answer(0, 503, '');
+      await first;
+      server.queue.push(...ok('run'));
+      await s.run('s1');
+      expect(cmd(1)).not.toBe(cmd(0));
+    });
+  });
+
   describe('Given a token', () => {
     it.each(TOKENS)('%s: %j only as Authorization', async (a, token, auth) => {
       await ran(ok(a), a, 's1', { token });
