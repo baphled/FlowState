@@ -1,8 +1,10 @@
 import copy
 import json
 import os
+import re
 import tempfile
 import unittest
+from scripts.reconcile_evidence import RECORD_TYPE
 from scripts.reconcile_config import ReconcileError, load_config, parse_config
 
 VALID = {
@@ -222,6 +224,23 @@ class LoadConfigTest(unittest.TestCase):
         root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
         config = load_config(os.path.join(root, "reconcile.json"))
         self.assertEqual(config.pr_only_contexts, ("flowstate/merge-admission",))
+
+    def test_repository_config_carries_the_factory_rules(self):
+        root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        with open(os.path.join(root, "reconcile.json"), encoding="utf-8") as handle:
+            data = json.load(handle)
+        plan = data["plan"]
+        groups = tuple(re.compile(plan[key]).groups for key in ("id", "section", "heading"))
+        self.assertEqual((data["evidence_type"], groups), (RECORD_TYPE, (1, 0, 1)))
+
+    def test_repository_plan_patterns_match_the_gate_ids(self):
+        root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        with open(os.path.join(root, "reconcile.json"), encoding="utf-8") as handle:
+            plan = json.load(handle)["plan"]
+        text = "---\nid: PLAN-X-001\n---\n## 9. Packets\n### SW1.1 \u2014 One\n## 10. Next\n### Z9 \u2014 Out\n"
+        section = re.search(plan["section"], text)[0]
+        self.assertEqual((re.search(plan["id"], text)[1], re.findall(plan["heading"], section)),
+                         ("PLAN-X-001", ["SW1.1"]))
 
 
 if __name__ == "__main__":
