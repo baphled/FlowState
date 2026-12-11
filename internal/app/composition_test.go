@@ -302,6 +302,29 @@ var _ = Describe("CancelSession", func() {
 		Expect(events[len(events)-1].Type).To(Equal("session.cancelled"))
 	})
 
+	Context("while another writer holds the session", func() {
+		var st *store.Store
+		var id string
+		var err error
+		BeforeEach(func() {
+			st = mustStore()
+			root, cerr := CreateSession(context.Background(), st, "p", "m", DefaultHarness, "sha", "task")
+			if cerr != nil {
+				panic(cerr)
+			}
+			id = root.ID
+			w, werr := st.NewEventWriter(context.Background(), id)
+			if werr != nil {
+				panic(werr)
+			}
+			DeferCleanup(func() { _ = w.Close() })
+			_, err = CancelSession(context.Background(), st, id)
+		})
+		It("answers store.ErrSessionBusy", func() { Expect(err).To(MatchError(store.ErrSessionBusy)) })
+		It("maps to session_busy", func() { Expect(ErrorCode(err)).To(Equal(CodeSessionBusy)) })
+		It("leaves the session active", func() { Expect(statusOf(st, id)).To(Equal("active")) })
+	})
+
 	It("keeps a terminal session's own error", func() {
 		st, _, childID := failingSettleStore()
 		if _, err := CancelSession(context.Background(), st, childID); !errors.Is(err, ErrReservationSettle) {

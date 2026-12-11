@@ -7,7 +7,8 @@ CONTEXTS = ("hook", "ci", "runner", "merge_script")
 SOURCES = ("ls-remote", "api")
 REQUIRED = ("repo", "remote", "integration_branch", "release_branch", "resolve_modes")
 OPTIONAL = {"ttl_seconds": 900, "retry": 1, "protected_globs": (), "plan_approval_public_key": "",
-            "activation_ref": "", "system_one_model": "", "release_sensitive_paths": (), "pr_only_contexts": ()}
+            "activation_ref": "", "system_one_model": "", "release_sensitive_paths": (), "pr_only_contexts": (),
+            "evidence_type": "", "plan": {}}
 FILE_KEYS = ("protected_globs", "plan_approval_public_key", "activation_ref", "system_one_model",
              "release_sensitive_paths")
 REPO = re.compile(r"(?!\.{1,2}/)[A-Za-z0-9_.-]+/(?!\.{1,2}$)[A-Za-z0-9_.-]+")

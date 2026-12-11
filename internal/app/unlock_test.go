@@ -525,3 +525,30 @@ var _ = Describe("UnlockSession", func() {
 		})
 	})
 })
+
+var _ = Describe("UnlockSession terminal set after a reopen", func() {
+	var f *unlockFixture
+	BeforeEach(func() {
+		f = newUnlockFixture()
+		f.seed("run:dead", 3, thisMachine(), "box", 77)
+		mustCompleteSession(f.ctx, f.st, f.id)
+	})
+
+	It("appends no event to a completed session", func() {
+		_, _ = UnlockSession(f.ctx, f.st, f.id, true)
+		Expect(f.unlockedEvents()).To(BeEmpty())
+	})
+
+	It("deletes the row of a completed session", func() {
+		_, _ = UnlockSession(f.ctx, f.st, f.id, true)
+		_, ok := f.leaseRow()
+		Expect(ok).To(BeFalse())
+	})
+
+	It("appends the audit event to the reopened (active) session", func() {
+		mustReopenSession(f.ctx, f.st, f.id)
+		r, err := UnlockSession(f.ctx, f.st, f.id, true)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(r.EventAppended).To(BeTrue())
+	})
+})

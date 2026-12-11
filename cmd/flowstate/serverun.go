@@ -44,7 +44,7 @@ func withJobPorts(p server.Ports, st *app.Store, fl *flags) (server.Ports, *app.
 		}
 		return out, nil
 	}
-	p.CancelJob = func(ctx context.Context, id, jobID string) (server.Session, error) {
+	cancelJob := func(ctx context.Context, id, jobID string) (server.Session, error) {
 		// Cancel returns once the job's end is recorded; the row is read after that, so it already reads cancelled.
 		if err := serveJobError(jobs.Cancel(ctx, id, jobID)); err != nil {
 			return server.Session{}, err
@@ -54,6 +54,21 @@ func withJobPorts(p server.Ports, st *app.Store, fl *flags) (server.Ports, *app.
 			return server.Session{}, err
 		}
 		return serveSession(*sess), nil
+	}
+	p.CancelJob = cancelJob
+	// A cancel with no job id ends the session's live job the way the job_id form does; with none live, or when
+	// the job ended first (ErrJobNotFound), it is the composed port's whole-session cancel, unchanged.
+	base := p.CancelSession
+	p.CancelSession = func(ctx context.Context, id string) (server.Session, error) {
+		jobID, live := jobs.LiveJob(id)
+		if !live {
+			return base(ctx, id)
+		}
+		sess, err := cancelJob(ctx, id, jobID)
+		if errors.Is(err, app.ErrJobNotFound) {
+			return base(ctx, id)
+		}
+		return sess, err
 	}
 	return p, jobs
 }

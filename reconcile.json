@@ -1,6 +1,12 @@
 {
   "activation_ref": "dropbox:/FlowState/Metadata/attempts/2026-12-02-sdlc-activate1/activation.json",
+  "evidence_type": "flowstate-reconciliation-v1",
   "integration_branch": "next",
+  "plan": {
+    "heading": "(?m)^### ([A-Z][A-Z0-9]*[0-9]+[a-z]?(?:\\.[0-9]+)?) \\u2014 ",
+    "id": "(?m)^id: (PLAN-[A-Z][A-Z0-9-]*-[0-9]{3})$",
+    "section": "(?ms)^## 9\\. .*(?=^## 10\\. )"
+  },
   "plan_approval_public_key": "6fb1f441896777336a174db186520ca585e29d95968851c708a19c667a2f8f15",
   "pr_only_contexts": [
     "flowstate/merge-admission"

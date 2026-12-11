@@ -13,6 +13,14 @@
  * jobs every 2000 ms (cleared when no job is active, on an id change and on unmount); each store
  * failure (load, run, cancel) is one `role="alert"`. When the active job goes from present to
  * absent `jobEnded` is emitted ONCE (a reset is not an end), so the page reloads its detail.
+ *
+ * Follow-up (W9, the R1d rule): a non-empty message is a conversational follow-up. `cancelled` and
+ * `failed` sessions disable Run; a `completed` root enables it only while the message is non-empty
+ * (a plain run of it stays refused); a `completed` child disables it; an `active` or `paused` root
+ * keeps it enabled (a message there is a follow-up); an `active` or `paused` child keeps it enabled
+ * for a plain run only, its message box disabled because the server refuses a child's follow-up.
+ * A hint tied to the box by `aria-describedby` says which applies. When the run was accepted the
+ * message is cleared and `runAccepted` is emitted ONCE; on a failure the typed text stays.
  */
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 import BaseButton from '../../components/BaseButton.vue';
@@ -26,15 +34,17 @@ interface Props {
   sessionStatus: string;
   /** The bearer token sent as `Authorization: Bearer` when set; nothing is sent while it is unset. */
   token?: string;
+  /** The session's parent id: non-empty for a child session, which never takes a follow-up. */
+  parentId?: string;
 }
 
 /** The events RunControls emits. */
 interface Emits {
+  /** Emitted once when a run (or follow-up) was accepted and the jobs reloaded after it. */
+  runAccepted: [];
   /** Emitted once when the active job is gone after having been present. */
   jobEnded: [];
 }
-
-const TERMINAL = new Set(['completed', 'cancelled', 'failed']);
 
 const REFRESH_MS = 2000;
 
@@ -45,10 +55,32 @@ const store = useSessionJobsStore();
 /** The typed optional message of the next run; an empty one is a plain run. */
 const message = ref('');
 
-/** Whether the Run button is natively disabled: a job is active, or the session is terminal. */
-const runDisabled = computed(
-  () => store.active !== null || TERMINAL.has(props.sessionStatus),
-);
+/** Whether the session is a child, which the server never lets take a follow-up. */
+const child = computed(() => (props.parentId ?? '') !== '');
+
+/** Whether the message box is disabled: a child never takes a follow-up. */
+const messageDisabled = computed(() => child.value);
+
+/** Whether the message is a follow-up to send: typed, and the box takes one. */
+const followUp = computed(() => !messageDisabled.value && message.value !== '');
+
+/** Whether the Run button is natively disabled: a job is active, the session is cancelled, failed or a completed child, or a completed root has no message to continue it with. */
+const runDisabled = computed(() => {
+  if (store.active !== null) return true;
+  const status = props.sessionStatus;
+  if (status === 'cancelled' || status === 'failed') return true;
+  if (status === 'completed') return child.value || !followUp.value;
+  return false;
+});
+
+/** The id of the hint the message box is described by. */
+const HINT_ID = 'run-message-hint';
+
+/** The kind of hint to show: how a follow-up applies to this session, or none. */
+const hint = computed(() => {
+  if (child.value) return 'child';
+  return props.sessionStatus === 'completed' ? 'continue' : '';
+});
 
 /** The failures to show, one alert each: those the store holds. */
 const failures = computed(() =>
@@ -75,12 +107,17 @@ function schedule(): void {
 }
 
 /** Starts a run of the current session with the typed message and the configured token. */
-function start(): void {
-  void store.run(
+async function start(): Promise<void> {
+  if (runDisabled.value || store.runStatus === 'loading') return;
+  await store.run(
     props.sessionId,
-    { message: message.value },
+    { message: messageDisabled.value ? '' : message.value },
     { token: props.token },
   );
+  // Only a run the store settled ready (after its reload) was accepted: a failure keeps the text.
+  if (store.runStatus !== 'ready') return;
+  message.value = '';
+  emit('runAccepted');
 }
 
 /** Cancels the active job of the current session with the configured token. */
@@ -129,7 +166,19 @@ onUnmounted(() => {
   <div>
     <div data-control="run">
       <label for="run-message">Message (optional)</label>
-      <textarea id="run-message" v-model="message"></textarea>
+      <textarea
+        id="run-message"
+        v-model="message"
+        :disabled="messageDisabled"
+        :aria-describedby="hint === '' ? undefined : HINT_ID"
+      ></textarea>
+      <p v-if="hint !== ''" :id="HINT_ID" :data-hint="hint">
+        {{
+          hint === 'child'
+            ? 'A child session cannot take a follow-up.'
+            : 'A message continues this session.'
+        }}
+      </p>
       <BaseButton
         :disabled="runDisabled"
         :loading="store.runStatus === 'loading'"

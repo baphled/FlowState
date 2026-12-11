@@ -1,10 +1,14 @@
 """Exercise actual committed diffs, including common size-count bypasses."""
+import json
 import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import pr_size  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / 'scripts/pr_size.py'
@@ -62,26 +66,118 @@ class PRSize(unittest.TestCase):
             self.write(str(number), '')
         self.check(1)
 
-    def test_only_additions_count_in_a_replacement(self):
+    def test_an_equal_size_replacement_counts_zero_lines(self):
         self.write('source.go', 'old\n' * (CI_MAX_LINES // 2 + 1))
         self.git('add', '-A'); self.git('commit', '-qm', 'fixture old content')
         self.base = self.git('rev-parse', 'HEAD').strip()
         self.write('source.go', 'new\n' * (CI_MAX_LINES // 2 + 1))
         self.check(0)
 
-    def test_pure_deletion_is_free_above_the_budget(self):
+    def test_pure_deletion_above_the_budget_counts_zero_lines(self):
         self.write('doomed.go', 'line\n' * (CI_MAX_LINES + 1))
         self.git('add', '-A'); self.git('commit', '-qm', 'fixture doomed file')
         self.base = self.git('rev-parse', 'HEAD').strip()
         (self.root / 'doomed.go').unlink()
         self.check(0)
 
-    def test_deletion_at_the_line_boundary_passes(self):
+    def test_deletion_at_the_line_budget_counts_zero_lines(self):
         self.write('doomed.go', 'line\n' * CI_MAX_LINES)
         self.git('add', '-A'); self.git('commit', '-qm', 'fixture doomed file')
         self.base = self.git('rev-parse', 'HEAD').strip()
         (self.root / 'doomed.go').unlink()
         self.check(0)
+
+    def commit_base(self):
+        self.git('add', '-A'); self.git('commit', '-qm', 'fixture old content')
+        self.base = self.git('rev-parse', 'HEAD').strip()
+
+    def totals(self, expected_exit):
+        return json.loads(self.check(expected_exit).stdout)['totals']
+
+    def test_net_lines_in_one_file(self):
+        self.write('a.go', 'old\n' * 200)
+        self.commit_base()
+        self.write('a.go', 'new\n' * 700)
+        totals = self.totals(0)
+        self.assertEqual(totals['changed_lines'], 500)
+        self.assertEqual(totals['changed_bytes'], 2800)
+
+    def test_net_lines_are_pr_wide_not_per_file(self):
+        self.write('gone.go', 'old\n' * 200)
+        self.commit_base()
+        (self.root / 'gone.go').unlink()
+        self.write('new.go', 'new\n' * 700)
+        self.assertEqual(self.totals(0)['changed_lines'], 500)
+
+    def test_net_lines_at_the_boundary_pass(self):
+        self.write('a.go', 'old\n' * 200)
+        self.commit_base()
+        self.write('a.go', 'new\n' * 800)
+        self.assertEqual(self.totals(0)['changed_lines'], 600)
+
+    def test_net_lines_one_over_the_boundary_fail(self):
+        self.write('a.go', 'old\n' * 200)
+        self.commit_base()
+        self.write('a.go', 'new\n' * 801)
+        self.assertEqual(self.totals(1)['changed_lines'], 601)
+
+    def test_net_lines_never_go_negative(self):
+        self.write('a.go', 'old\n' * 500)
+        self.commit_base()
+        self.write('a.go', 'new\n' * 100)
+        self.assertEqual(self.totals(0)['changed_lines'], 0)
+
+    def test_pure_deletion_reports_zero(self):
+        self.write('a.go', 'old\n' * 50)
+        self.commit_base()
+        (self.root / 'a.go').unlink()
+        totals = self.totals(0)
+        self.assertEqual((totals['changed_lines'], totals['changed_bytes']), (0, 0))
+
+    def test_replacement_counts_zero_lines_and_the_new_bytes(self):
+        self.write('a.go', 'old\n' * 300)
+        self.commit_base()
+        self.write('a.go', 'brand new\n' * 300)
+        totals = self.totals(0)
+        self.assertEqual((totals['changed_lines'], totals['changed_bytes']), (0, 3000))
+
+    def test_rename_without_edits_reports_zero(self):
+        self.write('before.go', 'line\n' * 50)
+        self.commit_base()
+        (self.root / 'before.go').rename(self.root / 'after.go')
+        totals = self.totals(0)
+        self.assertEqual((totals['changed_lines'], totals['files']), (0, 2))
+
+    def test_byte_cap_fails_even_at_net_zero_lines(self):
+        self.write('a.go', 'o' * 10 + '\n')
+        self.commit_base()
+        self.write('a.go', 'n' * (128 * 1024) + '\n')
+        totals = self.totals(1)
+        self.assertEqual(totals['changed_lines'], 0)
+        self.assertGreater(totals['changed_bytes'], 128 * 1024)
+
+    def test_binary_counts_new_bytes_only(self):
+        self.write('f.bin', b'\0' * 100)
+        self.commit_base()
+        self.write('f.bin', b'\0' * 50)
+        totals = self.totals(0)
+        self.assertEqual((totals['changed_lines'], totals['changed_bytes']), (0, 50))
+
+    def test_measure_live_matches_measure_on_the_committed_change(self):
+        self.write('a.go', 'old\n' * 200)
+        self.write('gone.go', 'old\n' * 30)
+        self.commit_base()
+        (self.root / 'gone.go').unlink()
+        self.write('a.go', 'new\n' * 700)
+        self.write('fresh.go', 'x\n' * 5)
+        cwd = os.getcwd()
+        os.chdir(self.root)
+        self.addCleanup(os.chdir, cwd)
+        live = pr_size.measure_live(self.base)
+        self.git('add', '-A'); self.git('commit', '-qm', 'fixture candidate')
+        committed = pr_size.measure(self.base, self.git('rev-parse', 'HEAD').strip())
+        self.assertEqual(live, committed)
+        self.assertEqual(live['changed_lines'], 475)
 
     def test_test_docs_lockfiles_and_attributes_cannot_hide_lines(self):
         for path in ('unit_test.go', 'guide.md', 'go.sum', 'deps.lock'):
@@ -89,21 +185,21 @@ class PRSize(unittest.TestCase):
         self.write('.gitattributes', '* -diff\n')
         self.check(1)
 
-    def test_a_rename_counts_only_its_additions(self):
+    def test_a_rename_without_edits_counts_zero_lines(self):
         self.write('before.go', 'line\n' * (CI_MAX_LINES // 2 + 1))
         self.git('add', '-A'); self.git('commit', '-qm', 'fixture before move')
         self.base = self.git('rev-parse', 'HEAD').strip()
         (self.root / 'before.go').rename(self.root / 'after.go')
         self.check(0)
 
-    def test_deleting_a_large_binary_is_free(self):
+    def test_deleting_a_large_binary_adds_no_bytes(self):
         self.write('fixture.bin', b'\0' * 131073)
         self.git('add', '-A'); self.git('commit', '-qm', 'fixture binary')
         self.base = self.git('rev-parse', 'HEAD').strip()
         (self.root / 'fixture.bin').unlink()
         self.check(0)
 
-    def test_deleting_a_large_text_file_is_free_in_bytes(self):
+    def test_deleting_a_large_text_file_adds_no_bytes(self):
         self.write('big.go', ('x' * 99 + '\n') * 1400)
         self.git('add', '-A'); self.git('commit', '-qm', 'fixture big text')
         self.base = self.git('rev-parse', 'HEAD').strip()

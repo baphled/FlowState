@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -159,9 +160,22 @@ func leaseFree(st *store.Store, sessionID string) error {
 
 // tapAppender is the store's appender behind a tap: it notes every event asked of it and fails the type fail names.
 type tapAppender struct {
-	st   *store.Store
-	fail string
-	seen []string
+	st        *store.Store
+	fail      string
+	seen      []string
+	reopenErr error // when set, Reopen answers it and writes nothing: a session that stopped being completed
+}
+
+// Reopen notes the event and fails the type fail names, or answers reopenErr, before the store's own reopen.
+func (a *tapAppender) Reopen(ctx context.Context, sessionID, actor, eventType string, payload any) (int64, error) {
+	a.seen = append(a.seen, "reopen:"+eventType)
+	if a.reopenErr != nil {
+		return 0, a.reopenErr
+	}
+	if eventType == a.fail {
+		return 0, errors.New("append failed: " + eventType)
+	}
+	return storeJobAppender{st: a.st}.Reopen(ctx, sessionID, actor, eventType, payload)
 }
 
 func (a *tapAppender) Append(ctx context.Context, sessionID, actor, eventType string, payload any) (int64, error) {
@@ -284,7 +298,7 @@ var _ = Describe("JobRegistry", func() {
 			Expect(ErrorCode(err)).To(Equal(code))
 		},
 		Entry("that is invalid", SessionExecLoopRequest{}, JobCommand{}, CodeUsage),
-		Entry("that carries a message, the follow-up turn R1d serves", SessionExecLoopRequest{}, JobCommand{CommandID: "c1", Message: "again"}, CodeUsage),
+		Entry("that carries a message over the bound", SessionExecLoopRequest{}, JobCommand{CommandID: "c1", Message: strings.Repeat("m", MaxJobMessageChars+1)}, CodeUsage),
 		Entry("when its loop needs an allowlist and has none, instead of falling back to the text turn", SessionExecLoopRequest{RequireAllowlist: true}, JobCommand{CommandID: "c1"}, CodeUsage),
 	)
 	Context("with a streamer resolver that answers none", func() {
@@ -955,4 +969,499 @@ type asLeft struct {
 
 func stateOf(st *store.Store, reg *JobRegistry, sessionID string) asLeft {
 	return asLeft{statusOf(st, sessionID), len(must(st.Replay(jobBG, sessionID))), reg.InUse()}
+}
+
+// logTypes is a session's event types in log order.
+func logTypes(st *store.Store, sessionID string) []string {
+	var types []string
+	for _, e := range must(st.Replay(jobBG, sessionID)) {
+		types = append(types, e.Type)
+	}
+	return types
+}
+
+// userContents is the content of a session's user.message events, in log order.
+func userContents(st *store.Store, sessionID string) []string {
+	var found []string
+	for _, e := range eventsOfType(st, sessionID, TypeUserMessage) {
+		found = append(found, payloadFieldText(e.PayloadJSON, "content"))
+	}
+	return found
+}
+
+// followUp is the command c with a message.
+func followUp(c, message string) JobCommand { return JobCommand{CommandID: c, Message: message} }
+
+// scriptedStreams answers the first stream it is asked for with first and every later one with jobDone.
+func scriptedStreams(first [][]provider.StreamEvent) func() provider.Streamer {
+	asked := 0
+	return func() provider.Streamer {
+		asked++
+		if asked == 1 {
+			return &execLoopStreamer{turns: first}
+		}
+		return doneFact()
+	}
+}
+
+var _ = Describe("JobRegistry.LiveJob (PLAN-RUN-001 R1h)", func() {
+	var (
+		st      *store.Store
+		sess    *store.Session
+		reg     *JobRegistry
+		release chan struct{}
+		letGo   func()
+		entered chan struct{}
+	)
+	BeforeEach(func() {
+		st = must(store.OpenMemory())
+		DeferCleanup(func() { _ = st.Close() })
+		sess = jobSeed(st)
+		release, entered = make(chan struct{}), make(chan struct{}, 1)
+		letGo = sync.OnceFunc(func() { close(release) })
+		reg = jobs(st, JobRegistryConfig{}, func() provider.Streamer { return &heldStream{in: entered, release: release} })
+		DeferCleanup(letGo) // before the registry's Shutdown, so a held run still ends
+	})
+	It("reports no live job before a command is accepted", func() {
+		_, ok := reg.LiveJob(sess.ID)
+		Expect(ok).To(BeFalse())
+	})
+	Context("while a job runs", func() {
+		var job Job
+		BeforeEach(func() {
+			job = must(reg.Accept(jobBG, sess.ID, JobCommand{CommandID: "c1"}))
+			select {
+			case <-entered:
+			case <-time.After(10 * time.Second):
+				panic("the job never reached its stream")
+			}
+		})
+		It("reports the job's id", func() {
+			id, _ := reg.LiveJob(sess.ID)
+			Expect(id).To(Equal(job.JobID))
+		})
+		It("reports ok", func() {
+			_, ok := reg.LiveJob(sess.ID)
+			Expect(ok).To(BeTrue())
+		})
+		It("reports no live job for another session", func() {
+			_, ok := reg.LiveJob("another")
+			Expect(ok).To(BeFalse())
+		})
+		It("reports no live job once the job ended", func() {
+			letGo()
+			check(reg.wait(jobBG))
+			_, ok := reg.LiveJob(sess.ID)
+			Expect(ok).To(BeFalse())
+		})
+	})
+})
+
+var _ = Describe("JobRegistry follow-up (PLAN-RUN-001 R1d)", func() {
+	var (
+		st   *store.Store
+		sess *store.Session
+		reg  *JobRegistry
+	)
+	// settle runs reg's jobs to their end.
+	settle := func() { check(reg.wait(jobBG)) }
+	// finishFirst runs the seed session's first job to its end, on the registry already built.
+	finishFirst := func() { must(reg.Accept(jobBG, sess.ID, JobCommand{CommandID: "c0"})); settle() }
+	BeforeEach(func() {
+		st = must(store.OpenMemory())
+		DeferCleanup(func() { _ = st.Close() })
+		sess = jobSeed(st)
+	})
+
+	Describe("on a completed root session", func() {
+		var (
+			shared *execLoopStreamer
+			job    Job
+		)
+		BeforeEach(func() {
+			shared = &execLoopStreamer{turns: [][]provider.StreamEvent{jobDone[0], jobDone[0]}}
+			reg = jobs(st, JobRegistryConfig{}, func() provider.Streamer { return shared })
+			finishFirst()
+			job = must(reg.Accept(jobBG, sess.ID, followUp("c1", "and then?")))
+			settle()
+		})
+		It("appends one user.message with the text", func() { Expect(userContents(st, sess.ID)).To(Equal([]string{"and then?"})) })
+		It("marks the message as a follow-up", func() {
+			Expect(eventsOfType(st, sess.ID, TypeUserMessage)[0].PayloadJSON).To(MatchJSON(`{"content":"and then?","follow_up":true}`))
+		})
+		It("records the user.message after job.accepted, as the turn's first events", func() {
+			Expect(logTypes(st, sess.ID)[len(logTypes(st, sess.ID))-5:]).To(Equal([]string{
+				TypeJobAccepted, TypeUserMessage, TypeAssistantDelta, TypeAssistantMessage, TypeTurnEnd}))
+		})
+		It("ends the turn completed again", func() { Expect(statusOf(st, sess.ID)).To(Equal("completed")) })
+		It("ends the job completed", func() { Expect(jobOf(st, sess.ID, job.JobID).State).To(Equal(JobCompleted)) })
+		It("sends the follow-up to the provider after the earlier answer", func() {
+			Expect(shared.reqs[1].Messages[len(shared.reqs[1].Messages)-1]).To(Equal(provider.Message{Role: "user", Content: "and then?"}))
+		})
+		It("gives back the slot", func() { Expect(reg.InUse()).To(BeZero()) })
+		It("gives back the run lease", func() { Expect(leaseFree(st, sess.ID)).To(Succeed()) })
+		It("answers a duplicate command with the same job", func() {
+			Expect(must(reg.Accept(jobBG, sess.ID, followUp("c1", "and then?"))).JobID).To(Equal(job.JobID))
+		})
+		It("appends one user.message for a duplicate command", func() {
+			must(reg.Accept(jobBG, sess.ID, followUp("c1", "and then?")))
+			settle()
+			Expect(userContents(st, sess.ID)).To(HaveLen(1))
+		})
+		It("runs no second turn for a retry after the ack", func() {
+			must(reg.Accept(jobBG, sess.ID, followUp("c1", "and then?")))
+			settle()
+			Expect(shared.reqs).To(HaveLen(2))
+		})
+		It("refuses the same command_id with a changed message", func() {
+			_, err := reg.Accept(jobBG, sess.ID, followUp("c1", "something else"))
+			Expect(err).To(MatchError(ErrCommandConflict))
+		})
+		It("leaves one user.message after a refused changed message", func() {
+			_, _ = reg.Accept(jobBG, sess.ID, followUp("c1", "something else"))
+			Expect(userContents(st, sess.ID)).To(Equal([]string{"and then?"}))
+		})
+		It("gives a reader that saw the completed frame the new turn's events once", func() {
+			var after []string
+			cursor := int64(0)
+			for _, e := range must(st.Replay(jobBG, sess.ID)) {
+				if e.Type == TypeUserMessage {
+					break
+				}
+				cursor = e.Seq
+			}
+			for _, e := range must(st.Replay(jobBG, sess.ID)) {
+				if e.Seq > cursor && e.Type == TypeTurnEnd {
+					after = append(after, e.Type)
+				}
+			}
+			Expect(after).To(HaveLen(1))
+		})
+	})
+
+	It("holds the session active while the follow-up turn runs", func() {
+		reg = jobs(st, JobRegistryConfig{}, func() provider.Streamer { return &heldStream{} })
+		check(st.UpdateSessionStatus(jobBG, sess.ID, "completed"))
+		must(reg.Accept(jobBG, sess.ID, followUp("c1", "again")))
+		Expect(statusOf(st, sess.ID)).To(Equal("active"))
+	})
+	It("takes the slot for a follow-up that is running", func() {
+		reg = jobs(st, JobRegistryConfig{}, func() provider.Streamer { return &heldStream{} })
+		check(st.UpdateSessionStatus(jobBG, sess.ID, "completed"))
+		must(reg.Accept(jobBG, sess.ID, followUp("c1", "again")))
+		Expect(reg.InUse()).To(Equal(1))
+	})
+	It("keeps the run lease for a follow-up that is running", func() {
+		reg = jobs(st, JobRegistryConfig{}, func() provider.Streamer { return &heldStream{} })
+		check(st.UpdateSessionStatus(jobBG, sess.ID, "completed"))
+		must(reg.Accept(jobBG, sess.ID, followUp("c1", "again")))
+		Expect(leaseFree(st, sess.ID)).To(MatchError(store.ErrSessionBusy))
+	})
+
+	DescribeTable("replays a follow-up equal to the first task as a message",
+		func(status string) {
+			shared := &execLoopStreamer{turns: [][]provider.StreamEvent{jobDone[0], jobDone[0]}}
+			reg = jobs(st, JobRegistryConfig{}, func() provider.Streamer { return shared })
+			if status == "completed" {
+				finishFirst()
+			}
+			must(reg.Accept(jobBG, sess.ID, followUp("c1", "do the thing")))
+			settle()
+			last := shared.reqs[len(shared.reqs)-1].Messages
+			Expect(last[len(last)-1]).To(Equal(provider.Message{Role: "user", Content: "do the thing"}))
+		},
+		Entry("on the completed branch", "completed"),
+		Entry("on the active branch", "active"),
+	)
+	DescribeTable("records the follow-up marker and one message",
+		func(status string) {
+			reg = newJobs(st, SessionExecLoopRequest{}, jobDone...)
+			if status == "completed" {
+				finishFirst()
+			}
+			must(reg.Accept(jobBG, sess.ID, followUp("c1", "do the thing")))
+			settle()
+			Expect(eventsOfType(st, sess.ID, TypeUserMessage)[0].PayloadJSON).To(MatchJSON(`{"content":"do the thing","follow_up":true}`))
+		},
+		Entry("on the completed branch", "completed"),
+		Entry("on the active branch", "active"),
+	)
+	It("yields one user.message for a follow-up on an active session", func() {
+		reg = newJobs(st, SessionExecLoopRequest{}, jobDone...)
+		must(reg.Accept(jobBG, sess.ID, followUp("c1", "now this")))
+		settle()
+		Expect(userContents(st, sess.ID)).To(Equal([]string{"now this"}))
+	})
+	It("ends an active session's follow-up turn completed", func() {
+		reg = newJobs(st, SessionExecLoopRequest{}, jobDone...)
+		must(reg.Accept(jobBG, sess.ID, followUp("c1", "now this")))
+		settle()
+		Expect(statusOf(st, sess.ID)).To(Equal("completed"))
+	})
+
+	Context("on a paused root session", func() {
+		BeforeEach(func() {
+			reg = jobs(st, JobRegistryConfig{Loop: SessionExecLoopRequest{Allow: []string{"echo"}}}, scriptedStreams(jobAsk))
+			must(reg.Accept(jobBG, sess.ID, JobCommand{CommandID: "c0", Budget: 1}))
+			settle()
+			must(reg.Accept(jobBG, sess.ID, followUp("c1", "carry on")))
+			settle()
+		})
+		It("resumes first, so session.resumed precedes the user.message", func() {
+			types := logTypes(st, sess.ID)
+			Expect(slices.Index(types, "session.resumed")).To(BeNumerically("<", slices.Index(types, TypeUserMessage)))
+		})
+		It("records job.accepted between the resume and the user.message", func() {
+			types := logTypes(st, sess.ID)
+			Expect(types[slices.Index(types, "session.resumed")+1 : slices.Index(types, TypeUserMessage)]).To(Equal([]string{TypeJobAccepted}))
+		})
+		It("appends one user.message", func() { Expect(userContents(st, sess.ID)).To(Equal([]string{"carry on"})) })
+		It("runs the turn to completed", func() { Expect(statusOf(st, sess.ID)).To(Equal("completed")) })
+	})
+
+	It("gives the follow-up turn a fresh budget", func() {
+		reg = newJobs(st, SessionExecLoopRequest{}, jobDone...)
+		finishFirst()
+		job := must(reg.Accept(jobBG, sess.ID, JobCommand{CommandID: "c1", Message: "again", Budget: 1}))
+		settle()
+		Expect(jobOf(st, sess.ID, job.JobID).State).To(Equal(JobCompleted))
+	})
+
+	// refusing is a follow-up on the session target names, refused with session_terminal.
+	refusing := func(name string, target func() string) {
+		Context(name, func() {
+			var (
+				err    error
+				before int
+			)
+			BeforeEach(func() {
+				id := target()
+				before = len(logTypes(st, id))
+				reg = newJobs(st, SessionExecLoopRequest{}, jobDone...)
+				_, err = reg.Accept(jobBG, id, followUp("c1", "hello"))
+				sess = must(st.GetSession(jobBG, id))
+			})
+			It("is refused with session_terminal", func() { Expect(ErrorCode(err)).To(Equal(CodeSessionTerminal)) })
+			It("holds no slot", func() { Expect(reg.InUse()).To(BeZero()) })
+			It("holds no lease", func() { Expect(leaseFree(st, sess.ID)).To(Succeed()) })
+			It("appends no event", func() { Expect(logTypes(st, sess.ID)).To(HaveLen(before)) })
+		})
+	}
+	refusing("a cancelled session", func() string {
+		check(st.UpdateSessionStatus(jobBG, sess.ID, "cancelled"))
+		return sess.ID
+	})
+	refusing("a failed session", func() string {
+		check(st.UpdateSessionStatus(jobBG, sess.ID, "failed"))
+		return sess.ID
+	})
+	refusing("a child session", func() string {
+		return must(st.CreateChildSession(jobBG, must(session.NewID()), sess.ID, "scripted", "scripted-model", "harness", "sha")).ID
+	})
+
+	It("leaves a plain command on a completed session refused as before", func() {
+		reg = newJobs(st, SessionExecLoopRequest{}, jobDone...)
+		finishFirst()
+		_, err := reg.Accept(jobBG, sess.ID, JobCommand{CommandID: "c1"})
+		Expect(ErrorCode(err)).To(Equal(CodeSessionTerminal))
+	})
+	It("refuses a follow-up on an unknown session with session_not_found", func() {
+		reg = newJobs(st, SessionExecLoopRequest{}, jobDone...)
+		_, err := reg.Accept(jobBG, "nope", followUp("c1", "hello"))
+		Expect(ErrorCode(err)).To(Equal(CodeSessionMissing))
+	})
+	It("refuses a message over the bound as usage", func() {
+		reg = newJobs(st, SessionExecLoopRequest{}, jobDone...)
+		_, err := reg.Accept(jobBG, sess.ID, followUp("c1", strings.Repeat("m", MaxJobMessageChars+1)))
+		Expect(ErrorCode(err)).To(Equal(CodeUsage))
+	})
+
+	Context("when a run holds the lease of a completed session", func() {
+		var err error
+		BeforeEach(func() {
+			reg = newJobs(st, SessionExecLoopRequest{}, jobDone...)
+			finishFirst()
+			acquireTestLease(st, "exec:"+sess.ID, "cli")
+			_, err = reg.Accept(jobBG, sess.ID, followUp("c1", "hello"))
+		})
+		It("answers session_busy", func() { Expect(ErrorCode(err)).To(Equal(CodeSessionBusy)) })
+		It("appends no user.message", func() { Expect(userContents(st, sess.ID)).To(BeEmpty()) })
+		It("leaves the session completed", func() { Expect(statusOf(st, sess.ID)).To(Equal("completed")) })
+		It("holds no slot", func() { Expect(reg.InUse()).To(BeZero()) })
+	})
+
+	Context("when the cap is reached", func() {
+		var (
+			other *store.Session
+			err   error
+		)
+		BeforeEach(func() {
+			reg = jobs(st, JobRegistryConfig{MaxConcurrent: 1}, scriptedStreams(jobDone))
+			finishFirst()
+			other = jobSeed(st)
+			reg.streamer = func(context.Context, *store.Session, JobCommand) (provider.Streamer, error) {
+				return &heldStream{}, nil
+			}
+			must(reg.Accept(jobBG, other.ID, JobCommand{CommandID: "o1"}))
+			_, err = reg.Accept(jobBG, sess.ID, followUp("c1", "hello"))
+		})
+		It("answers job_cap_reached", func() { Expect(err).To(MatchError(ErrJobCapReached)) })
+		It("leaves the session completed", func() { Expect(statusOf(st, sess.ID)).To(Equal("completed")) })
+		It("appends no user.message", func() { Expect(userContents(st, sess.ID)).To(BeEmpty()) })
+		It("releases the lease", func() { Expect(leaseFree(st, sess.ID)).To(Succeed()) })
+	})
+
+	Context("when the registry is closing", func() {
+		var err error
+		BeforeEach(func() {
+			reg = newJobs(st, SessionExecLoopRequest{}, jobDone...)
+			finishFirst()
+			check(reg.Shutdown(jobBG))
+			_, err = reg.Accept(jobBG, sess.ID, followUp("c1", "hello"))
+		})
+		It("refuses the follow-up", func() { Expect(err).To(MatchError(ErrJobRegistryClosed)) })
+		It("leaves the session completed", func() { Expect(statusOf(st, sess.ID)).To(Equal("completed")) })
+		It("appends no user.message", func() { Expect(userContents(st, sess.ID)).To(BeEmpty()) })
+	})
+
+	Context("when the reopen finds the session no longer completed", func() {
+		var (
+			tap *tapAppender
+			err error
+		)
+		BeforeEach(func() {
+			tap = &tapAppender{st: st, reopenErr: store.ErrNotCompleted}
+			reg = jobs(st, JobRegistryConfig{Appender: tap}, doneFact)
+			finishFirst()
+			_, err = reg.Accept(jobBG, sess.ID, followUp("c1", "hello"))
+		})
+		It("answers session_terminal", func() { Expect(ErrorCode(err)).To(Equal(CodeSessionTerminal)) })
+		It("appends no user.message", func() { Expect(userContents(st, sess.ID)).To(BeEmpty()) })
+		It("leaves the status unchanged", func() { Expect(statusOf(st, sess.ID)).To(Equal("completed")) })
+		It("leaves the job accepted, for the next command's reconcile", func() {
+			Expect(must(SessionJobLog(st).Jobs(jobBG, sess.ID))[1].State).To(Equal(JobAccepted))
+		})
+		It("gives back the slot", func() { Expect(reg.InUse()).To(BeZero()) })
+		It("gives back the lease", func() { Expect(leaseFree(st, sess.ID)).To(Succeed()) })
+		It("has the next new command record the job interrupted", func() {
+			tap.reopenErr = nil
+			must(reg.Accept(jobBG, sess.ID, followUp("c2", "second")))
+			settle := reg.wait
+			check(settle(jobBG))
+			Expect(must(SessionJobLog(st).Jobs(jobBG, sess.ID))[1].State).To(Equal(JobInterrupted))
+		})
+	})
+
+	// failingAppend is a follow-up whose user.message write fails, on a session that is completed or active.
+	failingAppend := func(name string, completed bool) {
+		Context(name, func() {
+			var err error
+			BeforeEach(func() {
+				reg = jobs(st, JobRegistryConfig{Appender: &tapAppender{st: st, fail: TypeUserMessage}}, doneFact)
+				if completed {
+					finishFirst()
+				}
+				_, err = reg.Accept(jobBG, sess.ID, followUp("c1", "hello"))
+			})
+			It("answers the write's error", func() { Expect(err).To(MatchError(ContainSubstring("append failed"))) })
+			It("leaves the status as it was", func() {
+				Expect(statusOf(st, sess.ID)).To(Equal(map[bool]string{true: "completed", false: "active"}[completed]))
+			})
+			It("holds no slot", func() { Expect(reg.InUse()).To(BeZero()) })
+			It("holds no lease", func() { Expect(leaseFree(st, sess.ID)).To(Succeed()) })
+			It("appends no user.message", func() { Expect(userContents(st, sess.ID)).To(BeEmpty()) })
+			It("leaves the job open for the next command's reconcile", func() {
+				Expect(must(SessionJobLog(st).Jobs(jobBG, sess.ID))).To(HaveLen(map[bool]int{true: 2, false: 1}[completed]))
+			})
+		})
+	}
+	failingAppend("when the reopen write fails on a completed session", true)
+	failingAppend("when the append fails on an active session", false)
+
+	Context("with a follow-up held at its stream", func() {
+		var job Job
+		BeforeEach(func() {
+			reg = jobs(st, JobRegistryConfig{}, func() provider.Streamer { return &heldStream{} })
+			check(st.UpdateSessionStatus(jobBG, sess.ID, "completed"))
+			job = must(reg.Accept(jobBG, sess.ID, followUp("c1", "hello")))
+		})
+		It("ends cancelled when cancelled", func() {
+			check(reg.Cancel(jobBG, sess.ID, job.JobID))
+			Expect(jobOf(st, sess.ID, job.JobID).State).To(Equal(JobCancelled))
+		})
+		It("cancels the session when cancelled", func() {
+			check(reg.Cancel(jobBG, sess.ID, job.JobID))
+			Expect(statusOf(st, sess.ID)).To(Equal("cancelled"))
+		})
+		It("records one user.message when cancelled", func() {
+			check(reg.Cancel(jobBG, sess.ID, job.JobID))
+			Expect(userContents(st, sess.ID)).To(HaveLen(1))
+		})
+		It("leaves no runner after a cancel", func() {
+			check(reg.Cancel(jobBG, sess.ID, job.JobID))
+			Eventually(runnerStacks).WithTimeout(5 * time.Second).WithPolling(10 * time.Millisecond).
+				ShouldNot(ContainSubstring("(*JobRegistry).run("))
+		})
+		It("ends interrupted at shutdown", func() {
+			check(reg.Shutdown(jobBG))
+			Expect(jobOf(st, sess.ID, job.JobID).State).To(Equal(JobInterrupted))
+		})
+		It("leaves the session active at shutdown", func() {
+			check(reg.Shutdown(jobBG))
+			Expect(statusOf(st, sess.ID)).To(Equal("active"))
+		})
+		It("records one user.message at shutdown", func() {
+			check(reg.Shutdown(jobBG))
+			Expect(userContents(st, sess.ID)).To(HaveLen(1))
+		})
+		It("leaves no runner after a shutdown", func() {
+			check(reg.Shutdown(jobBG))
+			Eventually(runnerStacks).WithTimeout(5 * time.Second).WithPolling(10 * time.Millisecond).
+				ShouldNot(ContainSubstring("(*JobRegistry).run("))
+		})
+	})
+
+	Describe("a crash in the middle of a follow-up", func() {
+		var job Job
+		reconciled := func() {
+			reg = newJobs(st, SessionExecLoopRequest{}, jobDone...)
+			job = must(reg.Accept(jobBG, sess.ID, JobCommand{CommandID: "c2"}))
+			settle()
+		}
+		It("is recorded by the next run on a completed session's reopen", func() {
+			appendLog(st, sess.ID, logged{session.ActorEngine, TypeTurnEnd, endLog})
+			check(st.UpdateSessionStatus(jobBG, sess.ID, "completed"))
+			leftAccepted(st, sess.ID)
+			w := must(st.NewEventWriter(jobBG, sess.ID))
+			must(w.ReopenWith(jobBG, session.ActorUser, TypeUserMessage, map[string]any{"content": "x", "follow_up": true}))
+			check(w.Close())
+			reconciled()
+			Expect(eventsOfType(st, sess.ID, TypeSessionInterrupted)).To(HaveLen(1))
+		})
+		It("is recorded by the next run on an active session", func() {
+			appendLog(st, sess.ID, logged{session.ActorEngine, TypeTurnEnd, endLog}, acceptedLog,
+				logged{session.ActorUser, TypeUserMessage, `{"content":"x","follow_up":true}`})
+			reconciled()
+			Expect(eventsOfType(st, sess.ID, TypeSessionInterrupted)).To(HaveLen(1))
+		})
+		It("records the open job of a paused follow-up interrupted at the next new command", func() {
+			appendLog(st, sess.ID, logged{session.ActorEngine, "session.paused", `{}`},
+				logged{session.ActorEngine, "session.resumed", `{}`}, acceptedLog,
+				logged{session.ActorUser, TypeUserMessage, `{"content":"x","follow_up":true}`})
+			reconciled()
+			Expect(must(SessionJobLog(st).Jobs(jobBG, sess.ID))[0].State).To(Equal(JobInterrupted))
+		})
+		It("lets the next command's own job complete", func() {
+			appendLog(st, sess.ID, logged{session.ActorEngine, TypeTurnEnd, endLog}, acceptedLog,
+				logged{session.ActorUser, TypeUserMessage, `{"content":"x","follow_up":true}`})
+			reconciled()
+			Expect(jobOf(st, sess.ID, job.JobID).State).To(Equal(JobCompleted))
+		})
+	})
+})
+
+// runnerStacks is every goroutine's stack now, to find a job runner that outlived its job.
+func runnerStacks() string {
+	buf := make([]byte, 1<<20)
+	return string(buf[:runtime.Stack(buf, true)])
 }

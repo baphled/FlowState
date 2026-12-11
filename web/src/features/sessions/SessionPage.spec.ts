@@ -370,6 +370,53 @@ describe('SessionPage', () => {
     });
   });
 
+  describe('Given an accepted run (W9)', () => {
+    /** A reload that publishes the session as `active`, as the real store after a follow-up. */
+    function reloadingActive(): void {
+      detail.loadDetail = vi.fn<
+        (id: string, opts?: DetailOptions) => Promise<void>
+      >(() => {
+        ready({ ...session(ID), status: 'active' });
+        return Promise.resolve();
+      });
+    }
+
+    it('reloads the detail with the route id and the token', async () => {
+      const view = await attach({ token: TOKEN });
+      view.findComponent(RunControls).vm.$emit('runAccepted');
+      expect(detail.loadDetail.mock.calls).toEqual([
+        [ID, { token: TOKEN }],
+        [ID, { token: TOKEN }],
+      ]);
+    });
+
+    it('bumps the timeline resume counter once', async () => {
+      const view = await attach();
+      const before = view.findComponent(SessionTimeline).props('resume');
+      view.findComponent(RunControls).vm.$emit('runAccepted');
+      await nextTick();
+      expect(view.findComponent(SessionTimeline).props('resume')).toBe(
+        (before ?? 0) + 1,
+      );
+    });
+
+    it('shows the reloaded active status to the run controls', async () => {
+      reloadingActive();
+      const view = await attach();
+      view.findComponent(RunControls).vm.$emit('runAccepted');
+      await nextTick();
+      expect(view.findComponent(RunControls).props('sessionStatus')).toBe(
+        'active',
+      );
+    });
+
+    it('hands the run controls the parent id', async () => {
+      ready({ ...session(ID), parent_id: 'par' });
+      const view = await attach();
+      expect(view.findComponent(RunControls).props('parentId')).toBe('par');
+    });
+  });
+
   describe('Given no token configured', () => {
     it('reloads the detail with the route id and no token after a close', async () => {
       const view = await attach();

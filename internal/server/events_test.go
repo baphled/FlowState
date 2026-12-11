@@ -531,6 +531,16 @@ var _ = Describe("Events SSE stream", func() {
 		Expect(string(body)).To(Equal(streamEvent2Frame + streamTerminalJSON))
 	})
 
+	It("keeps streaming a reopened (active) session: no status frame before the client leaves", func() {
+		shrinkPoll()
+		s, _ := streamServer()
+		ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+		defer cancel()
+		rec := httptest.NewRecorder()
+		s.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/sessions/"+streamID+"/events/stream", nil).WithContext(ctx))
+		Expect(dataFrames(rec.Body.String())).To(Equal([]string{streamEvent1JSON, streamEvent2JSON}))
+	})
+
 	It("streams events that arrive across polls before terminal", func() {
 		shrinkPoll()
 		s, f := streamServer()

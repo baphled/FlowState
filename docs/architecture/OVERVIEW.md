@@ -371,7 +371,11 @@ paused) and restores status active, then the ordinary turn/loop composition
 continues under a fresh budget taken from the rerun's own flags — the pre-pause
 budget is never carried over. Non-paused runnable sessions rerun unchanged with no
 `session.resumed` emission, and terminal sessions (completed, cancelled, failed)
-reject run as `session_terminal` (exit 6). A resume append failure blocks turn
+reject run as `session_terminal` (exit 6). A completed root session is reopened
+only by a follow-up message on `POST /sessions/{id}/jobs` (ADR-002 amendment,
+effective with that endpoint); cancelled, failed and child sessions stay
+terminal there too, and a durable job stopped by shutdown records
+`session.interrupted` and leaves the session active. A resume append failure blocks turn
 execution and surfaces the persisted failure; the session stays paused and
 unacknowledged. Use the app Ginkgo command above for local verification.
 

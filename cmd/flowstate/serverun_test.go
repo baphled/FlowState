@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -388,6 +389,38 @@ func stallJob(base, id string, arrived <-chan struct{}) string {
 	return job.JobID
 }
 
+// stallProviderWithEnd is e2eStallProvider that also closes ended once a request's stream is gone.
+func stallProviderWithEnd() (srv *httptest.Server, arrived, ended <-chan struct{}) {
+	in, out := make(chan struct{}, 4), make(chan struct{})
+	var once sync.Once
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"st\"}}]}\n\n"))
+		w.(http.Flusher).Flush()
+		in <- struct{}{}
+		<-r.Context().Done()
+		once.Do(func() { close(out) })
+	}))
+	DeferCleanup(srv.Close)
+	return srv, in, out
+}
+
+// eventCount is the number of events of eventType the session records.
+func eventCount(db, id, eventType string) int {
+	st, err := app.OpenStore(db)
+	must(err)
+	defer func() { must(st.Close()) }()
+	events, err := st.Replay(context.Background(), id)
+	must(err)
+	n := 0
+	for _, e := range events {
+		if e.Type == eventType {
+			n++
+		}
+	}
+	return n
+}
+
 var _ = Describe("Serve job wiring", func() {
 	var base, id string
 	BeforeEach(func() {
@@ -442,6 +475,103 @@ var _ = Describe("Serve job wiring", func() {
 			Expect(row.Status).To(Equal("cancelled"))
 		})
 		It("records the job cancelled", func() { Expect(jobState(base, id)).To(Equal("cancelled")) })
+	})
+
+	for _, body := range []string{"", "{}"} {
+		Context(fmt.Sprintf("a session cancelled with the body %q while its job is live", body), func() {
+			var status int
+			var row struct {
+				Status string `json:"status"`
+			}
+			var gone <-chan struct{}
+			var db string
+			BeforeEach(func() {
+				srv, arrived, ended := stallProviderWithEnd()
+				withFakeZai(srv)
+				gone = ended
+				var halt func() int
+				base, id, db, halt = bootSeededProviderSession("z.ai")
+				DeferCleanup(func() { mustExit(halt()) })
+				stallJob(base, id, arrived)
+				res := serveJSONReq(http.MethodPost, base+"/sessions/"+id+"/cancel", body)
+				status = res.StatusCode
+				serveJSON(res, &row)
+			})
+			It("answers 200, not 500", func() { Expect(status).To(Equal(http.StatusOK)) })
+			It("answers the session cancelled", func() { Expect(row.Status).To(Equal("cancelled")) })
+			It("records the job cancelled", func() { Expect(jobState(base, id)).To(Equal("cancelled")) })
+			It("logs one session.cancelled", func() {
+				Expect(eventCount(db, id, "session.cancelled")).To(Equal(1))
+			})
+			It("ends the runner", func() {
+				Eventually(gone).WithTimeout(10 * time.Second).WithPolling(50 * time.Millisecond).Should(BeClosed())
+			})
+		})
+	}
+
+	Context("a session with no live job cancelled without a job id", func() {
+		var status int
+		var row struct {
+			Status string `json:"status"`
+		}
+		BeforeEach(func() {
+			res := serveJSONReq(http.MethodPost, base+"/sessions/"+id+"/cancel", "")
+			status = res.StatusCode
+			serveJSON(res, &row)
+		})
+		It("answers 200 as before", func() { Expect(status).To(Equal(http.StatusOK)) })
+		It("answers the session cancelled", func() { Expect(row.Status).To(Equal("cancelled")) })
+	})
+
+	Context("a session cancelled without a job id during a live synchronous run", func() {
+		var status int
+		var raw string
+		var code, state string
+		BeforeEach(func() {
+			srv, arrived, _ := stallProviderWithEnd()
+			withFakeZai(srv)
+			runCtx, stopRun := context.WithCancel(context.Background())
+			finished := make(chan struct{})
+			req, err := http.NewRequestWithContext(runCtx, http.MethodPost, base+"/sessions/"+id+"/run", nil)
+			must(err)
+			go func() {
+				defer close(finished)
+				if res, err := http.DefaultClient.Do(req); err == nil {
+					_ = res.Body.Close()
+				}
+			}()
+			// Last cleanup registered, so first run: the run ends before the provider and serve close.
+			DeferCleanup(func() { stopRun(); <-finished })
+			select {
+			case <-arrived:
+			case <-time.After(10 * time.Second):
+				panic("provider request not observed")
+			}
+			res := serveJSONReq(http.MethodPost, base+"/sessions/"+id+"/cancel", "")
+			status = res.StatusCode
+			data, err := io.ReadAll(res.Body)
+			must(err)
+			raw = string(data)
+			var body struct {
+				Code string `json:"code"`
+			}
+			must(json.Unmarshal(data, &body))
+			code = body.Code
+			var row struct {
+				Status string `json:"status"`
+			}
+			serveJSON(serveReq(http.MethodGet, base+"/sessions/"+id, ""), &row)
+			state = row.Status
+		})
+		It("answers 409, not 500", func() { Expect(status).To(Equal(http.StatusConflict)) })
+		It("names the code session_busy", func() { Expect(code).To(Equal("session_busy")) })
+		It("names no host", func() {
+			host, err := os.Hostname()
+			must(err)
+			Expect(raw).NotTo(ContainSubstring(host))
+		})
+		It("names no pid", func() { Expect(raw).NotTo(ContainSubstring(fmt.Sprint(os.Getpid()))) })
+		It("leaves the session active", func() { Expect(state).To(Equal("active")) })
 	})
 
 	Context("a job stalled when serve stops", func() {

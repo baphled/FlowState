@@ -61,6 +61,12 @@ func sendable(m provider.Message) bool {
 	return m.Role != "assistant" || m.Content != "" || len(m.ToolCalls) > 0
 }
 
+// payloadFlag reports whether the payload's field is the JSON boolean true; a missing or other value is false.
+func payloadFlag(payloadJSON, field string) bool {
+	flag, _ := payloadMap(payloadJSON)[field].(bool)
+	return flag
+}
+
 func (r *historyRebuild) accept(e store.RecordedEvent) {
 	switch e.Type {
 	case session.TypeTurnStart:
@@ -72,8 +78,8 @@ func (r *historyRebuild) accept(e store.RecordedEvent) {
 		r.messages = append(r.messages, provider.Message{Role: "user", Content: task})
 	case TypeUserMessage:
 		content := payloadFieldText(e.PayloadJSON, "content")
-		if r.hasTask && content == r.firstTask {
-			return // the text-turn path echoes the task it was started with, again after each pause
+		if r.hasTask && content == r.firstTask && !payloadFlag(e.PayloadJSON, "follow_up") {
+			return // the text-turn path echoes the task it was started with, again after each pause; a follow-up is never an echo (D9)
 		}
 		r.turn = -1
 		r.messages = append(r.messages, provider.Message{Role: "user", Content: content})

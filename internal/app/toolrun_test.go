@@ -239,3 +239,20 @@ var _ = Describe("The protected hook trees of a tool run (ADR-012 D20)", func() 
 		Expect(protectedResults(f.st, f.id)).To(HaveLen(1))
 	})
 })
+
+var _ = Describe("tool run terminal set after a reopen", func() {
+	var f *toolRunFixture
+	BeforeEach(func() {
+		f = newToolRunFixture()
+		mustCompleteSession(f.ctx, f.st, f.id)
+	})
+
+	It("refuses a tool run on the completed session as terminal", func() {
+		Expect(f.run(f.request())).To(MatchError(session.ErrTerminal))
+	})
+
+	It("runs a tool on the reopened (active) session", func() {
+		mustReopenSession(f.ctx, f.st, f.id)
+		Expect(f.run(f.request())).To(Succeed())
+	})
+})

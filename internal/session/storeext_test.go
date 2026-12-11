@@ -165,4 +165,37 @@ var _ = Describe("Store-backed session extensions", func() {
 		_, err := Close(context.Background(), st, "nope")
 		Expect(errors.Is(err, store.ErrUnknownSession)).To(BeTrue())
 	})
+	Context("pins the terminal set for a completed and a reopened session", func() {
+		must := func(err error) {
+			if err != nil {
+				panic(err)
+			}
+		}
+		completed := func() (*store.Store, *store.EventWriter, string) {
+			st := newStore()
+			ctx := context.Background()
+			created, err := Create(ctx, st, "p", "m", DefaultHarness, "sha", "t")
+			must(err)
+			must(st.UpdateSessionStatus(ctx, created.ID, "completed"))
+			w, err := st.NewEventWriter(ctx, created.ID)
+			must(err)
+			DeferCleanup(func() { _ = w.Close() })
+			return st, w, created.ID
+		}
+		It("refuses Close on a completed session as ErrTerminal", func() {
+			st, _, id := completed()
+			_, err := Close(context.Background(), st, id)
+			Expect(err).To(MatchError(ErrTerminal))
+		})
+		It("closes a reopened (active) session like any active one", func() {
+			st, w, id := completed()
+			ctx := context.Background()
+			_, err := w.ReopenWith(ctx, ActorUser, "user.message", map[string]any{"text": "again"})
+			must(err)
+			must(w.Close())
+			closed, err := Close(ctx, st, id)
+			must(err)
+			Expect(closed.Status).To(Equal("cancelled"))
+		})
+	})
 })
