@@ -61,18 +61,21 @@ def blob(sha, mode):
 
 
 def diff_lines(old, new):
-    """Shared blob-diff counting: returns (added lines, added bytes); deletions are free."""
+    """Shared blob-diff counting: returns (added lines, deleted lines, added bytes).
+
+    A binary blob has no lines, only its new bytes.
+    """
     if binary(old) or binary(new):
-        return 0, len(new)
-    lines = 0
-    changed_bytes = 0
+        return 0, 0, len(new)
+    added = deleted = changed_bytes = 0
     old_lines, new_lines = old.splitlines(keepends=True), new.splitlines(keepends=True)
     changes = difflib.SequenceMatcher(None, old_lines, new_lines, autojunk=False)
     for tag, first, last, start, end in changes.get_opcodes():
         if tag != 'equal':
-            lines += end - start
+            added += end - start
+            deleted += last - first
             changed_bytes += sum(map(len, new_lines[start:end]))
-    return lines, changed_bytes
+    return added, deleted, changed_bytes
 
 
 def binary(value):
@@ -83,6 +86,22 @@ def binary(value):
     return b'\0' in value
 
 
+def totals_of(records, read):
+    """Sum a raw diff; lines are added minus deleted over the whole PR, never below zero."""
+    files = added = deleted = changed_bytes = 0
+    for index in range(0, len(records), 2):
+        old_mode, new_mode, old_sha, new_sha, _ = records[index].decode().split()
+        old = read(old_sha, old_mode.lstrip(':'))
+        new = read(new_sha, new_mode)
+        files += 1
+        part_added, part_deleted, part_bytes = diff_lines(old, new)
+        added += part_added
+        deleted += part_deleted
+        changed_bytes += part_bytes
+    return {'files': files, 'changed_lines': max(0, added - deleted),
+            'changed_bytes': changed_bytes}
+
+
 def measure(base, head):
     base, head = commit(base), commit(head)
     if subprocess.run(['git', 'merge-base', '--is-ancestor', base, head],
@@ -91,16 +110,7 @@ def measure(base, head):
     raw = git('diff', '--raw', '--no-abbrev', '--no-renames', '--ignore-submodules=none',
               '-z', base, head, '--')
     records = raw.split(b'\0')[:-1]
-    files, lines, changed_bytes = 0, 0, 0
-    for index in range(0, len(records), 2):
-        old_mode, new_mode, old_sha, new_sha, _ = records[index].decode().split()
-        old = blob(old_sha, old_mode.lstrip(':'))
-        new = blob(new_sha, new_mode)
-        files += 1
-        part_lines, part_bytes = diff_lines(old, new)
-        lines += part_lines
-        changed_bytes += part_bytes
-    return {'files': files, 'changed_lines': lines, 'changed_bytes': changed_bytes}
+    return totals_of(records, blob)
 
 
 def resolve_base(value):
@@ -132,16 +142,7 @@ def measure_live(base):
     raw = git('diff-tree', '-r', '--no-abbrev', '--no-renames', '--ignore-submodules=none',
               '-z', base, tree, '--')
     records = raw.split(b'\0')[:-1]
-    files, lines, changed_bytes = 0, 0, 0
-    for index in range(0, len(records), 2):
-        old_mode, new_mode, old_sha, new_sha, _ = records[index].decode().split()
-        old = blob_at(git, old_sha, old_mode.lstrip(':'))
-        new = blob_at(git, new_sha, new_mode)
-        files += 1
-        part_lines, part_bytes = diff_lines(old, new)
-        lines += part_lines
-        changed_bytes += part_bytes
-    return {'files': files, 'changed_lines': lines, 'changed_bytes': changed_bytes}
+    return totals_of(records, blob)
 
 
 def format_live(totals):
