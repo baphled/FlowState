@@ -47,6 +47,18 @@ var _ = Describe("Bounded session history", func() {
 		limits = HistoryLimits{MaxEvents: 100, MaxMessages: 100, MaxBytes: 100000, MaxResultBytes: 10000}
 	})
 
+	It("replays a user.message with the follow_up marker as it replays one without", func() {
+		marked, _ := replaySessionHistory([]store.RecordedEvent{historyRow("turn.start", `{"task":"request"}`),
+			historyRow("user.message", `{"content":"again","follow_up":true}`)}, limits)
+		plain, _ := replaySessionHistory([]store.RecordedEvent{historyRow("turn.start", `{"task":"request"}`),
+			historyRow("user.message", `{"content":"again"}`)}, limits)
+		Expect(marked).To(Equal(plain))
+	})
+	It("replays the marked user.message as a user message with its content", func() {
+		messages, _ := replaySessionHistory([]store.RecordedEvent{historyRow("user.message", `{"content":"again","follow_up":true}`)}, limits)
+		Expect(messages).To(Equal([]provider.Message{{Role: "user", Content: "again"}}))
+	})
+
 	It("preserves an independently specified two-round conversation in durable result order", func() {
 		events := []store.RecordedEvent{
 			historyRow("turn.start", `{"task":"request"}`), historyRow("user.message", `{"content":"request"}`),

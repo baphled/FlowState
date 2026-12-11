@@ -19,6 +19,9 @@ type JobAppender interface {
 	// Append appends payload as eventType on actor's behalf to sessionID's log and returns the event's seq, or
 	// the error the write failed with.
 	Append(ctx context.Context, sessionID, actor, eventType string, payload any) (int64, error)
+	// Reopen appends payload as eventType and moves a completed session to active in one transaction, or
+	// returns store.ErrNotCompleted when the session is not completed: a follow-up's one write.
+	Reopen(ctx context.Context, sessionID, actor, eventType string, payload any) (int64, error)
 }
 
 // JobStreamer resolves, once per new command before the run lease is taken, the streamer its loop run streams

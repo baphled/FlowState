@@ -52,22 +52,23 @@ func NewJobRegistry(cfg JobRegistryConfig) *JobRegistry {
 }
 
 // Accept starts cmd on sessionID as a durable job and returns its record, or the prior job of a repeat. The
-// order is fixed (PLAN-RUN-001 R1b, D2, D4 and D7). An invalid command, a follow-up message and a registry
-// that cannot run a job are refused first; then the command check, appending nothing: the same command_id with
+// order is fixed (PLAN-RUN-001 R1b, D2, D4 and D7). An invalid command and a registry that cannot run a job are
+// refused first; then the command check, appending nothing: the same command_id with
 // the same digest repeats the prior job, a different digest is ErrCommandConflict. Then the session is loaded
 // (unknown or terminal ones refused) and its streamer resolved; then the ADR-011 run lease is taken (a refusal
 // is *SessionJobBusy) and the command check is re-read under it, as only its holder appends; then crash
 // recovery runs and a job a lost process left accepted is recorded interrupted; then a cap slot is taken
 // (ErrJobCapReached), a paused session is resumed and job.accepted is appended, making it durable, and the job starts.
 //
+// A command with a message is a conversational follow-up (PLAN-RUN-001 R1d, ADR-002 amendment): the same order,
+// on an active, paused or completed root session, and after job.accepted exactly one user.message is recorded
+// (a completed session is reopened by the same write) before the job runs one turn.
+//
 // Every refusal releases what it took, so a retry finds the lease and the slot free. The job runs on a context
 // of the registry, never of ctx, which only bounds this call.
 func (r *JobRegistry) Accept(ctx context.Context, sessionID string, cmd JobCommand) (Job, error) {
 	if err := cmd.Validate(); err != nil {
 		return Job{}, err
-	}
-	if cmd.Message != "" {
-		return Job{}, fmt.Errorf("%w: message makes the command a follow-up turn, which is not served yet", ErrUsage)
 	}
 	if err := r.loopRefusal(); err != nil {
 		return Job{}, err
@@ -108,7 +109,12 @@ func (r *JobRegistry) acceptSerialised(ctx context.Context, sessionID string, cm
 	if err != nil || repeat {
 		return prior, err
 	}
-	sess, err := r.loadRunnable(ctx, sessionID)
+	followUp := cmd.Message != ""
+	load := r.loadRunnable
+	if followUp {
+		load = r.loadFollowUpSession
+	}
+	sess, err := load(ctx, sessionID)
 	if err != nil {
 		return Job{}, err
 	}
@@ -119,7 +125,7 @@ func (r *JobRegistry) acceptSerialised(ctx context.Context, sessionID string, cm
 		}
 		return Job{}, err
 	}
-	lease, sess, err := AcquireSessionRunLease(ctx, r.st, sess)
+	lease, sess, err := r.acquireLease(ctx, sess, followUp)
 	if err != nil {
 		return Job{}, leaseRefused(err)
 	}
@@ -147,6 +153,7 @@ func (r *JobRegistry) acceptUnderLease(ctx context.Context, lease *store.RunLeas
 	if err := r.takeSlot(); err != nil {
 		return Job{}, false, err
 	}
+	completed := sess.Status == "completed"
 	if sess.Status == "paused" {
 		if err := ResumePausedSession(ctx, r.st, sess); err != nil {
 			r.releaseSlot()
@@ -154,6 +161,9 @@ func (r *JobRegistry) acceptUnderLease(ctx context.Context, lease *store.RunLeas
 		}
 	}
 	job, err := r.appendAccepted(ctx, sess.ID, cmd)
+	if err == nil && cmd.Message != "" {
+		err = r.appendFollowUp(ctx, sess, cmd.Message, completed)
+	}
 	if err != nil {
 		r.releaseSlot()
 		return Job{}, false, err
@@ -173,6 +183,68 @@ func (r *JobRegistry) loadRunnable(ctx context.Context, sessionID string) (*stor
 		return nil, fmt.Errorf("%w: session %s is %s", ErrTerminal, sessionID, sess.Status)
 	}
 	return sess, nil
+}
+
+// loadFollowUpSession is the session a follow-up can run on: loaded by ID and refused with ErrTerminal unless it
+// is an active, paused or completed root, before any lease is taken. A cancelled or failed session and any
+// session with a parent (a child) are refused; the check is repeated under the lease.
+func (r *JobRegistry) loadFollowUpSession(ctx context.Context, sessionID string) (*store.Session, error) {
+	sess, err := r.st.GetSession(ctx, sessionID)
+	if err != nil {
+		return nil, err
+	}
+	switch {
+	case sess.ParentID != "":
+		return nil, fmt.Errorf("%w: session %s is a child session", ErrTerminal, sessionID)
+	case sess.Status != "active" && sess.Status != "paused" && sess.Status != "completed":
+		return nil, fmt.Errorf("%w: session %s is %s", ErrTerminal, sessionID, sess.Status)
+	}
+	return sess, nil
+}
+
+// acquireLease takes the session's run lease. A follow-up takes it here, not through AcquireSessionRunLease, which
+// refuses a completed session under the lease: the follow-up re-reads the session under the lease itself and
+// applies its own status rule. A refused lease is *SessionJobBusy, and none is held after any error.
+func (r *JobRegistry) acquireLease(ctx context.Context, sess *store.Session, followUp bool) (*store.RunLease, *store.Session, error) {
+	if !followUp {
+		return AcquireSessionRunLease(ctx, r.st, sess)
+	}
+	owner, err := session.NewID()
+	if err != nil {
+		return nil, nil, fmt.Errorf("run lease owner: %w", err)
+	}
+	lease, err := r.st.AcquireRunLease(ctx, "exec:"+sess.ID, "run:"+owner)
+	if err != nil {
+		return nil, nil, leaseRefused(fmt.Errorf("run lease: %w", err))
+	}
+	fresh, err := r.loadFollowUpSession(ctx, sess.ID)
+	if err != nil {
+		_ = lease.Release(context.WithoutCancel(ctx))
+		return nil, nil, err
+	}
+	return lease, fresh, nil
+}
+
+// appendFollowUp records the follow-up's one user.message, after job.accepted and any resume. The payload carries
+// follow_up (D9), so history replay keeps a message equal to the first task. A completed session is reopened by
+// the same write (R1e): a session that is no longer completed (a race) is ErrTerminal, nothing is appended and
+// the job stays open for the next command's reconcile.
+func (r *JobRegistry) appendFollowUp(ctx context.Context, sess *store.Session, message string, completed bool) error {
+	payload := map[string]any{"content": message, "follow_up": true}
+	if !completed {
+		if _, err := r.appender.Append(ctx, sess.ID, session.ActorUser, TypeUserMessage, payload); err != nil {
+			return fmt.Errorf("record follow-up message: %w", err)
+		}
+		return nil
+	}
+	if _, err := r.appender.Reopen(ctx, sess.ID, session.ActorUser, TypeUserMessage, payload); err != nil {
+		if errors.Is(err, store.ErrNotCompleted) {
+			return fmt.Errorf("%w: session %s is not completed: %w", ErrTerminal, sess.ID, err)
+		}
+		return fmt.Errorf("reopen session %s: %w", sess.ID, err)
+	}
+	sess.Status = "active"
+	return nil
 }
 
 // leaseRefused is the durable routes' fixed session_busy for a refused run lease; any other lease error is
@@ -406,4 +478,14 @@ func (a storeJobAppender) Append(ctx context.Context, sessionID, actor, eventTyp
 	}
 	defer func() { _ = w.Close() }()
 	return w.Append(ctx, actor, eventType, payload)
+}
+
+// Reopen appends one event and moves a completed session to active in one transaction (EventWriter.ReopenWith).
+func (a storeJobAppender) Reopen(ctx context.Context, sessionID, actor, eventType string, payload any) (int64, error) {
+	w, err := a.st.NewEventWriter(ctx, sessionID)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = w.Close() }()
+	return w.ReopenWith(ctx, actor, eventType, payload)
 }
