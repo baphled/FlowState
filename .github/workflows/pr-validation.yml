@@ -191,7 +191,9 @@ jobs:
           l_label: "size/L"
           l_max_size: ${{ steps.review_budget.outputs.limit }}
           xl_label: "size/XL"
-          fail_if_xl: true
+          # The label is advice (this action cannot subtract deletions);
+          # PR Review Budget runs pr_size.py and is the gate.
+          fail_if_xl: false
           ignore_line_deletions: true
           message_if_xl: >
             This PR exceeds the review budget. Split it into bounded PRs.
