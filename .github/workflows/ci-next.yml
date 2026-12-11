@@ -35,6 +35,21 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: python3 -B -m scripts.admission_runner --watch "$HEAD_SHA"
 
+  # Every pull request and push to next, whatever paths changed; Build needs it, so a finding blocks the merge.
+  secrets:
+    name: Secret Scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+
+      - name: Run gitleaks
+        uses: gitleaks/gitleaks-action@ff98106e4c7b2bc287b24eaf42907196329070c7 # v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
   scope:
     name: PR Review Budget
     runs-on: ubuntu-latest
@@ -55,7 +70,6 @@ jobs:
           python3 -B -m unittest discover -s scripts/tests -p test_base_checkers.py -v
           python3 -B -m unittest discover -s scripts/tests -p test_check_commit_subject.py -v
           python3 -B -m unittest discover -s scripts/tests -p test_pr_review_budget.py -v
-          python3 -B -m unittest discover -s scripts/tests -p test_security_workflow.py -v
           python3 -B -m unittest discover -s scripts/tests -p test_ci_coverage.py -v
           python3 -B -m unittest discover -s scripts/tests -p test_worktree_targets.py -v
 
@@ -453,7 +467,7 @@ jobs:
     name: Build
     runs-on: ubuntu-latest
     if: ${{ always() }}
-    needs: [lint, test, metadata, security, scope, commitlint, pr-policy, review-handoff, web, web-perf]
+    needs: [lint, test, metadata, security, secrets, scope, commitlint, pr-policy, review-handoff, web, web-perf]
     steps:
       - name: Require successful prerequisites
         env:
