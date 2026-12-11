@@ -49,14 +49,18 @@ A session in the Go CLI transitions through exactly one status at a time:
 |---|---|---|
 | `active` | Created or resumed, ready for a run | `session new`, `app.ResumePausedSession`, recovery path |
 | `paused` | Budget exhausted, or a `turn.after` hook stopped the run (`hook_stop`, ADR-012), awaiting explicit resume | Budget stop during `session run` (exit 5); a hook stop (exit 5, code `hook_stop`, HTTP 409) |
-| `cancelled` | a signal, run-route disconnect or shutdown, `session cancel` | Signal handler, run route, `session cancel` |
-| `completed` | Turn finished without error | Turn loop completion |
+| `cancelled` | a signal, a run-route disconnect, `session cancel`, or `shutdown` on the synchronous run route | Signal handler, run route, `session cancel` |
+| `completed` | Turn finished without error; terminal for a child session, reopened by a follow-up for a root (see the amendment) | Turn loop completion |
 | `failed` | Provider error with terminal=true, the turn limit reached while still requesting tools (`max_turns`), or a loop turn cut off at the output cap twice (`output_truncated`) or a required skill still not loaded after the reminder turn (`skill_required`, ADR-013 D10) | Provider stream failure; `ErrMaxTurns`; `ErrOutputTruncated`; `ErrSkillRequired` |
 
 A run cancelled mid-turn appends `session.cancelled` with `{"status":"cancelled","reason":R}`, where R says what
 happened: `sigint`, `sigterm` or `sighup` for the command-line signal (carried as the root context's cancellation
 cause), `client_disconnected` or `shutdown` on `POST /sessions/{id}/run`, and the neutral `cancelled` when the
 context carries no named cause. The explicit `session cancel` command and the tool-loop run record no reason.
+
+`shutdown` belongs to the synchronous run route: `POST /sessions/{id}/run` records `cancelled` with reason `shutdown`
+when the server stops mid-run. A durable job (`POST /sessions/{id}/jobs`) that is cut short by shutdown records
+`session.interrupted` instead and the session stays `active`.
 
 The command line cancels a run on SIGINT, SIGTERM or SIGHUP, except that SIGHUP is left alone when it was ignored at
 start (`nohup`); every one exits 130. SIGQUIT is deliberately not handled: Go's default (dump goroutines, exit 2) is
@@ -68,7 +72,9 @@ report failure for a committed event, and the append recording the cancellation 
 session active with no final event.
 
 Terminal statuses (`completed`, `cancelled`, `failed`) reject further `session run` and `session cancel` invocations
-  with `session_terminal` (exit 6). The valid-status set is validated in `internal/session/storeext.go`; exit codes
+  with `session_terminal` (exit 6). A completed root session is the one exception to "terminal" for conversational
+  follow-up, which only the job route accepts (see the amendment below).
+  The valid-status set is validated in `internal/session/storeext.go`; exit codes
   are contract constants in `cmd/flowstate/cli.go`.
 
 ### Pre-existing gaps this ADR closes
@@ -187,7 +193,7 @@ The turn outcome maps to the exit-code contract:
 
 | Outcome | Exit | Terminal? |
 |---|---|---|
-| completed | 0 | yes |
+| completed | 0 | yes for this turn; a root can be reopened by a follow-up (amendment) |
 | budget stop | 5 | no (paused) |
 | hook stop (`hook_stop`, ADR-012) | 5 | no (paused for a root run; a child fails) |
 | `user.prompt` hook refusal (`hook_refused`, ADR-012) | 2 | no (pre-flight) |
@@ -225,6 +231,32 @@ was the last permitted one fails `skill_required`, exit 5, not `max_turns` (ADR-
 4. **Terminal rejection precedes recovery.** A terminal session never reaches the detection or resume phases.
 5. **Event ordering.** Lifecycle events (`session.interrupted`, `session.resumed`) appear at strictly lower seq than
   the next `user.message`.
+
+## Amendment (follow-up, PLAN-RUN-001 R1d)
+
+This amendment takes effect with the conversational follow-up endpoint (PLAN-RUN-001 R1d). Until that endpoint ships,
+the lifecycle above is unchanged and a completed session accepts nothing. The owner's decision of 1 December 2026
+(D5) and the delegated decision of 10 December 2026 (D9) set the rules.
+
+1. **Reopen on message, roots only, job route only.** A further user message starts a new turn through
+  `POST /sessions/{id}/jobs` with a `message`. The job route always runs the exec loop with the full history rebuilt
+  from the event log, so a root first run on the text path replays correctly.
+2. **Accepted and refused states.** An `active`, `paused` or `completed` root accepts the message. A paused root
+  resumes first (`session.resumed`, then `user.message`). A completed root reopens to `active` atomically, only after
+  the run lease is held. A `cancelled` or `failed` session, and any child session, refuses with 409
+  `session_terminal`. A session whose lease is held refuses with 409 `session_busy`; there is no queueing or
+  steering.
+3. **Unchanged paths.** `session run`, `POST /sessions/{id}/run`, `POST /swarm/run`, `session compact` and CLI
+  `swarm run` on a completed session still answer 409 or exit 6 `session_terminal`. The text-turn path never carries a
+  follow-up.
+4. **Fresh budget.** Each follow-up turn takes a fresh budget (invariant 2); nothing carries over from earlier turns.
+5. **Stream semantics.** The `completed` frame means this turn ended, not that the session can never run again. A
+  client that has seen it reconnects with its last cursor and receives the new turn's events.
+6. **Echo rule.** The follow-up `user.message` payload carries `"follow_up": true`, and history replay does not apply
+  the echo rule (which drops a message equal to the first task) to it. Readers of `user.message` ignore the field.
+
+Phase 1 and invariant 4 read with this amendment: rejection of `completed` applies to the paths in item 3, and to a
+child session everywhere.
 
 ## Consequences
 
