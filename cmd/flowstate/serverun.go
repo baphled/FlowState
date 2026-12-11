@@ -13,12 +13,12 @@ import (
 
 // withJobPorts returns p with its three job ports bound to the one job registry of a serve process, which it
 // also returns so serve stops it before the store closes (PLAN-RUN-001 R1c.2). A start converts the server's
-// command with app.JobCommand, so a field that drifts between the two fails to compile, and the registry's
+// command with appJobCommand, which names every field so a drifted one fails to compile or its spec, and the registry's
 // closed error reaches every job route as server.ErrServeClosing (503 unavailable).
 func withJobPorts(p server.Ports, st *app.Store, fl *flags) (server.Ports, *app.JobRegistry) {
 	sk := effectiveSkills(fl)
 	jobs := app.NewJobRegistry(app.JobRegistryConfig{
-		Store: st, DBPath: fl.db, Streamer: jobStreamer(fl),
+		Store: st, DBPath: fl.db, Streamer: jobStreamer(fl), Swarm: app.RunSwarmFile,
 		// A job drives the execution loop only (R1b decision 6), tool-less when nothing is allowlisted, under the
 		// allowlist, workdir, agent, hook, skill and compaction settings of this serve; its limits are its command's.
 		Loop: app.SessionExecLoopRequest{Allow: effectiveAllowlist(fl), AllowFile: fl.allowFile, Workdir: fl.workdir,
@@ -26,7 +26,7 @@ func withJobPorts(p server.Ports, st *app.Store, fl *flags) (server.Ports, *app.
 			SkillsDefault: sk.Default, Compaction: fl.config.Compaction},
 	})
 	p.StartJob = func(ctx context.Context, id string, cmd server.JobCommand) (server.Job, error) {
-		job, err := jobs.Accept(ctx, id, app.JobCommand(cmd))
+		job, err := jobs.Accept(ctx, id, appJobCommand(cmd))
 		if err != nil {
 			return server.Job{}, serveJobError(err)
 		}
@@ -57,7 +57,9 @@ func withJobPorts(p server.Ports, st *app.Store, fl *flags) (server.Ports, *app.
 	}
 	p.CancelJob = cancelJob
 	// A cancel with no job id ends the session's live job the way the job_id form does; with none live, or when
-	// the job ended first (ErrJobNotFound), it is the composed port's whole-session cancel, unchanged.
+	// the job ended first (ErrJobNotFound), it is the composed port's whole-session cancel, unchanged. A swarm
+	// job's end leaves its parent active, so a session still active after the job's cancel is then cancelled by
+	// the base port: only the job_id form leaves the parent active.
 	base := p.CancelSession
 	p.CancelSession = func(ctx context.Context, id string) (server.Session, error) {
 		jobID, live := jobs.LiveJob(id)
@@ -65,12 +67,22 @@ func withJobPorts(p server.Ports, st *app.Store, fl *flags) (server.Ports, *app.
 			return base(ctx, id)
 		}
 		sess, err := cancelJob(ctx, id, jobID)
-		if errors.Is(err, app.ErrJobNotFound) {
+		if errors.Is(err, app.ErrJobNotFound) || (err == nil && sess.Status == "active") {
 			return base(ctx, id)
 		}
 		return sess, err
 	}
 	return p, jobs
+}
+
+// appJobCommand converts the server's job command onto the app's, member by member.
+func appJobCommand(cmd server.JobCommand) app.JobCommand {
+	out := app.JobCommand{CommandID: cmd.CommandID, Message: cmd.Message, Budget: cmd.Budget, MaxTokens: cmd.MaxTokens,
+		MaxTurns: cmd.MaxTurns}
+	if cmd.Swarm != nil {
+		out.Swarm = &app.SwarmJobCommand{Path: cmd.Swarm.Path, Budget: cmd.Swarm.Budget}
+	}
+	return out
 }
 
 // serveJobError maps the registry's closed error onto the server's closing sentinel, which the job routes answer

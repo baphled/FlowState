@@ -117,6 +117,10 @@ var _ = Describe("Job start route", func() {
 		Entry("with every member", `{"command_id":"c1","message":"hi","budget":5,"max_tokens":9,"max_turns":3}`,
 			JobCommand{CommandID: "c1", Message: "hi", Budget: 5, MaxTokens: 9, MaxTurns: 3}),
 		Entry("with a missing optional member as the zero value", `{"command_id":"c1"}`, JobCommand{CommandID: "c1"}),
+		Entry("with a swarm", `{"command_id":"c1","swarm":{"path":"/w/m.yaml","budget":9}}`,
+			JobCommand{CommandID: "c1", Swarm: &SwarmJobCommand{Path: "/w/m.yaml", Budget: 9}}),
+		Entry("with a swarm missing its budget as the zero value", `{"command_id":"c1","swarm":{"path":"/w/m.yaml"}}`,
+			JobCommand{CommandID: "c1", Swarm: &SwarmJobCommand{Path: "/w/m.yaml"}}),
 	)
 
 	DescribeTable("refuses a body that is not application/json",
@@ -184,6 +188,15 @@ var _ = Describe("Job start route", func() {
 		Entry("a malformed body", `{"command_id":`),
 		Entry("data after the object", `{"command_id":"c1"} {}`),
 		Entry("no body", ``),
+		Entry("a swarm with a message", `{"command_id":"c1","message":"hi","swarm":{"path":"/w/m.yaml","budget":9}}`),
+		Entry("a swarm with an empty message", `{"command_id":"c1","message":"","swarm":{"path":"/w/m.yaml","budget":9}}`),
+		Entry("a null swarm", `{"command_id":"c1","swarm":null}`),
+		Entry("a swarm that is not an object", `{"command_id":"c1","swarm":"/w/m.yaml"}`),
+		Entry("a swarm with an unknown member", `{"command_id":"c1","swarm":{"path":"/w/m.yaml","budget":9,"gates":[]}}`),
+		Entry("a swarm with a wrong-case member", `{"command_id":"c1","swarm":{"Path":"/w/m.yaml","budget":9}}`),
+		Entry("a swarm with a repeated member", `{"command_id":"c1","swarm":{"path":"/a","path":"/b","budget":9}}`),
+		Entry("a swarm with a null member", `{"command_id":"c1","swarm":{"path":"/w/m.yaml","budget":null}}`),
+		Entry("a swarm with a member of the wrong type", `{"command_id":"c1","swarm":{"path":"/w/m.yaml","budget":"9"}}`),
 	)
 
 	DescribeTable("starts no job for a request it refuses",
@@ -194,6 +207,8 @@ var _ = Describe("Job start route", func() {
 		Entry("a null member", `{"command_id":null}`, jsonType),
 		Entry("a wrong-case member", `{"Command_ID":"c1"}`, jsonType),
 		Entry("a repeated member", `{"command_id":"c1","command_id":"c2"}`, jsonType),
+		Entry("a swarm with a message", `{"command_id":"c1","message":"hi","swarm":{"path":"/w/m.yaml","budget":9}}`, jsonType),
+		Entry("a swarm with an unknown member", `{"command_id":"c1","swarm":{"path":"/w/m.yaml","budget":9,"x":1}}`, jsonType),
 		Entry("a text/plain body", `{"command_id":"c1"}`, formType),
 		Entry("a cross-site request", `{"command_id":"c1"}`, siteType("cross-site")),
 	)
@@ -484,3 +499,26 @@ var _ = DescribeTable("keeps a job port's context live when the client cancels m
 		p.CancelJob = func(ctx context.Context, _, _ string) (Session, error) { return Session{}, block(ctx) }
 	}, http.MethodPost, jobCancelPath, `{"job_id":"`+jobID+`"}`),
 )
+
+var _ = Describe("The swarm job request against schemas/http.json", func() {
+	var validate func(key string, v any) error
+	BeforeEach(func() { validate = schemaValidator(readHTTPSchema()) })
+
+	DescribeTable("validates",
+		func(body string) { Expect(validateJSON("session-job-request", body, validate)).NotTo(HaveOccurred()) },
+		Entry("a swarm request", `{"command_id":"c1","swarm":{"path":"/w/m.yaml","budget":9}}`),
+		Entry("a plain request", `{"command_id":"c1","message":"hi","budget":5}`),
+	)
+
+	DescribeTable("rejects",
+		func(body string) { Expect(validateJSON("session-job-request", body, validate)).To(HaveOccurred()) },
+		Entry("a swarm with a message", `{"command_id":"c1","message":"hi","swarm":{"path":"/w/m.yaml","budget":9}}`),
+		Entry("a swarm with an empty message", `{"command_id":"c1","message":"","swarm":{"path":"/w/m.yaml","budget":9}}`),
+		Entry("a swarm with an unknown member", `{"command_id":"c1","swarm":{"path":"/w/m.yaml","budget":9,"x":1}}`),
+		Entry("a swarm without a path", `{"command_id":"c1","swarm":{"budget":9}}`),
+		Entry("a swarm without a budget", `{"command_id":"c1","swarm":{"path":"/w/m.yaml"}}`),
+		Entry("a swarm with a zero budget", `{"command_id":"c1","swarm":{"path":"/w/m.yaml","budget":0}}`),
+		Entry("a swarm with an empty path", `{"command_id":"c1","swarm":{"path":"","budget":9}}`),
+		Entry("a swarm with a path over 4096 characters", `{"command_id":"c1","swarm":{"path":"/`+strings.Repeat("p", 4096)+`","budget":9}}`),
+	)
+})

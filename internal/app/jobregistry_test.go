@@ -3,16 +3,20 @@ package app
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	"go.uber.org/goleak"
 
 	"github.com/baphled/flowstate/internal/provider"
 	"github.com/baphled/flowstate/internal/session"
@@ -1465,3 +1469,438 @@ func runnerStacks() string {
 	buf := make([]byte, 1<<20)
 	return string(buf[:runtime.Stack(buf, true)])
 }
+
+// validSwarmManifest is a one-packet manifest that passes ValidateSwarmManifest.
+const validSwarmManifest = `name: job-swarm
+scope: example.job
+coordinator: coordinator
+packets:
+  - id: read
+    scope: example.job.read
+    role: reader
+    task: "Read README.md."
+    source_sha256: 4f95c5442045828a47c409ef37572ccb809942d96bd4b7c67745090dccfdaaa5
+gates:
+  - name: always
+    description: always passes
+    command: "true"
+`
+
+// swarmCall is what a swarm runner was asked to run.
+type swarmCall struct {
+	path   string
+	budget int64
+}
+
+// swarmFake is a SwarmJobRunner that notes each call and signals enter as one begins; run, when set, decides its
+// answer, and it answers two children and no error otherwise.
+type swarmFake struct {
+	mu    sync.Mutex
+	calls []swarmCall
+	ctx   context.Context
+	enter chan struct{}
+	run   func(ctx context.Context) (SwarmExecResult, error)
+}
+
+func (f *swarmFake) do(ctx context.Context, _ *Store, _ *Session, path string, budget int64) (SwarmExecResult, error) {
+	f.mu.Lock()
+	f.calls, f.ctx = append(f.calls, swarmCall{path, budget}), ctx
+	f.mu.Unlock()
+	select {
+	case f.enter <- struct{}{}:
+	default:
+	}
+	if f.run == nil {
+		return twoChildren(), nil
+	}
+	return f.run(ctx)
+}
+
+func (f *swarmFake) seen() []swarmCall {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.calls)
+}
+
+func (f *swarmFake) runCtx() context.Context {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.ctx
+}
+
+// twoChildren is the result of a swarm that created the children child-1 and child-2.
+func twoChildren() SwarmExecResult {
+	return SwarmExecResult{Children: []SwarmChild{
+		{PacketID: "read", Session: store.Session{ID: "child-1"}}, {PacketID: "review", Session: store.Session{ID: "child-2"}}}}
+}
+
+// untilCancelled is a swarm run that holds until its context ends and then answers as RunSwarm does.
+func untilCancelled(ctx context.Context) (SwarmExecResult, error) {
+	<-ctx.Done()
+	return twoChildren(), fmt.Errorf("app: run swarm: %w: %w", ErrSessionCancelled, ctx.Err())
+}
+
+// swarmEnds is a session's swarm.job.* events, in log order.
+func swarmEnds(st *store.Store, sessionID string) []store.RecordedEvent {
+	return eventsOfType(st, sessionID, TypeSwarmJobCompleted, TypeSwarmJobFailed, TypeSwarmJobCancelled)
+}
+
+// noLeaksSince is nil once no goroutine started after baseline is left.
+func noLeaksSince(baseline goleak.Option) error {
+	return goleak.Find(baseline, goleak.IgnoreAnyFunction(ginkgoInterceptorSelect), goleak.IgnoreAnyFunction(ginkgoInterceptorCopy),
+		goleak.IgnoreTopFunction("database/sql.(*DB).connectionOpener"))
+}
+
+// swarmCommand is the swarm command c1 on the manifest at path and budget 100.
+func swarmCommand(path string) JobCommand {
+	return JobCommand{CommandID: "c1", Swarm: &SwarmJobCommand{Path: path, Budget: 100}}
+}
+
+// refusedSwarm is a swarm command the registry refuses before the lease, built on a fresh directory.
+type refusedSwarm struct {
+	name string
+	cmd  func(dir string) JobCommand
+}
+
+// refusedSwarms are the swarm commands the registry refuses before the lease.
+func refusedSwarms() []refusedSwarm {
+	pathCmd := func(file func(dir string) string) func(string) JobCommand {
+		return func(dir string) JobCommand { return swarmCommand(file(dir)) }
+	}
+	refusals := []refusedSwarm{
+		{"a relative path", func(string) JobCommand { return swarmCommand("swarm.yaml") }},
+		{"an empty path", func(string) JobCommand { return swarmCommand("") }},
+		{"a path over 4096 bytes", pathCmd(func(dir string) string { return filepath.Join(dir, strings.Repeat("p", MaxSwarmPathBytes)) })},
+		{"a zero budget", func(string) JobCommand { return JobCommand{CommandID: "c1", Swarm: &SwarmJobCommand{Path: "/x"}} }},
+		{"a path that does not exist", pathCmd(func(dir string) string { return filepath.Join(dir, "none.yaml") })},
+		{"a directory", pathCmd(func(dir string) string { return dir })},
+		{"a file over 1 MiB", pathCmd(func(dir string) string {
+			big := filepath.Join(dir, "big.yaml")
+			check(os.WriteFile(big, []byte(validSwarmManifest+"#"+strings.Repeat("x", MaxSwarmManifestBytes)), 0o600))
+			return big
+		})},
+		{"a file that is not a valid manifest", pathCmd(func(dir string) string {
+			bad := filepath.Join(dir, "bad.yaml")
+			check(os.WriteFile(bad, []byte("name: only-a-name\n"), 0o600))
+			return bad
+		})},
+	}
+	if runtime.GOOS != "windows" {
+		refusals = append(refusals,
+			refusedSwarm{"a FIFO", pathCmd(func(dir string) string {
+				fifo := filepath.Join(dir, "fifo.yaml")
+				check(exec.Command("mkfifo", fifo).Run())
+				return fifo
+			})},
+			refusedSwarm{"a symlink to a directory", pathCmd(func(dir string) string {
+				link := filepath.Join(GinkgoT().TempDir(), "dir.yaml")
+				check(os.Symlink(dir, link))
+				return link
+			})})
+	}
+	return refusals
+}
+
+var _ = Describe("JobRegistry swarm job (PLAN-RUN-001 R1i)", func() {
+	var (
+		st       *store.Store
+		sess     *store.Session
+		reg      *JobRegistry
+		fake     *swarmFake
+		streamed atomic.Int32
+		path     string
+		cmd      JobCommand
+	)
+	entered := func() {
+		select {
+		case <-fake.enter:
+		case <-time.After(10 * time.Second):
+			panic("the swarm runner was never called")
+		}
+	}
+	settle := func() { check(reg.wait(jobBG)) }
+	BeforeEach(func() {
+		st = must(store.OpenMemory())
+		DeferCleanup(func() { _ = st.Close() })
+		sess = jobSeed(st)
+		path = filepath.Join(GinkgoT().TempDir(), "swarm.yaml")
+		check(os.WriteFile(path, []byte(validSwarmManifest), 0o600))
+		fake, streamed = &swarmFake{enter: make(chan struct{}, 1)}, atomic.Int32{}
+		reg = jobs(st, JobRegistryConfig{Swarm: fake.do}, func() provider.Streamer { streamed.Add(1); return doneFact() })
+		cmd = swarmCommand(path)
+	})
+
+	Context("a new swarm command that succeeds", func() {
+		var job Job
+		BeforeEach(func() {
+			job = must(reg.Accept(jobBG, sess.ID, cmd))
+			settle()
+		})
+		It("is answered accepted", func() { Expect(job.State).To(Equal(JobAccepted)) })
+		It("records the swarm's digest in job.accepted", func() {
+			Expect(payloadFieldText(eventsOfType(st, sess.ID, TypeJobAccepted)[0].PayloadJSON, "payload_digest")).To(Equal(must(cmd.Digest())))
+		})
+		It("runs the swarm runner once", func() { Expect(fake.seen()).To(HaveLen(1)) })
+		It("runs it with the path and budget", func() { Expect(fake.seen()[0]).To(Equal(swarmCall{path, 100})) })
+		It("never runs the exec loop", func() { Expect(streamed.Load()).To(BeZero()) })
+		It("ends completed", func() { Expect(jobOf(st, sess.ID, job.JobID).State).To(Equal(JobCompleted)) })
+		It("records one swarm.job.completed", func() { Expect(eventsOfType(st, sess.ID, TypeSwarmJobCompleted)).To(HaveLen(1)) })
+		It("records accepted true", func() {
+			Expect(payloadFieldRaw(eventsOfType(st, sess.ID, TypeSwarmJobCompleted)[0].PayloadJSON, "accepted")).To(Equal("true"))
+		})
+		It("records the job id", func() {
+			Expect(payloadFieldText(eventsOfType(st, sess.ID, TypeSwarmJobCompleted)[0].PayloadJSON, "job_id")).To(Equal(job.JobID))
+		})
+		It("records the child ids", func() {
+			Expect(payloadFieldRaw(eventsOfType(st, sess.ID, TypeSwarmJobCompleted)[0].PayloadJSON, "child_ids")).To(Equal(`["child-1","child-2"]`))
+		})
+		It("records no other swarm end", func() { Expect(swarmEnds(st, sess.ID)).To(HaveLen(1)) })
+		It("leaves the parent active", func() { Expect(statusOf(st, sess.ID)).To(Equal("active")) })
+		It("records no turn.end or session.cancelled", func() {
+			Expect(eventsOfType(st, sess.ID, TypeTurnEnd, session.TypeSessionCancelled)).To(BeEmpty())
+		})
+		It("gives the slot back", func() { Expect(reg.InUse()).To(BeZero()) })
+		It("releases the run lease", func() { Expect(leaseFree(st, sess.ID)).To(Succeed()) })
+	})
+
+	if runtime.GOOS != "windows" { // creating a symlink or a FIFO needs rights and tools Windows may lack
+		Context("a swarm command whose manifest is a symlink to a manifest", func() {
+			var link string
+			BeforeEach(func() {
+				link = filepath.Join(GinkgoT().TempDir(), "link.yaml")
+				check(os.Symlink(path, link))
+			})
+			It("is accepted", func() { Expect(must(reg.Accept(jobBG, sess.ID, swarmCommand(link))).JobID).NotTo(BeEmpty()) })
+		})
+	}
+
+	Context("a swarm command whose gates reject the swarm", func() {
+		var job Job
+		BeforeEach(func() {
+			fake.run = func(context.Context) (SwarmExecResult, error) {
+				return twoChildren(), fmt.Errorf("app: run swarm job-swarm: %w: failed gates [always]", ErrSwarmNotAccepted)
+			}
+			job = must(reg.Accept(jobBG, sess.ID, cmd))
+			settle()
+		})
+		It("ends completed", func() { Expect(jobOf(st, sess.ID, job.JobID).State).To(Equal(JobCompleted)) })
+		It("records accepted false", func() {
+			Expect(payloadFieldRaw(eventsOfType(st, sess.ID, TypeSwarmJobCompleted)[0].PayloadJSON, "accepted")).To(Equal("false"))
+		})
+		It("records the children it created", func() {
+			Expect(payloadFieldRaw(eventsOfType(st, sess.ID, TypeSwarmJobCompleted)[0].PayloadJSON, "child_ids")).To(Equal(`["child-1","child-2"]`))
+		})
+		It("records no other swarm end", func() { Expect(swarmEnds(st, sess.ID)).To(HaveLen(1)) })
+		It("leaves the parent active", func() { Expect(statusOf(st, sess.ID)).To(Equal("active")) })
+	})
+
+	Context("a swarm command whose runner fails", func() {
+		var job Job
+		BeforeEach(func() {
+			fake.run = func(context.Context) (SwarmExecResult, error) {
+				return twoChildren(), errors.New("create child: disk full")
+			}
+			job = must(reg.Accept(jobBG, sess.ID, cmd))
+			settle()
+		})
+		It("ends failed", func() { Expect(jobOf(st, sess.ID, job.JobID).State).To(Equal(JobFailed)) })
+		It("records one swarm.job.failed", func() { Expect(eventsOfType(st, sess.ID, TypeSwarmJobFailed)).To(HaveLen(1)) })
+		It("records the job id and the child ids", func() {
+			Expect(eventsOfType(st, sess.ID, TypeSwarmJobFailed)[0].PayloadJSON).To(ContainSubstring(`"child_ids":["child-1","child-2"],"job_id":"` + job.JobID + `"`))
+		})
+		It("records no other swarm end", func() { Expect(swarmEnds(st, sess.ID)).To(HaveLen(1)) })
+		It("leaves the parent active", func() { Expect(statusOf(st, sess.ID)).To(Equal("active")) })
+		It("records no turn.end or session.cancelled", func() {
+			Expect(eventsOfType(st, sess.ID, TypeTurnEnd, session.TypeSessionCancelled)).To(BeEmpty())
+		})
+	})
+
+	Context("a swarm job held at its runner", func() {
+		var (
+			job     Job
+			release chan struct{}
+			letGo   func()
+		)
+		BeforeEach(func() {
+			release = make(chan struct{})
+			letGo = sync.OnceFunc(func() { close(release) })
+			DeferCleanup(letGo) // before the registry's Shutdown, so a held runner still ends
+			fake.run = func(ctx context.Context) (SwarmExecResult, error) {
+				select {
+				case <-release:
+					return twoChildren(), nil
+				case <-ctx.Done():
+					return untilCancelled(ctx)
+				}
+			}
+			job = must(reg.Accept(jobBG, sess.ID, cmd))
+			entered()
+		})
+		It("holds one slot", func() { Expect(reg.InUse()).To(Equal(1)) })
+		It("keeps the run lease", func() { Expect(leaseFree(st, sess.ID)).To(MatchError(store.ErrSessionBusy)) })
+		It("answers a duplicate with the same job", func() { Expect(must(reg.Accept(jobBG, sess.ID, cmd))).To(Equal(job)) })
+		It("runs the swarm once for a duplicate", func() {
+			_, _ = reg.Accept(jobBG, sess.ID, cmd)
+			letGo()
+			settle()
+			Expect(fake.seen()).To(HaveLen(1))
+		})
+		It("appends one job.accepted for a duplicate", func() {
+			_, _ = reg.Accept(jobBG, sess.ID, cmd)
+			Expect(eventsOfType(st, sess.ID, TypeJobAccepted)).To(HaveLen(1))
+		})
+		It("answers a changed swarm under the same command_id command_conflict", func() {
+			changed := swarmCommand(path)
+			changed.Swarm.Budget = 101
+			_, err := reg.Accept(jobBG, sess.ID, changed)
+			Expect(ErrorCode(err)).To(Equal(CodeCommandConflict))
+		})
+		It("answers a swarm command from another id session_busy", func() {
+			other := swarmCommand(path)
+			other.CommandID = "c2"
+			_, err := reg.Accept(jobBG, sess.ID, other)
+			Expect(ErrorCode(err)).To(Equal(CodeSessionBusy))
+		})
+		It("reports the job live", func() {
+			id, _ := reg.LiveJob(sess.ID)
+			Expect(id).To(Equal(job.JobID))
+		})
+	})
+
+	Context("a swarm job cancelled mid-run", func() {
+		var (
+			job      Job
+			failure  error
+			baseline goleak.Option
+		)
+		BeforeEach(func() {
+			baseline = goleak.IgnoreCurrent()
+			fake.run = untilCancelled
+			job = must(reg.Accept(jobBG, sess.ID, cmd))
+			entered()
+			failure = reg.Cancel(jobBG, sess.ID, job.JobID)
+		})
+		It("returns no error", func() { Expect(failure).NotTo(HaveOccurred()) })
+		It("ends the job cancelled", func() { Expect(jobOf(st, sess.ID, job.JobID).State).To(Equal(JobCancelled)) })
+		It("records one swarm.job.cancelled", func() { Expect(eventsOfType(st, sess.ID, TypeSwarmJobCancelled)).To(HaveLen(1)) })
+		It("records no other swarm end", func() { Expect(swarmEnds(st, sess.ID)).To(HaveLen(1)) })
+		It("records the children it created", func() {
+			Expect(payloadFieldRaw(eventsOfType(st, sess.ID, TypeSwarmJobCancelled)[0].PayloadJSON, "child_ids")).To(Equal(`["child-1","child-2"]`))
+		})
+		It("leaves the parent active", func() { Expect(statusOf(st, sess.ID)).To(Equal("active")) })
+		It("records no session.cancelled", func() { Expect(eventsOfType(st, sess.ID, session.TypeSessionCancelled)).To(BeEmpty()) })
+		It("cancels the runner's context", func() { Expect(fake.runCtx().Err()).To(MatchError(context.Canceled)) })
+		It("gives the slot back", func() { Expect(reg.InUse()).To(BeZero()) })
+		It("releases the run lease", func() { Expect(leaseFree(st, sess.ID)).To(Succeed()) })
+		It("leaves no goroutine behind", func() {
+			Eventually(func() error { return noLeaksSince(baseline) }).WithTimeout(5 * time.Second).WithPolling(20 * time.Millisecond).Should(Succeed())
+		})
+	})
+
+	Context("a swarm job a shutdown cuts short", func() {
+		var job Job
+		BeforeEach(func() {
+			fake.run = untilCancelled
+			job = must(reg.Accept(jobBG, sess.ID, cmd))
+			entered()
+			check(reg.Shutdown(jobBG))
+		})
+		It("records the job interrupted", func() { Expect(jobOf(st, sess.ID, job.JobID).State).To(Equal(JobInterrupted)) })
+		It("with the reason shutdown", func() {
+			Expect(payloadFieldText(eventsOfType(st, sess.ID, TypeSessionInterrupted)[0].PayloadJSON, "reason")).To(Equal(ReasonShutdown))
+		})
+		It("records no swarm end", func() { Expect(swarmEnds(st, sess.ID)).To(BeEmpty()) })
+		It("leaves the parent active", func() { Expect(statusOf(st, sess.ID)).To(Equal("active")) })
+		It("gives the slot back", func() { Expect(reg.InUse()).To(BeZero()) })
+	})
+
+	Context("a swarm job a lost process left accepted", func() {
+		var job Job
+		BeforeEach(func() {
+			leftAccepted(st, sess.ID)
+			job = must(reg.Accept(jobBG, sess.ID, cmd))
+			settle()
+		})
+		It("is recorded interrupted by the next command", func() { Expect(jobOf(st, sess.ID, "old").State).To(Equal(JobInterrupted)) })
+		It("with the reason process_lost", func() {
+			Expect(payloadFieldText(eventsOfType(st, sess.ID, TypeSessionInterrupted)[0].PayloadJSON, "reason")).To(Equal(ReasonProcessLost))
+		})
+		It("then runs the next command's swarm", func() { Expect(jobOf(st, sess.ID, job.JobID).State).To(Equal(JobCompleted)) })
+	})
+
+	Context("a registry with no swarm runner", func() {
+		var err error
+		BeforeEach(func() {
+			reg = jobs(st, JobRegistryConfig{}, doneFact)
+			_, err = reg.Accept(jobBG, sess.ID, cmd)
+		})
+		It("refuses a swarm command as a configuration error", func() { Expect(err).To(MatchError(ErrExecLoopConfig)) })
+		It("appends nothing", func() { Expect(logTypes(st, sess.ID)).To(HaveLen(1)) })
+	})
+
+	Context("a swarm command with a message", func() {
+		var err error
+		BeforeEach(func() {
+			cmd.Message = "hi"
+			_, err = reg.Accept(jobBG, sess.ID, cmd)
+		})
+		It("is refused as usage", func() { Expect(ErrorCode(err)).To(Equal(CodeUsage)) })
+		It("appends nothing", func() { Expect(logTypes(st, sess.ID)).To(HaveLen(1)) })
+	})
+
+	for _, c := range refusedSwarms() {
+		Context("with "+c.name, func() {
+			var err error
+			BeforeEach(func() {
+				_, err = reg.Accept(jobBG, sess.ID, c.cmd(GinkgoT().TempDir()))
+			})
+			It("is refused as usage", func() { Expect(ErrorCode(err)).To(Equal(CodeUsage)) })
+			It("appends no event", func() { Expect(logTypes(st, sess.ID)).To(HaveLen(1)) })
+			It("holds no lease", func() { Expect(leaseFree(st, sess.ID)).To(Succeed()) })
+			It("holds no slot", func() { Expect(reg.InUse()).To(BeZero()) })
+			It("runs no swarm", func() { Expect(fake.seen()).To(BeEmpty()) })
+		})
+	}
+
+	// refusedParent is a parent a swarm job cannot run on: session_terminal, with nothing taken or appended.
+	for _, c := range []struct {
+		name   string
+		target func() string
+	}{
+		{"a child session", func() string {
+			return must(st.CreateChildSession(jobBG, must(session.NewID()), sess.ID, "scripted", "scripted-model", "harness", "sha")).ID
+		}},
+		{"a cancelled session", func() string { check(st.UpdateSessionStatus(jobBG, sess.ID, "cancelled")); return sess.ID }},
+		{"a failed session", func() string { check(st.UpdateSessionStatus(jobBG, sess.ID, "failed")); return sess.ID }},
+		{"a completed session", func() string { check(st.UpdateSessionStatus(jobBG, sess.ID, "completed")); return sess.ID }},
+		{"a paused session", func() string { check(st.UpdateSessionStatus(jobBG, sess.ID, "paused")); return sess.ID }},
+	} {
+		Context("on "+c.name, func() {
+			var (
+				err    error
+				id     string
+				before int
+			)
+			BeforeEach(func() {
+				id = c.target()
+				before = len(logTypes(st, id))
+				_, err = reg.Accept(jobBG, id, cmd)
+			})
+			It("is refused with session_terminal", func() { Expect(ErrorCode(err)).To(Equal(CodeSessionTerminal)) })
+			It("appends no event", func() { Expect(logTypes(st, id)).To(HaveLen(before)) })
+			It("holds no lease", func() { Expect(leaseFree(st, id)).To(Succeed()) })
+			It("holds no slot", func() { Expect(reg.InUse()).To(BeZero()) })
+			It("runs no swarm", func() { Expect(fake.seen()).To(BeEmpty()) })
+		})
+	}
+
+	Context("on a session whose run lease another run holds", func() {
+		var err error
+		BeforeEach(func() {
+			acquireTestLease(st, "exec:"+sess.ID, "cli")
+			_, err = reg.Accept(jobBG, sess.ID, cmd)
+		})
+		It("is refused with session_busy", func() { Expect(ErrorCode(err)).To(Equal(CodeSessionBusy)) })
+		It("holds no slot", func() { Expect(reg.InUse()).To(BeZero()) })
+	})
+})

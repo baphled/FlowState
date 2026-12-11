@@ -6,6 +6,8 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"unicode/utf8"
@@ -21,6 +23,14 @@ var (
 	ErrCommandConflict = errors.New("command_conflict: command_id already accepted with a different payload")
 	// ErrJobCapReached reports the serve-wide cap of concurrent jobs: a retryable refusal, HTTP 429, no unlock remedy.
 	ErrJobCapReached = errors.New("job_cap_reached: too many jobs are running; retry when one has finished")
+)
+
+// Bounds of a swarm job's manifest path (PLAN-RUN-001 R1i).
+const (
+	// MaxSwarmPathBytes bounds the manifest path.
+	MaxSwarmPathBytes = 4096
+	// MaxSwarmManifestBytes bounds the manifest file, read after its symlinks resolve.
+	MaxSwarmManifestBytes = 1 << 20
 )
 
 // jobCommandID is the command_id charset, the session-job-request schema's pattern.
@@ -41,7 +51,7 @@ func refusalCode(err error) string {
 
 // Validate reports the first contract violation of c, wrapping ErrUsage, or nil: command_id of 1 to
 // MaxJobCommandIDChars characters of [A-Za-z0-9._:-], message of at most MaxJobMessageChars characters, no
-// negative budget or max_tokens, and max_turns of at most MaxTurnsLimit.
+// negative budget or max_tokens, max_turns of at most MaxTurnsLimit, and a swarm that meets validateSwarm.
 func (c JobCommand) Validate() error {
 	if c.CommandID == "" {
 		return fmt.Errorf("%w: command_id is required", ErrUsage)
@@ -61,6 +71,50 @@ func (c JobCommand) Validate() error {
 	if c.MaxTurns < 0 || c.MaxTurns > MaxTurnsLimit {
 		return fmt.Errorf("%w: max_turns must be from 1 to %d, or 0 for the default", ErrUsage, MaxTurnsLimit)
 	}
+	return c.validateSwarm()
+}
+
+// validateSwarm checks the swarm member without touching the file system: the command is exclusive with a message
+// and the run limits, the budget is positive, and the path is absolute and at most MaxSwarmPathBytes.
+func (c JobCommand) validateSwarm() error {
+	sw := c.Swarm
+	switch {
+	case sw == nil:
+		return nil
+	case c.Message != "":
+		return fmt.Errorf("%w: swarm and message are exclusive", ErrUsage)
+	case c.Budget != 0 || c.MaxTokens != 0 || c.MaxTurns != 0:
+		return fmt.Errorf("%w: swarm takes its own budget, not budget, max_tokens or max_turns", ErrUsage)
+	case sw.Budget <= 0:
+		return fmt.Errorf("%w: swarm budget must be positive", ErrUsage)
+	case sw.Path == "" || len(sw.Path) > MaxSwarmPathBytes:
+		return fmt.Errorf("%w: swarm path must be 1 to %d bytes", ErrUsage, MaxSwarmPathBytes)
+	case !filepath.IsAbs(sw.Path):
+		return fmt.Errorf("%w: swarm path must be absolute", ErrUsage)
+	}
+	return nil
+}
+
+// CheckSwarmFile reports a usage error unless path, after its symlinks resolve, is a regular file of at most
+// MaxSwarmManifestBytes that passes the swarm manifest validation. It stats before it opens, so a FIFO is refused
+// without being read. A swarm job runs it before the run lease is taken, never under the acceptance lock.
+func CheckSwarmFile(path string) error {
+	resolved, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return fmt.Errorf("%w: swarm manifest: %v", ErrUsage, err)
+	}
+	info, err := os.Stat(resolved)
+	switch {
+	case err != nil:
+		return fmt.Errorf("%w: swarm manifest: %v", ErrUsage, err)
+	case !info.Mode().IsRegular():
+		return fmt.Errorf("%w: swarm manifest is not a regular file", ErrUsage)
+	case info.Size() > MaxSwarmManifestBytes:
+		return fmt.Errorf("%w: swarm manifest is over %d bytes", ErrUsage, MaxSwarmManifestBytes)
+	}
+	if _, err := ValidateSwarmManifest(resolved); err != nil {
+		return fmt.Errorf("%w: %v", ErrUsage, err)
+	}
 	return nil
 }
 
@@ -68,7 +122,8 @@ func (c JobCommand) Validate() error {
 // digest: it is taken over the decoded, validated typed command, never over raw bytes, so field order,
 // whitespace and JSON escapes do not count. The text is jobDigestDomain, one `name=value` line for each
 // non-zero limit in the order budget, max_tokens, max_turns, then `message:` and the message: an absent and a
-// zero limit write nothing, and message, budget, max_tokens and max_turns each change the digest.
+// zero limit write nothing, and message, budget, max_tokens and max_turns each change the digest. A swarm adds
+// `swarm_path=<quoted path>` and `swarm_budget=N` lines after the limits; a command without one is unchanged.
 func (c JobCommand) Digest() (string, error) {
 	if err := c.Validate(); err != nil {
 		return "", err
@@ -83,6 +138,9 @@ func (c JobCommand) Digest() (string, error) {
 	line("budget", c.Budget)
 	line("max_tokens", c.MaxTokens)
 	line("max_turns", c.MaxTurns)
+	if c.Swarm != nil { // a command without one writes nothing here, so its digest is the one it always had
+		fmt.Fprintf(&text, "swarm_path=%q\nswarm_budget=%d\n", c.Swarm.Path, c.Swarm.Budget)
+	}
 	fmt.Fprintf(&text, "message:%s", c.Message)
 	sum := sha256.Sum256([]byte(text.String()))
 	return hex.EncodeToString(sum[:]), nil

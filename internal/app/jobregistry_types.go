@@ -28,6 +28,10 @@ type JobAppender interface {
 // through: the composition root's provider resolution and failover decoration for sess, for the limits of cmd.
 type JobStreamer func(ctx context.Context, sess *store.Session, cmd JobCommand) (provider.Streamer, error)
 
+// SwarmJobRunner runs the manifest swarm at path on parent with budget as its pool and returns the children it
+// created: RunSwarmFile, or a fake in specs. A swarm job calls it once, on the job's context.
+type SwarmJobRunner func(ctx context.Context, st *Store, parent *Session, path string, budget int64) (SwarmExecResult, error)
+
 // JobRegistryConfig is what NewJobRegistry is built from. A nil Log or Appender is the store's own.
 type JobRegistryConfig struct {
 	// Store is the session store: its leases, its event log and its writers. Required.
@@ -40,6 +44,8 @@ type JobRegistryConfig struct {
 	Loop SessionExecLoopRequest
 	// Streamer resolves each job's streamer. Required.
 	Streamer JobStreamer
+	// Swarm runs a swarm job's manifest; a registry without one refuses a swarm command as a configuration error.
+	Swarm SwarmJobRunner
 	// MaxConcurrent caps the jobs the registry holds at once; MaxConcurrentJobs when not positive.
 	MaxConcurrent int
 	// Log reads the jobs recorded in a session's log.
@@ -64,6 +70,7 @@ type JobRegistry struct {
 	dbPath   string
 	loop     SessionExecLoopRequest
 	streamer JobStreamer
+	swarm    SwarmJobRunner
 	log      JobLogReader
 	appender JobAppender
 	limit    int
