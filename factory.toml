@@ -73,7 +73,7 @@ budget_prefix = "FLOWSTATE_PR_MAX"
 change_kinds = "feat=feature fix=fix chore=chore docs=docs refactor=refactor test=test perf=perf revert=revert"
 
 [services]
-publisher = "flowstate-admission.service"  # the admission publisher's user unit
+publisher = "software-factory-publisher.service"  # the admission publisher's user unit
 
 [paths]
 links = "~/.cache/flowstate-pipeline"  # where the scripts are linked
