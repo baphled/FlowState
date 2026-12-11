@@ -2,6 +2,14 @@
 
 All notable changes to the FlowState project will be documented in this file.
 
+## [1.41.0](https://github.com/baphled/FlowState/compare/v1.40.0...v1.41.0) (2026-12-11)
+
+### Features
+
+* **app:** run a swarm as a durable job on its parent session ([#683](https://github.com/baphled/FlowState/issues/683)) ([3fcd47e](https://github.com/baphled/FlowState/commit/3fcd47e325977e947fb398f530feb1e83962164e))
+* **server:** keep a run's command id when it is retried ([#682](https://github.com/baphled/FlowState/issues/682)) ([1cc3c74](https://github.com/baphled/FlowState/commit/1cc3c749e24ef3ed400221b114e77fc4e544b81a))
+* **server:** start and cancel a swarm from the session page ([#686](https://github.com/baphled/FlowState/issues/686)) ([01eecd6](https://github.com/baphled/FlowState/commit/01eecd608bb349d4b5695f3de26a7d0a5141dd19))
+
 ## [1.40.0](https://github.com/baphled/FlowState/compare/v1.39.0...v1.40.0) (2026-12-11)
 
 ### Features
