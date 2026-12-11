@@ -116,9 +116,19 @@ keys are 400 `usage` (client input, unlike the config's `config_invalid`).
 
 The durable job routes of PLAN-RUN-001 are served through `handleSessions` behind three job ports of
 `server.Ports`: `POST /sessions/{id}/jobs` takes a `session-job-request` and answers 202 `session-job`, and
-`GET /sessions/{id}/jobs` answers the `session-jobs` array, oldest first. `POST /sessions/{id}/cancel` with a
-JSON body naming a `job_id` cancels that job and answers the session row; with no body it still cancels the
-whole session. `flowstate serve` binds all three to one job registry it builds from its store and configuration
+`GET /sessions/{id}/jobs` answers the `session-jobs` array, oldest first. A `session-job-request` carries at
+most one of an optional `message`, a follow-up turn on an active, paused or completed root session (the
+ADR-002 amendment), and a `swarm` command `{path, budget}` (PLAN-RUN-001 R1i). A swarm command runs the
+manifest swarm on its parent session as a durable job instead of the exec loop: the path must be absolute,
+at most 4096 bytes, and resolve to a regular manifest file of at most 1 MiB that passes manifest
+validation, all checked before the run lease; the job creates the children and runs admission and the
+gates, runs no provider turns, and ends with one `swarm.job.completed` (with `accepted` true or false),
+`swarm.job.failed` or `swarm.job.cancelled` event, never ending the parent session. `POST
+/sessions/{id}/cancel` with a JSON body naming a `job_id` cancels that job and answers the session row; a
+swarm job cancelled this way leaves its parent `active`. With no body the cancel ends the session: it first
+cancels the session's live job, if there is one, then cancels the session, and it answers 409
+`session_busy` when a synchronous run holds the session's event writer (PLAN-RUN-001 R1h).
+`flowstate serve` binds all three to one job registry it builds from its store and configuration
 (PLAN-RUN-001 R1c.2): a job runs on its session's provider under the allowlist, workdir, agent, hook, skill and
 compaction settings of that serve, within the limits of its command. On SIGTERM the listener drains first; serve
 then stops every live job and waits up to 5 s for all of them to record `session.interrupted` (reason `shutdown`,
