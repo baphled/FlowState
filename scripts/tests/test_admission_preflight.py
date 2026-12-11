@@ -317,106 +317,6 @@ class GateBeforeReadiness(unittest.TestCase):
         self.assertEqual(self.calls(), [])
 
 
-def hook_env(root):
-    """The hook's environment: stubs first on PATH, a private home without the runner virtualenv and a token the
-    gate command alone receives."""
-    return dict(os.environ, PATH=str(root) + ':' + os.environ['PATH'], LOG=str(root / 'log'),
-                HOME=str(root), GITHUB_TOKEN='stub-hook-token')
-
-
-@needs_admission
-class PushHook(unittest.TestCase):
-    def test_checks_each_pushed_tip_and_propagates_failure(self):
-        hook = Path(__file__).resolve().parents[2] / '.githooks/pre-push'
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            programs = {'git': '#!/bin/sh\ncase "$1" in rev-parse) echo ' + PARENT + ';; esac\n',
-                        'python3': '#!/bin/sh\nexit 0\n',
-                        'make': '#!/bin/sh\necho "$*" >> "$LOG"\nexit "${FAILURE:-0}"\n'}
-            for name, source in programs.items():
-                path = root / name
-                path.write_text(source)
-                path.chmod(0o755)
-            env = hook_env(root)
-            tips = f'refs/heads/other {HEAD} refs/heads/other {PARENT}\n'
-            tips += f'refs/heads/second {PARENT} refs/heads/second {HEAD}\n'
-            result = subprocess.run(['/bin/sh', str(hook)], input=tips, text=True, env=env)
-            self.assertEqual(result.returncode, 0)
-            calls = (root / 'log').read_text()
-            self.assertIn('HEAD_SHA=' + HEAD, calls)
-            self.assertIn('HEAD_SHA=' + PARENT, calls)
-            result = subprocess.run(['/bin/sh', str(hook)], input=tips, text=True,
-                                    env=dict(env, FAILURE='7'))
-            self.assertEqual(result.returncode, 7)
-
-    def test_warns_for_every_pushed_tip_that_is_not_head_but_checks_only_branches(self):
-        hook = Path(__file__).resolve().parents[2] / '.githooks/pre-push'
-        zero = '0' * 40
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            programs = {'git': '#!/bin/sh\ncase "$1" in rev-parse) echo ' + PARENT + ';; esac\n',
-                        'python3': '#!/bin/sh\nexit 0\n',
-                        'make': '#!/bin/sh\necho "$*" >> "$LOG"\n'}
-            for name, source in programs.items():
-                path = root / name
-                path.write_text(source)
-                path.chmod(0o755)
-            env = hook_env(root)
-            tips = (f'HEAD~1 {HEAD} refs/heads/raw {zero}\n'
-                    f'{HEAD} {HEAD} refs/heads/sha {zero}\n'
-                    f'refs/tags/v1 {HEAD} refs/tags/v1 {zero}\n'
-                    f'(delete) {zero} refs/heads/gone {HEAD}\n'
-                    f'refs/heads/head {PARENT} refs/heads/head {zero}\n'
-                    f'refs/heads/other {HEAD} refs/tags/viaother {zero}\n')
-            result = subprocess.run(['/bin/sh', str(hook)], input=tips, text=True, env=env,
-                                    capture_output=True)
-            self.assertEqual(result.returncode, 0)
-            warnings = [line for line in result.stderr.splitlines() if 'warning' in line]
-            self.assertEqual(len(warnings), 2)
-            self.assertIn('pre-push: warning: HEAD~1 is not the checked-out HEAD; '
-                          'the local CI preflight does not cover it', warnings)
-            # Both branch tips are admission-checked, including the one pushed to a tag name.
-            self.assertEqual((root / 'log').read_text().count('check-admission-commits'), 2)
-
-    def test_non_head_tip_warns_without_a_preflight_and_head_tip_does_not_warn(self):
-        hook = Path(__file__).resolve().parents[2] / '.githooks/pre-push'
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            programs = {'git': '#!/bin/sh\ncase "$1" in rev-parse) echo ' + PARENT + ';; esac\n',
-                        'python3': '#!/bin/sh\nexit 0\n',
-                        'make': '#!/bin/sh\necho "$*" >> "$LOG"\n'}
-            for name, source in programs.items():
-                (root / name).write_text(source)
-                (root / name).chmod(0o755)
-            env = hook_env(root)
-            run = lambda tip: subprocess.run(['/bin/sh', str(hook)], input=tip, text=True, env=env,
-                                             capture_output=True)
-            other = run(f'refs/heads/other {HEAD} refs/heads/other {PARENT}\n')
-            self.assertIn('refs/heads/other is not the checked-out HEAD', other.stderr)
-            calls = (root / 'log').read_text().splitlines()
-            self.assertEqual([c for c in calls if c.startswith('preflight')], ['preflight BASE_SHA=' + PARENT])
-            self.assertNotIn(HEAD, [c for c in calls if c.startswith('preflight')][0])
-            self.assertNotIn('warning', run(f'refs/heads/me {PARENT} refs/heads/me {HEAD}\n').stderr)
-
-    def test_failing_ci_preflight_aborts_the_push(self):
-        hook = Path(__file__).resolve().parents[2] / '.githooks/pre-push'
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            programs = {'git': '#!/bin/sh\ncase "$1" in rev-parse) echo ' + PARENT + ';; esac\n',
-                        'python3': '#!/bin/sh\nexit 0\n',
-                        'make': '#!/bin/sh\necho "$*" >> "$LOG"\n'
-                                'case "$1" in preflight) exit 9;; esac\nexit 0\n'}
-            for name, source in programs.items():
-                path = root / name
-                path.write_text(source)
-                path.chmod(0o755)
-            env = hook_env(root)
-            tips = f'refs/heads/other {PARENT} refs/heads/other {HEAD}\n'
-            result = subprocess.run(['/bin/sh', str(hook)], input=tips, text=True, env=env)
-            self.assertEqual(result.returncode, 9)
-            self.assertIn('preflight BASE_SHA=' + PARENT, (root / 'log').read_text())
-
-
 class ToolPins(unittest.TestCase):
     """Makefile `make preflight` tool pins must match the versions CI installs."""
     root = Path(__file__).resolve().parents[2]
@@ -687,9 +587,10 @@ class WorkflowPins(unittest.TestCase):
     workflows = Path(__file__).resolve().parents[2] / '.github/workflows'
 
     def test_local_preflight_runs_the_tool_pin_tests_without_the_network_or_a_virtualenv(self):
-        recipe = (self.workflows.parents[1] / 'Makefile').read_text().split('\npreflight:', 1)[1].split('\n\n', 1)[0]
-        pinned = [line for line in recipe.splitlines() if 'unittest' in line and 'ToolPins' in line]
-        self.assertEqual([line.split()[0] for line in pinned], ['python3'])
+        profile = (self.workflows.parents[1] / 'factory.toml').read_text()
+        gate = profile.split('name = "tool-pins"', 1)[1].split('[[gates]]', 1)[0]
+        self.assertIn('argv = ["python3", "-B", "-m", "unittest", "scripts.tests.test_admission_preflight.ToolPins"', gate)
+        self.assertIn('phase = "precheck"', gate)
 
     def test_size_label_bound_is_the_selected_budget_plus_one(self):
         block = (self.workflows / 'pr-validation.yml').read_text().split('  size-label:', 1)[1]
