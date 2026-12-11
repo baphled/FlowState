@@ -15,13 +15,14 @@
  * controls show their own outcome. `RunControls` (W4b.1) mounts beneath the actions with the same
  * id, status and token and owns its own store's lifetime. The router mounts one route at a time,
  * so the children's clear-on-unmount is safe.
+ * On `runAccepted` (W9) the page reloads the detail and bumps a `resume` counter for the timeline.
  * `ChildSessions` (W7a.1) mounts beneath the run controls with the same id and token, and a child
  * session's page (`parent_id` non-empty) opens with a `data-parent-link` to its parent's page.
  *
  * The page root is a plain element, not a `main`: `SessionDetail` carries the page's landmark and
  * heading, and the timeline and the controls keep the same landmark context they were audited in.
  */
-import { computed } from 'vue';
+import { computed, ref } from 'vue';
 import { RouterLink, useRoute } from 'vue-router';
 import { useSessionDetailStore } from '../../stores/session/detail';
 import SessionActions from './SessionActions.vue';
@@ -49,6 +50,15 @@ const sessionStatus = computed(() => detail.detail?.status ?? '');
 /** The parent session's id, empty for a root session or while no detail is held. */
 const parentId = computed(() => detail.detail?.parent_id ?? '');
 
+/** Bumped when a run or follow-up was accepted: the timeline re-opens its stream from its last id on each change. */
+const resume = ref(0);
+
+/** Reloads the detail after an accepted run (so `active` shows) and tells the timeline to resume. */
+function accepted(): void {
+  reload();
+  resume.value += 1;
+}
+
 /** Reloads the route's session once the controls closed it or its active job ended, so the status refreshes and close and run disable. */
 function reload(): void {
   void detail.loadDetail(id.value, { token: props.token });
@@ -66,7 +76,7 @@ function reload(): void {
       </RouterLink>
     </nav>
     <SessionDetail :session-id="id" :token="token" />
-    <SessionTimeline :session-id="id" :token="token" />
+    <SessionTimeline :session-id="id" :token="token" :resume="resume" />
     <SessionActions
       :session-id="id"
       :session-status="sessionStatus"
@@ -77,7 +87,9 @@ function reload(): void {
       :session-id="id"
       :session-status="sessionStatus"
       :token="token"
+      :parent-id="parentId"
       @job-ended="reload"
+      @run-accepted="accepted"
     />
     <ChildSessions :session-id="id" :token="token" />
   </div>

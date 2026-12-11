@@ -23,6 +23,10 @@
  * is not announced, and carrying a line when the store reconnects or the stream closes. Its
  * `data-state` is the store's own status, so the state is read from the attribute, and the change
  * is announced because the element already existed when its text changed.
+ *
+ * `resume` (W9) is a counter: when it changes the SAME session is opened again, and the store
+ * resumes from its last id, so a follow-up turn follows the earlier ones with no gap and no
+ * repeated event. No other prop change reopens it.
  */
 import { computed, onMounted, onUnmounted, watch } from 'vue';
 import BaseButton from '../../components/BaseButton.vue';
@@ -36,6 +40,8 @@ interface Props {
   sessionId: string;
   /** The bearer token sent as `Authorization: Bearer` when set; nothing is sent while it is unset. */
   token?: string;
+  /** A counter the page bumps when a turn was accepted: each change re-opens the same session, so the store resumes from its last id. */
+  resume?: number;
 }
 
 /** The StateView statuses a timeline takes: StateView's `empty` is never a timeline state, so it is left out. */
@@ -92,6 +98,13 @@ watch(
   (id) => {
     store.close();
     store.open(id, { token: props.token });
+  },
+);
+
+watch(
+  () => props.resume,
+  () => {
+    open();
   },
 );
 

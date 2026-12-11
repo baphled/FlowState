@@ -186,6 +186,29 @@ describe('SessionTimeline', () => {
     });
   });
 
+  describe('Given the resume counter (W9)', () => {
+    it('opens the same session again with the token when it changes', async () => {
+      const view = attach('s1', TOKEN);
+      await view.setProps({ resume: 1 });
+      expect(store.open.mock.calls).toEqual([
+        ['s1', { token: TOKEN }],
+        ['s1', { token: TOKEN }],
+      ]);
+    });
+
+    it('does not close the stream when it changes', async () => {
+      const view = attach('s1', TOKEN);
+      await view.setProps({ resume: 1 });
+      expect(store.close).not.toHaveBeenCalled();
+    });
+
+    it('opens nothing more for an unrelated prop change', async () => {
+      const view = attach('s1', TOKEN);
+      await view.setProps({ token: 'other' });
+      expect(store.open).toHaveBeenCalledTimes(1);
+    });
+  });
+
   describe('Given no token configured', () => {
     it('calls open with no token on mount', () => {
       attach('s1');
