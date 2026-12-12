@@ -27,13 +27,14 @@ jobs:
       statuses: read
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - name: Install pinned verifier dependency
-        run: python3 -m pip install -r scripts/requirements-admission.txt
-      - name: Report publisher liveness (the required status decides the merge)
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: python3 -B -m scripts.admission_runner --watch "$HEAD_SHA"
+        with:
+          persist-credentials: false
+      # The shared publisher's liveness, watched by the factory's monitor against this repository's factory.toml
+      # (the required merge-admission status decides the merge; PLAN-FACTORY-005 FP13). Pinned to the v1.26.0 commit.
+      - uses: baphled/software-factory/.github/actions/merge-admission-result@af3ffda6e792031194cc618164107585b4cecbca # v1.26.0
+        with:
+          factory-ref: af3ffda6e792031194cc618164107585b4cecbca
+          github-token: ${{ github.token }}
 
   # Every pull request and push to next, whatever paths changed; Build needs it, so a finding blocks the merge.
   secrets:
