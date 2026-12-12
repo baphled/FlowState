@@ -105,7 +105,7 @@ Without the trailer, the commit has no verifiable admission chain; the Project M
 ### Enforcement sequence
 
 1. PR is OPEN, not draft, MERGEABLE, base is `next`.
-2. The `flowstate/merge-admission` status is SUCCESS on the **exact head SHA** — not on an ancestor, not on a rebase.
+2. The `merge-admission` status is SUCCESS on the **exact head SHA** — not on an ancestor, not on a rebase.
 3. The head commit carries **exactly one** `Project-Metadata:` trailer matching the Dropbox attempts pattern.
 4. The trailer is extracted and injected as `--body` to `gh pr merge --squash`.
 5. The subject is the PR title (must be Conventional-Commit-compatible) with the `(#<PR number>)` suffix appended.

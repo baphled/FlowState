@@ -144,6 +144,8 @@ except Exception as error:
 print(json.dumps(github.statuses))
 '''
 
+# The stub answers the context the repository's profile names (make_merge runs the real script against that profile),
+# so this value follows `checks.admission_context` in factory.toml and changes with it, never before it.
 CONTEXT, TIPPED = "flowstate/merge-admission", SUCCESS + " (tip " + TIP + ")"
 GH_STUB = '''#!%s
 # The merge script's `gh`: every call is logged as one JSON argv line, then answered from GH_STUB_* (a PR view,
@@ -684,7 +686,7 @@ class MergeScriptTest(unittest.TestCase):
         check) and nowhere earlier, which pins that the repository's profile is what names the context."""
         profile = tomllib.loads((ROOT / "factory.toml").read_text())
         context = profile["checks"]["admission_context"]
-        self.assertEqual(context, CONTEXT)  # until FP10: the rig's context is the profile's
+        self.assertEqual(context, CONTEXT)  # the rig's context is the profile's: they change together (FP12), never one alone
         code, out, err, script, calls = self.make_merge("DRY_RUN=1", status=admission_status(("success", TIPPED), context=context + "-other"))
         self.assertNotEqual(code, 0)  # the script's 1, which make reports as its own error
         self.assertEqual(script, ["scripts/merge_pr.sh", "--pr", "507", "--dry-run"])
