@@ -106,7 +106,7 @@ copies it from the tree when the base lacks it, the same bootstrap gap as below)
 `scripts/docs_contract.mjs` (`make check-documentation`),
 `scripts/check_commit_subject.py`, the `gofmt` and `make check` steps, `npm ci`
 lifecycle scripts, and the unit tests inside the `make check-*` targets. The
-tamper-resistant gate is the external `flowstate/merge-admission` status, whose
+tamper-resistant gate is the external `merge-admission` status, whose
 code runs outside the pull request, together with the exact-head independent
 review; changes to any file named in this paragraph need that review as closely
 as a checker change. For a pull request whose base is a feature branch rather
@@ -150,7 +150,7 @@ and Windows.
 From the checkout root, install `scripts/requirements-admission.txt` in your
 Python environment and run `make install-hooks` once. The pre-push stub
 fetches `origin/next` and admission-checks `HEAD` only. Any other pushed tip is left to the
-exact-head `flowstate/merge-admission` status, which still gates every merge.
+exact-head `merge-admission` status, which still gates every merge.
 It validates every new commit's external metadata against that commit's immediate
 parent and complete blob manifest using the same validators as live admission.
 Missing records, credentials and mismatched parents fail the push.
@@ -179,7 +179,7 @@ to claim they reviewed a new candidate.
 These commands perform no status writes and need no App signing credentials.
 They do not check publisher configuration or grant merge authority. A trusted
 admission runner must still execute live admission and publish
-`flowstate/merge-admission` on that exact head. An absent status means publication
+`merge-admission` on that exact head. An absent status means publication
 has not completed; green admission unit tests or Build cannot supply it.
 
 ## Release to main
