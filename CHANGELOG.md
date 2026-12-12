@@ -2,6 +2,17 @@
 
 All notable changes to the FlowState project will be documented in this file.
 
+## [1.42.0](https://github.com/baphled/FlowState/compare/v1.41.0...v1.42.0) (2026-12-12)
+
+### Features
+
+* **server:** show and set a session's budget on its page ([#691](https://github.com/baphled/FlowState/issues/691)) ([78a5b42](https://github.com/baphled/FlowState/commit/78a5b422e5bd046bf0618e664caa0a1bcb844133))
+* **server:** steer a child session from its parent on the page ([#693](https://github.com/baphled/FlowState/issues/693)) ([ffd9948](https://github.com/baphled/FlowState/commit/ffd9948e2206ace2b9c5021afcf6bb047b763954))
+
+### Bug Fixes
+
+* **build:** keep make check targets off the caller's git index ([#690](https://github.com/baphled/FlowState/issues/690)) ([eaaf80e](https://github.com/baphled/FlowState/commit/eaaf80e9c8d04bb78cfd9ced74e892f447995dc7))
+
 ## [1.41.0](https://github.com/baphled/FlowState/compare/v1.40.0...v1.41.0) (2026-12-11)
 
 ### Features
