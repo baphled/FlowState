@@ -57,10 +57,10 @@ review_trailer = "Agent-Review"         # the pull request body's trailer for th
 
 [checks]
 required = ["Lint & Format", "Test (ubuntu-latest)", "Build"]
-admission_context = "flowstate/merge-admission"  # the status the admission publisher writes
+admission_context = "merge-admission"  # the status the admission publisher writes
 admission_result = "Merge Admission Result"  # the check that mirrors it (never a real failure)
 workflow = ".github/workflows/ci-next.yml"  # the integration branch's push workflow
-admission_bot_logins = ["flowstate-merge-admission[bot]"]  # whose admission status counts
+admission_bot_logins = ["software-factory-merge-admission[bot]"]  # whose admission status counts
 red_job_prefix = "Test ("             # its jobs whose failure stops new deliveries
 real_failure = '\[FAIL\]|^--- FAIL|^FAIL\b|panic:|\.go:[0-9]+:[0-9]+: |^make: \*\*\*|DATA RACE'  # log lines that mean a real failure
 infrastructure = '(?i)runner has received a shutdown signal|lost communication|exceeded the maximum execution time|operation was canceled|TLS handshake timeout|connection reset|503 Service|Unable to resolve action'  # log lines that earn one rerun; (?i) is grep's -i
@@ -73,7 +73,7 @@ budget_prefix = "FLOWSTATE_PR_MAX"
 change_kinds = "feat=feature fix=fix chore=chore docs=docs refactor=refactor test=test perf=perf revert=revert"
 
 [services]
-publisher = "flowstate-admission.service"  # the admission publisher's user unit
+publisher = "software-factory-publisher.service"  # the admission publisher's user unit
 
 [paths]
 links = "~/.cache/flowstate-pipeline"  # where the scripts are linked

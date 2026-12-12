@@ -61,7 +61,7 @@ What the tool does, in order:
 1. **Prepare.** Refuse a candidate that is not the live `next` tip (an explicit `--boundary` SHA must be on it),
    whose required checks are not all green, or whose `main..candidate` range holds nothing releasable. The required
    checks are `next`'s live contexts minus the names in the candidate's `reconcile.json` `pr_only_contexts`
-   (`flowstate/merge-admission`, which a squash commit never carries). Back up
+   (`merge-admission`, which a squash commit never carries). Back up
    `main`'s branch protection and refuse a backup that could not be restored.
 2. **Lift.** Relax `main`'s protection (admins no longer enforced, the pull-request requirement dropped); nothing
    else changes, and force-push and deletion stay off.

@@ -420,5 +420,17 @@ class RunGate(unittest.TestCase):
         self.assertNotIn('secret', done.stdout + done.stderr)
 
 
+class CallerIndex(unittest.TestCase):
+    """The contract targets run test fixtures that call git; a caller's GIT_INDEX_FILE must not reach them (PLAN-CI-004)."""
+
+    def test_recipes_do_not_see_the_callers_index(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            env = dict(os.environ, GIT_INDEX_FILE=str(Path(scratch) / 'index'), CALLER_INDEX_CONTROL='seen')
+            probe = 'caller-index-probe: ; @printf "%s|%s" "$$GIT_INDEX_FILE" "$$CALLER_INDEX_CONTROL"'
+            done = subprocess.run(['make', '-s', '--no-print-directory', '--eval=' + probe, 'caller-index-probe'],
+                                  cwd=ROOT, env=env, capture_output=True, text=True, timeout=60)
+        self.assertEqual((done.returncode, done.stdout), (0, '|seen'))
+
+
 if __name__ == '__main__':
     unittest.main()

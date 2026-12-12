@@ -24,6 +24,12 @@
  * RunControls', and every `runAccepted` and `jobEnded`, from either control, bumps `childrenKey`, the
  * key of `ChildSessions`, so the children panel reloads and shows the children a swarm created.
  *
+ * `SessionBudget` (W4d) mounts beneath the children panel with the same id and token; every `runAccepted` and
+ * `jobEnded`, from either control, bumps its `reload` counter, as the reservation changes then.
+ *
+ * `SessionSteer` (W4e) mounts beneath the budget for a child session (`parent_id` non-empty) that is not
+ * terminal, sending as its parent: the server accepts only an ancestor as sender, so a root session is never steered.
+ *
  * The page root is a plain element, not a `main`: `SessionDetail` carries the page's landmark and
  * heading, and the timeline and the controls keep the same landmark context they were audited in.
  */
@@ -33,7 +39,9 @@ import { useSessionDetailStore } from '../../stores/session/detail';
 import SessionActions from './SessionActions.vue';
 import ChildSessions from './ChildSessions.vue';
 import RunControls from './RunControls.vue';
+import SessionBudget from './SessionBudget.vue';
 import SessionDetail from './SessionDetail.vue';
+import SessionSteer from './SessionSteer.vue';
 import SessionTimeline from './SessionTimeline.vue';
 import SwarmControls from '../swarm/SwarmControls.vue';
 
@@ -56,23 +64,36 @@ const sessionStatus = computed(() => detail.detail?.status ?? '');
 /** The parent session's id, empty for a root session or while no detail is held. */
 const parentId = computed(() => detail.detail?.parent_id ?? '');
 
+/** Statuses after which a session takes no more turns, so steering it is pointless. */
+const TERMINAL = new Set(['completed', 'cancelled', 'failed']);
+
+/** Whether steering is offered: a child whose status is not terminal. */
+const steerable = computed(
+  () => parentId.value !== '' && !TERMINAL.has(sessionStatus.value),
+);
+
 /** Bumped when a run or follow-up was accepted: the timeline re-opens its stream from its last id on each change. */
 const resume = ref(0);
 
 /** Bumped on every accepted run and every ended job, from either control: it re-keys ChildSessions so its panel reloads. */
 const childrenKey = ref(0);
 
+/** Bumped on every accepted run and every ended job: SessionBudget reloads the budget on each change. */
+const budgetReload = ref(0);
+
 /** Reloads the detail after an accepted run (so `active` shows), tells the timeline to resume and reloads the children. */
 function accepted(): void {
   reload();
   resume.value += 1;
   childrenKey.value += 1;
+  budgetReload.value += 1;
 }
 
 /** Reloads the detail and the children once a job ended. */
 function ended(): void {
   reload();
   childrenKey.value += 1;
+  budgetReload.value += 1;
 }
 
 /** Reloads the route's session once the controls closed it or its active job ended, so the status refreshes and close and run disable. */
@@ -115,5 +136,12 @@ function reload(): void {
       @run-accepted="accepted"
     />
     <ChildSessions :key="childrenKey" :session-id="id" :token="token" />
+    <SessionBudget :session-id="id" :token="token" :reload="budgetReload" />
+    <SessionSteer
+      v-if="steerable"
+      :session-id="id"
+      :parent-id="parentId"
+      :token="token"
+    />
   </div>
 </template>

@@ -40,8 +40,8 @@ make check-size-live
 ```
 
 Run it after each save and before `make ai-commit`. With `make install-hooks`
-(run once per clone) the same check runs automatically at commit time, and the
-committed-diff check runs at push time.
+(run once per clone) the factory's hook stubs run the same check at commit time,
+and the committed-diff check at push time.
 
 The target must be an ancestor. Refresh stale branches before checking. Budget the
 whole diff before delegation; checkpoint and split before exceeding the cap. Keep

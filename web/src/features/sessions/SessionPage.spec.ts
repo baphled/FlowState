@@ -19,6 +19,7 @@ import type {
   ActionOptions,
   useSessionActionsStore,
 } from '../../stores/session/actions';
+import type { useSessionBudgetStore } from '../../stores/session/budget';
 import type {
   DetailError,
   DetailOptions,
@@ -29,8 +30,10 @@ import { axeViolations } from '../../testing/axe';
 import ChildSessions from './ChildSessions.vue';
 import RunControls from './RunControls.vue';
 import SessionActions from './SessionActions.vue';
+import SessionBudget from './SessionBudget.vue';
 import SessionDetail from './SessionDetail.vue';
 import SessionPage from './SessionPage.vue';
+import SessionSteer from './SessionSteer.vue';
 import SessionTimeline from './SessionTimeline.vue';
 import SwarmControls from '../swarm/SwarmControls.vue';
 
@@ -81,11 +84,29 @@ interface ActionsSurface {
   close: Mock<(id: string, opts?: ActionOptions) => Promise<void>>;
 }
 
+/** The real budget store, whose field types the fixture borrows. */
+type BudgetStore = ReturnType<typeof useSessionBudgetStore>;
+
+/** The budget surface the fixture provides, as `SessionBudget` consumes it. */
+interface BudgetSurface {
+  budget: BudgetStore['budget'];
+  loadStatus: BudgetStore['loadStatus'];
+  loadError: BudgetStore['loadError'];
+  setStatus: BudgetStore['setStatus'];
+  setError: BudgetStore['setError'];
+  load: Mock<(id: string, opts?: ActionOptions) => Promise<void>>;
+  setPool: Mock<
+    (id: string, pool: number, opts?: ActionOptions) => Promise<void>
+  >;
+  clear: Mock<() => void>;
+}
+
 /** The one fixture each mocked store hook hands the page and its children, replaced before every spec. */
 const mocked = vi.hoisted(() => ({
   detail: undefined as DetailSurface | undefined,
   events: undefined as EventsSurface | undefined,
   actions: undefined as ActionsSurface | undefined,
+  budget: undefined as BudgetSurface | undefined,
 }));
 
 /** The fixture a store hook serves, or a thrown error naming the missing one. */
@@ -109,6 +130,11 @@ vi.mock('../../stores/events', async (importOriginal) => ({
 vi.mock('../../stores/session/actions', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../stores/session/actions')>()),
   useSessionActionsStore: () => served(mocked.actions, 'actions'),
+}));
+
+vi.mock('../../stores/session/budget', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../stores/session/budget')>()),
+  useSessionBudgetStore: () => served(mocked.budget, 'budget'),
 }));
 
 /** The session the route names. */
@@ -172,6 +198,7 @@ describe('SessionPage', () => {
   let detail: DetailSurface;
   let events: EventsSurface;
   let actions: ActionsSurface;
+  let budget: BudgetSurface;
   let router: Router;
   let wrapper: VueWrapper | undefined;
 
@@ -193,11 +220,12 @@ describe('SessionPage', () => {
     const global = {
       plugins: real ? [router, createPinia()] : [router],
       stubs: (real
-        ? { ChildSessions: true }
+        ? { ChildSessions: true, SessionSteer: true }
         : {
             RunControls: true,
             ChildSessions: true,
             SwarmControls: true,
+            SessionSteer: true,
           }) as Record<string, boolean>,
     };
     wrapper = shell
@@ -267,6 +295,19 @@ describe('SessionPage', () => {
       doctor: action(),
       close: action(),
     });
+    budget = reactive({
+      budget: null,
+      loadStatus: 'idle',
+      loadError: undefined,
+      setStatus: 'idle',
+      setError: undefined,
+      load: action(),
+      setPool: vi.fn<
+        (id: string, pool: number, opts?: ActionOptions) => Promise<void>
+      >(() => Promise.resolve()),
+      clear: vi.fn<() => void>(),
+    });
+    mocked.budget = budget;
     mocked.detail = detail;
     mocked.events = events;
     mocked.actions = actions;
@@ -278,6 +319,7 @@ describe('SessionPage', () => {
     mocked.detail = undefined;
     mocked.events = undefined;
     mocked.actions = undefined;
+    mocked.budget = undefined;
   });
 
   describe('Given the session route /sessions/abc', () => {
@@ -666,6 +708,107 @@ describe('SessionPage', () => {
       await router.push('/');
       await flushPromises();
       expect(events.close).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  describe('Given the session route and a token (W4d)', () => {
+    it('mounts SessionBudget with the route id and the token', async () => {
+      const view = await attach({ token: TOKEN });
+      const shown = view.findComponent(SessionBudget);
+      expect([shown.props('sessionId'), shown.props('token')]).toEqual([
+        ID,
+        TOKEN,
+      ]);
+    });
+
+    it('loads the budget exactly once on mount', async () => {
+      await attach({ token: TOKEN });
+      expect(budget.load.mock.calls).toEqual([[ID, { token: TOKEN }]]);
+    });
+
+    it('mounts SessionBudget beneath the children panel', async () => {
+      const view = await attach();
+      const after = view
+        .findComponent(ChildSessions)
+        .element.compareDocumentPosition(
+          view.findComponent(SessionBudget).element,
+        );
+      expect(after & Node.DOCUMENT_POSITION_FOLLOWING).not.toBe(0);
+    });
+
+    it.each([
+      ['RunControls', RunControls, 'runAccepted'],
+      ['RunControls', RunControls, 'jobEnded'],
+      ['SwarmControls', SwarmControls, 'runAccepted'],
+    ] as const)(
+      'reloads the budget with the id and token on %s %s',
+      async (_name, component, event) => {
+        ready(session(ID));
+        const view = await attach({ token: TOKEN });
+        view.findComponent(component).vm.$emit(event);
+        await nextTick();
+        expect(budget.load.mock.calls).toEqual([
+          [ID, { token: TOKEN }],
+          [ID, { token: TOKEN }],
+        ]);
+      },
+    );
+
+    it('does not reload the budget when the actions report a close', async () => {
+      const view = await attach();
+      view.findComponent(SessionActions).vm.$emit('closed', CLOSED);
+      await nextTick();
+      expect(budget.load).toHaveBeenCalledTimes(1);
+    });
+
+    it('yields no axe violation with the budget held', async () => {
+      ready(session(ID));
+      budget.budget = Object.freeze({
+        session_id: ID,
+        reserved: 1,
+        budget_pool: 5,
+        available: 4,
+      });
+      const view = await attach();
+      expect(await axeViolations(view.element)).toEqual([]);
+    });
+  });
+  describe('Given a session page and the steering form (W4e)', () => {
+    it.each(['active', 'paused', 'pending'])(
+      'mounts SessionSteer for a %s child with its id, parent and token',
+      async (status) => {
+        ready({ ...session(ID), status, parent_id: 'par' });
+        const view = await attach({ token: TOKEN });
+        const shown = view.findComponent(SessionSteer);
+        expect([
+          shown.props('sessionId'),
+          shown.props('parentId'),
+          shown.props('token'),
+        ]).toEqual([ID, 'par', TOKEN]);
+      },
+    );
+
+    it.each(['active', 'paused', 'completed', 'cancelled', 'failed', ''])(
+      'mounts no SessionSteer for a root session with status %j',
+      async (status) => {
+        ready({ ...session(ID), status, parent_id: '' });
+        const view = await attach();
+        expect(view.findComponent(SessionSteer).exists()).toBe(false);
+      },
+    );
+
+    it.each(['completed', 'cancelled', 'failed'])(
+      'mounts no SessionSteer for a %s child',
+      async (status) => {
+        ready({ ...session(ID), status, parent_id: 'par' });
+        const view = await attach();
+        expect(view.findComponent(SessionSteer).exists()).toBe(false);
+      },
+    );
+
+    it('mounts no SessionSteer before the detail is held', async () => {
+      const view = await attach();
+      expect(view.findComponent(SessionSteer).exists()).toBe(false);
     });
   });
 });

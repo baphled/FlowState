@@ -223,7 +223,7 @@ class LoadConfigTest(unittest.TestCase):
     def test_repository_config_pr_only_contexts_are_fixed(self):
         root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
         config = load_config(os.path.join(root, "reconcile.json"))
-        self.assertEqual(config.pr_only_contexts, ("flowstate/merge-admission",))
+        self.assertEqual(config.pr_only_contexts, ("merge-admission",))
 
     def test_repository_config_carries_the_factory_rules(self):
         root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))

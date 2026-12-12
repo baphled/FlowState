@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import re
 import unittest
 import zipfile
 from contextlib import redirect_stderr, redirect_stdout
@@ -394,7 +395,10 @@ class Service(unittest.TestCase):
         self.assertIn('needs: [build]', monitor)
         self.assertIn("!github.event.pull_request.draft && github.event.pull_request.base.ref == 'next'", monitor)
         self.assertIn('timeout-minutes: 4', monitor)
-        self.assertIn('scripts.admission_runner --watch', monitor)
+        self.assertNotIn('scripts.admission_runner --watch', monitor)
+        self.assertRegex(monitor, r'uses: baphled/software-factory/\.github/actions/merge-admission-result@[0-9a-f]{40}\b')
+        pin = re.search(r'merge-admission-result@([0-9a-f]{40})', monitor).group(1)
+        self.assertIn('factory-ref: ' + pin, monitor)
         self.assertIn('session-start: admission-runner-start', (ROOT / 'Makefile').read_text())
 
 

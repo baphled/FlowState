@@ -10,7 +10,7 @@ observed session ID. The verifier must use a distinct session.
 This is a bounded **review execution adapter**, not an authenticated reviewer
 identity provider. It reports a review attempt and never outputs a `PASS` verdict
 for merge admission. Independent observed actors, signed review and execution
-records, immutable Dropbox read-back and qualified `flowstate/merge-admission`
+records, immutable Dropbox read-back and qualified `merge-admission`
 remain required; see [review handoff](REVIEW-HANDOFF.md) and
 [merge admission](../../rules/MERGE_ADMISSION.md).
 

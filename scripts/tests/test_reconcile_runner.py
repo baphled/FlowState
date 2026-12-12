@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import tomllib
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -143,7 +144,9 @@ except Exception as error:
 print(json.dumps(github.statuses))
 '''
 
-CONTEXT, TIPPED = "flowstate/merge-admission", SUCCESS + " (tip " + TIP + ")"
+# The stub answers the context the repository's profile names (make_merge runs the real script against that profile),
+# so this value follows `checks.admission_context` in factory.toml and changes with it, never before it.
+CONTEXT, TIPPED = "merge-admission", SUCCESS + " (tip " + TIP + ")"
 GH_STUB = '''#!%s
 # The merge script's `gh`: every call is logged as one JSON argv line, then answered from GH_STUB_* (a PR view,
 # an api path ending in /status, one holding /branches/ or another commit path). A call holding GH_STUB_FAIL fails,
@@ -464,14 +467,26 @@ class MergeScriptTest(unittest.TestCase):
         stub = self.bin / "gh"
         stub.write_text(GH_STUB % sys.executable)
         stub.chmod(0o755)
+        # The script under test is a copy beside its own profile: the script reads the admission context from the
+        # profile next to itself, so what it reads is planted here, never the repository's.
+        scripts = Path(self.root, "scripts")
+        scripts.mkdir()
+        self.profile = Path(self.root, "factory.toml")
+        self.script = scripts / "merge_pr.sh"
+        shutil.copy2(ROOT / "scripts/merge_pr.sh", self.script)
+        self.plant_profile(CONTEXT)
 
-    def environment(self, status=None, branch=None, head=HEAD, title="feat: wire the merge script", base="next", **faults):
+    def plant_profile(self, context):
+        """The scratch profile names `context` as its admission context (the stub answers that name)."""
+        self.profile.write_text('[checks]\nadmission_context = "%s"\n' % context)
+
+    def environment(self, status=None, branch=None, head=HEAD, title="feat: wire the merge script", base="next", context=CONTEXT, **faults):
         """The script's environment: the stub first on `PATH`, `GH_REPO` set, `TMPDIR` the empty directory the cleanup
         spec reads back, the PR targeting `base` at `head` with `title`, the admission status `status` (a success
         naming TIP), the branch document `branch` (TIP) and `faults` as further stub variables."""
         return {"PATH": f"{self.bin}:{os.environ['PATH']}", "GH_REPO": "example/flow", "TMPDIR": str(self.tmp), "GH_STUB_LOG": str(self.log),
                 "GH_STUB_PR": json.dumps({"state": "OPEN", "isDraft": False, "mergeable": "MERGEABLE", "baseRefName": base, "headRefOid": head, "title": title}),
-                "GH_STUB_STATUS": json.dumps(admission_status(("success", TIPPED)) if status is None else status),
+                "GH_STUB_STATUS": json.dumps(admission_status(("success", TIPPED), context=context) if status is None else status),
                 "GH_STUB_BRANCH": json.dumps({"commit": {"sha": TIP}} if branch is None else branch),
                 "GH_STUB_COMMIT": json.dumps({"commit": {"message": "feat: wire the merge script\n\n" + self.trailer + "\n"}}), **faults}
 
@@ -484,8 +499,7 @@ class MergeScriptTest(unittest.TestCase):
 
     def merge(self, *arguments, **fixtures):
         """One run of the script over the stub: (exit code, stdout, stderr, the stub calls)."""
-        done = subprocess.run([str(ROOT / "scripts/merge_pr.sh"), "--pr", "507", *arguments], cwd=self.cwd, env={**os.environ, **self.environment(**fixtures)},
-                              capture_output=True, text=True, timeout=60)
+        done = subprocess.run([str(self.script), "--pr", "507", *arguments], cwd=self.cwd, env={**os.environ, **self.environment(**fixtures)},                              capture_output=True, text=True, timeout=60)
         return done.returncode, done.stdout, done.stderr, self.calls()
 
     def test_a_matching_tip_prints_the_command_on_a_dry_run_and_the_merge_takes_the_subject_and_the_one_trailer(self):
@@ -497,6 +511,59 @@ class MergeScriptTest(unittest.TestCase):
         self.assertEqual(self.merges(calls), [["pr", "merge", "507", "--squash", "--subject", "feat: wire the merge script (#507)", "--body", self.trailer]])
         code, out, err, calls = self.merge("--dry-run", "--base", "release/1.x", base="release/1.x")
         self.assertEqual((code, calls[-1]), (0, ["api", "repos/example/flow/branches/release/1.x", "--jq", ".commit.sha"]))
+
+    def test_the_script_merges_on_the_context_the_profile_names(self):
+        """The admission context is the profile's, read from beside the script: a profile naming another context and a
+        success under that name merges, and the stub is asked for no other."""
+        self.plant_profile("example/merge-admission")
+        code, out, err, calls = self.merge("--dry-run", context="example/merge-admission")
+        self.assertEqual((code, err, calls[-1]), (0, "", ["api", "repos/example/flow/branches/next", "--jq", ".commit.sha"]))
+        code, out, err, calls = self.merge(context="example/merge-admission")
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(self.merges(calls), [["pr", "merge", "507", "--squash", "--subject", "feat: wire the merge script (#507)", "--body", self.trailer]])
+
+    def test_a_missing_profile_is_usage_before_any_call(self):
+        """With no profile beside it, or one that is unreadable, malformed or names no usable admission context, the script
+        is usage: exit 2, one message naming the profile and the usage line, nothing else on stderr, and it asks `gh` nothing."""
+        for planted in (None, "", "[checks]\n", "not toml\n", '[checks]\nadmission_context = ""\n',
+                        '[checks]\nadmission_context = "  "\n', '[checks]\nadmission_context = " padded"\n',
+                        '[checks]\nadmission_context = 7\n'):
+            with self.subTest(profile=planted):
+                self.profile.unlink(missing_ok=True)
+                if planted is not None:
+                    self.profile.write_text(planted)
+                code, out, err, calls = self.merge("--dry-run")
+                self.assertEqual((code, out, calls), (2, "", []))
+                self.assertEqual(len(err.splitlines()), 2, err)  # the one message and the usage line: no traceback
+                self.assertIn("factory.toml names no checks.admission_context", err)
+                self.assertIn("Usage: scripts/merge_pr.sh", err)
+        # A profile that cannot be opened at all is the same usage error, never a crash.
+        self.profile.unlink(missing_ok=True)
+        self.profile.mkdir()
+        code, out, err, calls = self.merge("--dry-run")
+        self.assertEqual((code, out, calls), (2, "", []))
+        self.assertEqual(len(err.splitlines()), 2, err)
+
+    def test_no_environment_variable_redirects_the_context(self):
+        """The context comes from the profile alone: a variable that looks like an override is ignored, in either direction.
+        With the profile naming the stub's context and a success under it, a variable naming another context does not
+        prevent the merge; with the profile and the status under other names, the same variable naming the stub's
+        context does not cause one."""
+        overrides = {"ADMISSION_CONTEXT": "flowstate/merge-admission", "MERGE_ADMISSION_CONTEXT": "flowstate/merge-admission",
+                     "MERGE_ADMISSION_OVERRIDE": "flowstate/merge-admission", "FLOWSTATE_ADMISSION_CONTEXT": "flowstate/merge-admission"}
+        self.plant_profile("example/merge-admission")
+        for name, value in overrides.items():
+            with self.subTest(variable=name, case="ignored when it names a context nothing posted"):
+                code, out, err, calls = self.merge("--dry-run", context="example/merge-admission", **{name: value})
+                self.assertEqual((code, err, self.merges(calls)), (0, "", []))
+                self.assertEqual(calls[-1], ["api", "repos/example/flow/branches/next", "--jq", ".commit.sha"])
+        # The other direction: the profile names one context, the status was posted under another, and a variable names
+        # the posted one. The script follows the profile, so it refuses.
+        self.plant_profile("example/merge-admission")
+        code, out, err, calls = self.merge("--dry-run", ADMISSION_CONTEXT=CONTEXT)
+        self.assertNotEqual(code, 0)
+        self.assertIn("status example/merge-admission on", err)
+        self.assertEqual(self.merges(calls), [])
 
     def test_a_success_whose_recorded_tip_differs_from_the_fresh_tip_refuses_before_any_merge(self):
         for arguments in ((), ("--dry-run",)):
@@ -562,7 +629,7 @@ class MergeScriptTest(unittest.TestCase):
         for delivery in ("process group", "script alone"):
             with self.subTest(delivery=delivery):
                 self.log.unlink(missing_ok=True)
-                process = subprocess.Popen([str(ROOT / "scripts/merge_pr.sh"), "--pr", "507"], cwd=self.cwd, env={**os.environ, **self.environment(GH_STUB_SLEEP="/branches/")},
+                process = subprocess.Popen([str(self.script), "--pr", "507"], cwd=self.cwd, env={**os.environ, **self.environment(GH_STUB_SLEEP="/branches/")},
                                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
                 deadline = time.time() + 10  # the branch lookup sleeps a second once its call is logged
                 while not any("/branches/" in " ".join(call) for call in self.calls()) and process.poll() is None and time.time() < deadline:
@@ -575,7 +642,7 @@ class MergeScriptTest(unittest.TestCase):
     def interrupt(self, path, marker, **fixtures):
         """Run the script and send SIGINT to it alone once a stub has logged a call holding `marker` in `path`, so the signal lands in that call's window: (exit code, stdout, stderr, the gh calls)."""
         path.unlink(missing_ok=True)
-        process = subprocess.Popen([str(ROOT / "scripts/merge_pr.sh"), "--pr", "507"], cwd=self.cwd, env={**os.environ, **self.environment(**fixtures)},
+        process = subprocess.Popen([str(self.script), "--pr", "507"], cwd=self.cwd, env={**os.environ, **self.environment(**fixtures)},
                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
         deadline = time.time() + 10  # the delayed stub call sleeps a second once it is logged
         while marker not in (path.read_text() if path.exists() else "") and process.poll() is None and time.time() < deadline:
@@ -612,6 +679,23 @@ class MergeScriptTest(unittest.TestCase):
                               env={**env, **self.environment(BASH_STUB_LOG=str(argv), **fixtures), "HOME": str(home)})
         script = json.loads(argv.read_text()) if argv.exists() else []  # make runs the script once
         return done.returncode, done.stdout, done.stderr, script, self.calls()
+
+    def test_make_merge_pr_reads_the_repository_profile_so_a_status_under_another_context_refuses_at_step_two(self):
+        """`make merge-pr` runs the repository's script, which reads the repository's profile: the stub must answer the
+        context that profile names. A success under another context is refused at step two of the script (its admission
+        check) and nowhere earlier, which pins that the repository's profile is what names the context."""
+        profile = tomllib.loads((ROOT / "factory.toml").read_text())
+        context = profile["checks"]["admission_context"]
+        self.assertEqual(context, CONTEXT)  # the rig's context is the profile's: they change together (FP12), never one alone
+        code, out, err, script, calls = self.make_merge("DRY_RUN=1", status=admission_status(("success", TIPPED), context=context + "-other"))
+        self.assertNotEqual(code, 0)  # the script's 1, which make reports as its own error
+        self.assertEqual(script, ["scripts/merge_pr.sh", "--pr", "507", "--dry-run"])
+        self.assertIn("status %s on" % context, err)
+        self.assertIn("is 'ABSENT', expected SUCCESS", err)
+        self.assertEqual([call for call in calls if "/branches/" in " ".join(call)], [])  # refused before the fresh read
+        self.assertEqual([call for call in calls if call[0] == "pr" and call[1] == "merge"], [])
+        code, out, err, script, calls = self.make_merge("DRY_RUN=1")
+        self.assertEqual((code, "usage" in err.lower()), (0, False))
 
     def test_make_merge_pr_with_base_unset_sends_no_base_flag_so_the_script_applies_its_default(self):
         cases = (("DRY_RUN=1",), "next", ["--pr", "507", "--dry-run"]), (("DRY_RUN=1", "BASE=release/1.x"), "release/1.x", ["--pr", "507", "--base", "release/1.x", "--dry-run"])

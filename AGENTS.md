@@ -42,4 +42,4 @@ budgets. The coordinator arranges genuinely separate review.
 - Packets, evidence, attribution and review receipts live only in Dropbox Metadata,
   and a commit carries only the Project-Metadata reference (`/FlowState/Dev/AGENTS.md`).
 - This file grants no merge authority: separate exact-head review and the trusted
-  `flowstate/merge-admission` status are required ([`rules/CI_QUALITY.md`](rules/CI_QUALITY.md)).
+  `merge-admission` status are required ([`rules/CI_QUALITY.md`](rules/CI_QUALITY.md)).

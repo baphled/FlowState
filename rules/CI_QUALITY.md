@@ -79,7 +79,7 @@ checker there, with the repository's git database so it still reads the candidat
   linter configuration"; `make check-code-quality` and `make preflight`).
 
 `make check-code-contract`, `check-test-contract`, `check-python-contract`, the
-pre-push hook and `make preflight` use it. It needs only git and the base commit
+pre-push stub and `make preflight` use it. It needs only git and the base commit
 already fetched; no network or secret. Any failure to produce the base copy (a
 base that is not a 40-character ancestor SHA, a missing required path, a
 non-regular file) exits 2 and runs nothing: there is no fallback to the checkout.
@@ -96,17 +96,17 @@ evidence and are not wrapped.
 What this protects against, and what it does not. It defends against a pull
 request **changing a checker** to pass its own violation. It does **not** defend
 against a pull request changing its own CI wiring: the wrapper, the Makefile
-(including `-include .env.ci`), the hook and the workflow files come from the
+(including `-include .env.ci`), the profile and the workflow files come from the
 pull request (a `pull_request` run uses the merge ref's workflow files), so a
 pull request can edit them to skip the wrapper, or write `$GITHUB_ENV` or
 `$GITHUB_PATH` before it runs. Other checks also still run from the tree:
-`scripts/pr_size.py` (the hook and `make check-pr-size`; in CI the `scope` job reads it from the base, but
+`scripts/pr_size.py` (in CI the `scope` job reads it from the base, but
 copies it from the tree when the base lacks it, the same bootstrap gap as below),
 `scripts/security_gate.py`, `scripts/check_docs.mjs` and
 `scripts/docs_contract.mjs` (`make check-documentation`),
 `scripts/check_commit_subject.py`, the `gofmt` and `make check` steps, `npm ci`
 lifecycle scripts, and the unit tests inside the `make check-*` targets. The
-tamper-resistant gate is the external `flowstate/merge-admission` status, whose
+tamper-resistant gate is the external `merge-admission` status, whose
 code runs outside the pull request, together with the exact-head independent
 review; changes to any file named in this paragraph need that review as closely
 as a checker change. For a pull request whose base is a feature branch rather
@@ -134,9 +134,10 @@ CI sees only what is committed. Everything runs on the Go toolchain named in
 the versions CI pins. A newer system Go otherwise leaves the pinned linter
 reporting only typecheck errors.
 
-The pre-push hook runs it, so a push of the checked-out branch that would fail
-one of those checks fails before it reaches CI. A pushed tip that is not the
-checked-out `HEAD` is not covered: the hook warns and leaves it to CI. The hook
+The checks are the `precheck` gates of `factory.toml`; the target only runs them.
+The pre-push stub runs it once, so a push of the checked-out branch that would fail
+one of those checks fails before it reaches CI. Only `HEAD` is covered: the stub
+never sees the pushed refs, and CI covers any other tip. The stub
 therefore needs Go, a C compiler for the race detector, Python and, when
 `node_modules` or the pinned tools are absent, Node and network access.
 
@@ -147,11 +148,9 @@ and Windows.
 ## Local admission preflight
 
 From the checkout root, install `scripts/requirements-admission.txt` in your
-Python environment and run `make install-hooks` once per clone. The pre-push hook
-fetches `origin/next` and admission-checks every pushed `refs/heads/*` tip, including non-HEAD
-branches. A tip pushed by raw refspec (`HEAD~1:refs/heads/x`, `<sha>:refs/heads/x`) has a
-local name outside `refs/heads/`, so it is not admission-checked, but the hook warns for it, as
-for every pushed non-HEAD tip other than deletions and tags.
+Python environment and run `make install-hooks` once. The pre-push stub
+fetches `origin/next` and admission-checks `HEAD` only. Any other pushed tip is left to the
+exact-head `merge-admission` status, which still gates every merge.
 It validates every new commit's external metadata against that commit's immediate
 parent and complete blob manifest using the same validators as live admission.
 Missing records, credentials and mismatched parents fail the push.
@@ -180,7 +179,7 @@ to claim they reviewed a new candidate.
 These commands perform no status writes and need no App signing credentials.
 They do not check publisher configuration or grant merge authority. A trusted
 admission runner must still execute live admission and publish
-`flowstate/merge-admission` on that exact head. An absent status means publication
+`merge-admission` on that exact head. An absent status means publication
 has not completed; green admission unit tests or Build cannot supply it.
 
 ## Release to main
@@ -188,7 +187,7 @@ has not completed; green admission unit tests or Build cannot supply it.
 A release is cut by the release tool, never by hand: `make release` ([BOUNDARY=<sha>] [DRY_RUN=1]), with
 `make release-restore RECORD=<dir>` as the recovery fallback and the factory's own test suites for it. The
 tool backs up and lifts `main`'s branch protection, merges `next` into `main` with `git merge --no-ff`, pushes
-with `--no-verify` (the one authorised hook exemption, since the pre-push hook rejects `main`), waits for the
+with `--no-verify` (the one authorised hook exemption, since the pre-push stub rejects `main`), waits for the
 Release workflow, and always restores the protection, comparing the read-back and failing (exit 6) on any
 mismatch. semantic-release alone owns the version, tag, GitHub release, `CHANGELOG.md`, `VERSION` and the
 `chore(release)` commit. The release code lives in the software factory, not in this repository.

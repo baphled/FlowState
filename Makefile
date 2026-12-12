@@ -2,6 +2,9 @@
 -include .env.ci
 -include .env
 export FLOWSTATE_PR_MAX_LINES
+# A caller inside git (a hook or a gate) may set GIT_INDEX_FILE; test fixtures that run git would write into that
+# index instead of their own, so no recipe inherits it (PLAN-CI-004).
+unexport GIT_INDEX_FILE
 
 .PHONY: all build run test test-e2e fmt lint check clean help ai-commit check-ai-attribution list-ai-commits install-tools check-pr-size check-size-live install-hooks check-python-contract test-store test-app test-cli test-tool test-rest worktree-new worktree-remove
 .PHONY: web-install web-contract web-build web-typecheck web-lint web-lint-selftest web-test web-coverage web-test-contract web-test-contract-selftest web-size web-embed web-embed-check web-digest web-embed-verify web-e2e web-perf web-soak
@@ -47,14 +50,15 @@ merge-pr: ## Squash-merge an admitted PR carrying exactly one Project-Metadata t
 	bash scripts/merge_pr.sh --pr "$(PR)" $(if $(BASE),--base "$(BASE)") $(if $(DRY_RUN),--dry-run)
 
 check-pr-size: ## Bound the complete committed PR diff (BASE_SHA=actual target)
-	python3 -B scripts/pr_size.py --base "$(BASE_SHA)" --head "$$(git rev-parse HEAD)"
+	python3 -I "$(FACTORY_LINKS)/gates.py" run --phase ci --job pr-budget --base "$(BASE_SHA)" \
+		--var PR_TITLE="$$(git log --reverse --format=%s "$(BASE_SHA)..HEAD" | sed -n 1p)" \
+		--var PR_BRANCH="$$(git symbolic-ref --short HEAD)" --var HEAD_SHA="$$(git rev-parse HEAD)"
 
 check-size-live: ## Live working-tree (staged+unstaged+untracked) budget check, no commit needed
-	@BASE="$${BASE_SHA:-$$(git merge-base HEAD origin/next 2>/dev/null || git rev-parse origin/next)}"; \
-	python3 -B scripts/pr_size.py --live --base "$$BASE"
+	python3 -I "$(FACTORY_LINKS)/gates.py" run --phase pre-commit --base "$$(git rev-parse refs/remotes/origin/next)"
 
-install-hooks: ## Point git at the repo-managed .githooks directory
-	git config core.hooksPath .githooks
+install-hooks: ## Install the factory's hook stubs (one hooks folder for every worktree)
+	python3 -I "$(FACTORY_LINKS)/install_hooks.py" --tip refs/remotes/origin/next "$(CURDIR)"
 
 # Binary name
 BINARY_NAME=flowstate
@@ -184,18 +188,11 @@ preflight-guard:
 	@test -n "$(BASE_SHA)" || { echo 'preflight: BASE_SHA=<PR base sha> is required' >&2; exit 2; }
 	@test -z "$$(git status --porcelain)" || { echo 'preflight: it verifies the committed HEAD; commit or discard local changes first' >&2; exit 2; }
 
+# The checks are factory.toml's precheck gates. The pre-push `preflight` gate runs this target, and the precheck phase
+# holds no `preflight` gate, so a push runs the target once and nothing recurses (D9).
 preflight: export GOTOOLCHAIN := $(REPO_GOTOOLCHAIN)
 preflight: preflight-guard $(GOLANGCI_LINT) $(GOSEC) ## Run most blocking CI checks on the committed HEAD (BASE_SHA=PR base)
-	$(GOBUILD) ./...
-	GOOS=windows $(GOVET) ./...
-	GOOS=darwin $(GOVET) ./...
-	"$(CURDIR)/$(GOLANGCI_LINT)" run
-	sh scripts/lint_probe.sh "$(CURDIR)/$(GOLANGCI_LINT)"
-	cfgdir=$$(mktemp -d) && { python3 -B scripts/base_checkers.py config --base "$(BASE_SHA)" --dest "$$cfgdir/golangci-contract.yml" && "$(CURDIR)/$(GOLANGCI_LINT)" run --config "$$cfgdir/golangci-contract.yml" --new-from-rev="$(BASE_SHA)" --whole-files; rc=$$?; rm -rf "$$cfgdir"; exit $$rc; }
-	@sh scripts/ensure_node_modules.sh
-	python3 -B -m unittest scripts.tests.test_admission_preflight.ToolPins scripts.tests.test_admission_preflight.UnrecognisedToolInstall
-	$(MAKE) check-documentation BASE_SHA="$(BASE_SHA)"
-	$(GOTEST) -race -count=1 ./...
+	GOLANGCI_BIN="$(CURDIR)/$(GOLANGCI_LINT)" GOSEC_BIN="$(CURDIR)/$(GOSEC)" python3 -I "$(FACTORY_LINKS)/gates.py" run --phase precheck --base "$(BASE_SHA)"
 
 check-code-contract: ## Check committed changed Go structure (BASE_SHA=PR base)
 	python3 -B -m unittest discover -s scripts/tests -p 'test_*code_contract*.py'
