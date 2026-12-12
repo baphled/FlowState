@@ -33,6 +33,7 @@ import SessionActions from './SessionActions.vue';
 import SessionBudget from './SessionBudget.vue';
 import SessionDetail from './SessionDetail.vue';
 import SessionPage from './SessionPage.vue';
+import SessionSteer from './SessionSteer.vue';
 import SessionTimeline from './SessionTimeline.vue';
 import SwarmControls from '../swarm/SwarmControls.vue';
 
@@ -219,11 +220,12 @@ describe('SessionPage', () => {
     const global = {
       plugins: real ? [router, createPinia()] : [router],
       stubs: (real
-        ? { ChildSessions: true }
+        ? { ChildSessions: true, SessionSteer: true }
         : {
             RunControls: true,
             ChildSessions: true,
             SwarmControls: true,
+            SessionSteer: true,
           }) as Record<string, boolean>,
     };
     wrapper = shell
@@ -769,6 +771,44 @@ describe('SessionPage', () => {
       });
       const view = await attach();
       expect(await axeViolations(view.element)).toEqual([]);
+    });
+  });
+  describe('Given a session page and the steering form (W4e)', () => {
+    it.each(['active', 'paused', 'pending'])(
+      'mounts SessionSteer for a %s child with its id, parent and token',
+      async (status) => {
+        ready({ ...session(ID), status, parent_id: 'par' });
+        const view = await attach({ token: TOKEN });
+        const shown = view.findComponent(SessionSteer);
+        expect([
+          shown.props('sessionId'),
+          shown.props('parentId'),
+          shown.props('token'),
+        ]).toEqual([ID, 'par', TOKEN]);
+      },
+    );
+
+    it.each(['active', 'paused', 'completed', 'cancelled', 'failed', ''])(
+      'mounts no SessionSteer for a root session with status %j',
+      async (status) => {
+        ready({ ...session(ID), status, parent_id: '' });
+        const view = await attach();
+        expect(view.findComponent(SessionSteer).exists()).toBe(false);
+      },
+    );
+
+    it.each(['completed', 'cancelled', 'failed'])(
+      'mounts no SessionSteer for a %s child',
+      async (status) => {
+        ready({ ...session(ID), status, parent_id: 'par' });
+        const view = await attach();
+        expect(view.findComponent(SessionSteer).exists()).toBe(false);
+      },
+    );
+
+    it('mounts no SessionSteer before the detail is held', async () => {
+      const view = await attach();
+      expect(view.findComponent(SessionSteer).exists()).toBe(false);
     });
   });
 });
