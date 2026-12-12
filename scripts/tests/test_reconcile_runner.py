@@ -146,7 +146,7 @@ print(json.dumps(github.statuses))
 
 # The stub answers the context the repository's profile names (make_merge runs the real script against that profile),
 # so this value follows `checks.admission_context` in factory.toml and changes with it, never before it.
-CONTEXT, TIPPED = "flowstate/merge-admission", SUCCESS + " (tip " + TIP + ")"
+CONTEXT, TIPPED = "merge-admission", SUCCESS + " (tip " + TIP + ")"
 GH_STUB = '''#!%s
 # The merge script's `gh`: every call is logged as one JSON argv line, then answered from GH_STUB_* (a PR view,
 # an api path ending in /status, one holding /branches/ or another commit path). A call holding GH_STUB_FAIL fails,
