@@ -12,35 +12,27 @@ import signal
 import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
 from pathlib import Path
 from unittest import mock
 from unittest.mock import patch
 
-# The tool-pin classes below need only the standard library, so the local preflight runs
-# them with a bare python3. The admission fixtures need `cryptography`; where it is
-# missing (a developer machine, never CI) the classes that use them are skipped.
-try:
-    from scripts import admission_preflight
-    from scripts.admission_metadata import AdmissionError
-    from scripts.admission_preflight import main, ready_preflight
-    from scripts.reconcile_wiring import UNBOUND, packet_id
-    from scripts.tests.test_admission_io import (
-        HEAD, PARENT, REF, REVIEW_PRIVATE, EXECUTION_PRIVATE, FakeDropbox, FakeGitHub, public, pr, record,
-    )
-    from scripts.tests.test_reconcile_wiring import ADMISSION, LOAD, Reader, admission, message
-    ADMISSION_FIXTURES = True
-except ModuleNotFoundError as error:
-    if error.name != 'cryptography' or os.environ.get('CI'):
-        raise
-    ADMISSION_FIXTURES = False
-needs_admission = unittest.skipUnless(ADMISSION_FIXTURES, 'the admission fixtures need cryptography')
-
+# The admission fixtures need `cryptography`. The project venv the software factory builds from
+# scripts/requirements-gates.txt has it (factory.toml [python]), and CI installs it, so it is imported plainly: on a
+# Python without it this module fails at import, and no class is skipped (PLAN-FACTORY-004 SW3.5).
+from scripts import admission_preflight
+from scripts.admission_metadata import AdmissionError
+from scripts.admission_preflight import main, ready_preflight
+from scripts.reconcile_wiring import UNBOUND, packet_id
+from scripts.tests.test_admission_io import (
+    HEAD, PARENT, REF, REVIEW_PRIVATE, EXECUTION_PRIVATE, FakeDropbox, FakeGitHub, public, pr, record,
+)
+from scripts.tests.test_reconcile_wiring import ADMISSION, LOAD, Reader, admission, message
 
 PACKET = 'PLAN-SDLC-001/LOAD1.1'  # the same trailer and record bind the hook's gate call (test_reconcile_wiring)
 
 
-@needs_admission
 class Readiness(unittest.TestCase):
     def ready(self, github=None, records=None, clock=lambda: 150):
         """`ready_preflight` with the gate stand-in: its own call is GateBeforeReadiness's subject, not these specs'."""
@@ -131,7 +123,6 @@ class SyncTree:
         return record(docs_pack_manifest_sha256=PACK, dropbox_reads=reads, **changes)
 
 
-@needs_admission
 class LiveEvidence(unittest.TestCase):
     """The commits phase compares read evidence with live bytes from the configured root."""
     def setUp(self):
@@ -226,7 +217,6 @@ sys.exit(int(os.environ.get("GATE_EXIT", 0)))
 '''
 
 
-@needs_admission
 class GateBeforeReadiness(unittest.TestCase):
     """`ready_preflight` runs the reconciliation gate first (WIRING1.2): the hook's verb, the packet through `packet_id`."""
     ARGS = ['--base', PARENT, '--head', HEAD, '--phase', 'ready', '--pr', '225']
@@ -586,11 +576,30 @@ class WorkflowPins(unittest.TestCase):
     """Workflow text that nothing else pins (kept here: the contract needs an owning module)."""
     workflows = Path(__file__).resolve().parents[2] / '.github/workflows'
 
-    def test_local_preflight_runs_the_tool_pin_tests_without_the_network_or_a_virtualenv(self):
+    def test_local_preflight_runs_the_tool_pin_tests_on_the_project_venv(self):
         profile = (self.workflows.parents[1] / 'factory.toml').read_text()
         gate = profile.split('name = "tool-pins"', 1)[1].split('[[gates]]', 1)[0]
         self.assertIn('argv = ["python3", "-B", "-m", "unittest", "scripts.tests.test_admission_preflight.ToolPins"', gate)
         self.assertIn('phase = "precheck"', gate)
+
+    def test_the_profile_declares_the_gates_packages_and_no_gate_rolls_its_own_venv(self):
+        """The factory builds the project venv from the declared file and runs every gate on it; a gate that
+        named its own venv, or a test that skipped without `cryptography`, would let a check pass unrun
+        (PLAN-FACTORY-004 SW3.5)."""
+        root = self.workflows.parents[1]
+        profile = tomllib.loads((root / 'factory.toml').read_text())
+        self.assertEqual(profile.get('python'),
+                         {'requirements': 'scripts/requirements-gates.txt', 'imports': ['cryptography']})
+        self.assertNotIn('flowstate-admission/venv', (root / 'factory.toml').read_text())
+
+        def pinned(name):
+            lines = (root / 'scripts' / name).read_text().splitlines()
+            return [line.split()[0] for line in lines if line.startswith('cryptography==')]
+        self.assertEqual(pinned('requirements-gates.txt'), pinned('requirements-admission.txt'))
+        self.assertEqual(len(pinned('requirements-gates.txt')), 1)
+        source = Path(__file__).read_text()
+        self.assertNotIn('skip' + 'Unless', source)
+        self.assertNotIn('except Module' + 'NotFoundError', source)
 
     def test_size_label_bound_is_the_selected_budget_plus_one(self):
         block = (self.workflows / 'pr-validation.yml').read_text().split('  size-label:', 1)[1]
