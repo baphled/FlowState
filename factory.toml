@@ -155,6 +155,13 @@ url = "https://github.com/baphled/FlowState"
 record_type = "flowstate-trusted-issuer-app-v1"
 install_text = 'install the App on baphled/FlowState</a> — choose “Only select repositories”, pick <b>FlowState</b>, click Install.'  # the callback page's next step, markup included
 
+# The packages the gates and the scripts they run import beyond the standard library. The software factory builds
+# the project venv from this hash-pinned file (install.sh --project) and runs every gate with it first on PATH; a
+# missing or stale venv stops the run with one instruction, so no check is skipped for a missing package.
+[python]
+requirements = "scripts/requirements-gates.txt"
+imports = ["cryptography"]
+
 # The gates, as ship.sh (pre-commit, then pre-push) and precheck.sh (precheck) run them. A gate that needs a value
 # the worktree computes names bash -c with a fixed script; $0, $1... are its arguments, as precheck.sh passes them.
 # {exit} is the exit status.
@@ -313,7 +320,7 @@ t=$(git log --reverse --format=%s "$1..HEAD" | sed -n 1p)
 p=(--policy "$2" --at "$1" --prefix "$3" --kinds "$4" --title "$t" --branch "$b")
 lines=$(python3 -I "$0/budget.py" "${p[@]}") || exit $?
 files=$(python3 -I "$0/budget.py" "${p[@]}" --files) || exit $?
-a=(--base "$1" --needs cryptography --venv-bin .local/share/flowstate-admission/venv/bin)
+a=(--base "$1" --needs cryptography)
 a+=(--packet-cmd '["python3","-B","-m","scripts.reconcile_wiring","{head}"]' --packet-pattern 'PLAN-[!-~]+/[!-~]+')
 a+=(--gate-cmd '["python3","-B","scripts/base_checkers.py","run-gate","--checkpoint","pre-push","--packet","{packet}","--candidate","{head}"]')
 a+=(--then-cmd '["make","check-admission-commits","BASE_SHA={base}","HEAD_SHA={head}"]')
@@ -326,8 +333,6 @@ blocking = true
 [[gates]]
 name = "preflight"
 argv = ["bash", "-c", '''[ "${FLOWSTATE_QUALIFIED_BASE:-}" = "$0" ] && { echo "preflight: ship.sh ran it"; exit 0; }
-v="$HOME/.local/share/flowstate-admission/venv/bin"
-[ -x "$v/python3" ] && "$v/python3" -c 'import cryptography' 2>/dev/null && PATH="$v:$PATH"
 exec make preflight BASE_SHA="$0"
 ''', "$FACTORY_BASE_SHA"]
 phase = "pre-push"
